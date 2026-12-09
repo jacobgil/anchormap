@@ -23,7 +23,7 @@ LLVM = os.environ.get('ANCHORMAP_LLVM', r'C:\Program Files\LLVM')
 if MSVC:
     # Windows: clang-cl (LLVM) with LLVM's OpenMP runtime. MSVC's own OpenMP lacks simd / non-rectangular collapse
     # and MSVC has no __int128, which the native code uses. Same math flags as on Linux and macOS.
-    COMMON = ['/O2', '/std:c++17', '/openmp', '/EHsc', '/DNOMINMAX', '/D_USE_MATH_DEFINES',
+    COMMON = ['/O2', '/std:c++17', '/openmp', '/EHsc', '/DNOMINMAX', '/D_USE_MATH_DEFINES', '/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH',
               '/clang:-fno-math-errno', '/clang:-fno-trapping-math', '/clang:-fassociative-math', '/clang:-freciprocal-math',
               '/clang:-fno-signed-zeros']
     OMP_L = [f'/LIBPATH:{os.path.join(LLVM, "lib")}', 'libomp.lib']
