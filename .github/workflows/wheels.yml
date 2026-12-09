@@ -17,6 +17,7 @@ jobs:
   wheels:
     name: wheels ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
