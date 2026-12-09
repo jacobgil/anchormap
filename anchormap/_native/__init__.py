@@ -8,6 +8,7 @@ import ctypes
 import glob
 import hashlib
 import os
+import sys
 import platform
 import subprocess
 
@@ -83,6 +84,11 @@ def lib():
     global _lib
     if _lib is None:
         path = None if os.environ.get('ANCHORMAP_NATIVE_REBUILD') == '1' else _prebuilt()
+        if sys.platform == 'darwin':
+            try:            # macOS wheels use faiss-cpu's OpenMP runtime (one copy per process): load it first
+                import faiss  # noqa: F401
+            except ImportError:
+                pass
         L = ctypes.CDLL(path or _build())
         P = ctypes.c_void_p; i64 = ctypes.c_int64; i32 = ctypes.c_int; f32 = ctypes.c_float; f64 = ctypes.c_double
         L.an_create.restype = P

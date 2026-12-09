@@ -37,7 +37,13 @@ else:
         pre = os.environ.get('LIBOMP_PREFIX') or next((p for p in ('/opt/homebrew/opt/libomp', '/usr/local/opt/libomp')
                                                        if os.path.isdir(p)), '/opt/homebrew/opt/libomp')
         COMMON += ['-Xpreprocessor', '-fopenmp', f'-I{pre}/include']
-        OMP_L = [f'-L{pre}/lib', '-lomp', f'-Wl,-rpath,{pre}/lib', '-lc++']   # setuptools links with the C driver
+        if os.environ.get('ANCHORMAP_FAISS_OMP') == '1':
+            # macOS wheels: no OpenMP copy of our own. faiss-cpu (a dependency) ships libomp in faiss/.dylibs; linking
+            # to @rpath/libomp.dylib with this rpath loads that same file, so the process has one OpenMP runtime
+            # (two copies abort, or hang with KMP_DUPLICATE_LIB_OK).
+            OMP_L = [f'-L{pre}/lib', '-lomp', '-Wl,-rpath,@loader_path/../../faiss/.dylibs', '-lc++']
+        else:
+            OMP_L = [f'-L{pre}/lib', '-lomp', f'-Wl,-rpath,{pre}/lib', '-lc++']   # setuptools links with the C driver
     else:
         COMMON += ['-fopenmp']
         OMP_L = ['-fopenmp', '-lstdc++']                    # setuptools links with the C driver

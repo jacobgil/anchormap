@@ -30,7 +30,7 @@ classifiers = [
 keywords = ["dimensionality reduction", "embedding", "t-SNE", "UMAP", "visualization", "GPU", "global structure"]
 
 [project.urls]
-Homepage = "https://github.com/jacobgil/anchormap"
+Homepage = "https://jacobgil.github.io/anchormap/"
 Source = "https://github.com/jacobgil/anchormap"
 Paper = "https://doi.org/10.1007/s10044-025-01585-9"
 
@@ -60,7 +60,9 @@ environment = { ANCHORMAP_NO_BUILD = "1" }   # wheel tests must use the prebuilt
 
 [tool.cibuildwheel.macos]
 before-all = "bash .github/ci/build_libomp_macos.sh"
-environment = { MACOSX_DEPLOYMENT_TARGET = "11.0", LIBOMP_PREFIX = "$HOME/libomp", ANCHORMAP_NO_BUILD = "1" }
+environment = { MACOSX_DEPLOYMENT_TARGET = "14.0", LIBOMP_PREFIX = "$HOME/libomp", ANCHORMAP_FAISS_OMP = "1", ANCHORMAP_NO_BUILD = "1" }
+# libomp is not bundled: it resolves to faiss-cpu's copy at run time (see setup.py)
+repair-wheel-command = "delocate-wheel --require-archs {delocate_archs} -w {dest_dir} -v {wheel} --exclude libomp --ignore-missing-dependencies --no-sanitize-rpaths"
 
 [tool.cibuildwheel.windows]
 before-build = "pip install delvewheel"

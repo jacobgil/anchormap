@@ -16,4 +16,6 @@ cmake -S "openmp-$V.src" -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PRE
   -DCMAKE_OSX_DEPLOYMENT_TARGET="$TARGET" -DLIBOMP_INSTALL_ALIASES=OFF -DOPENMP_ENABLE_OMPT_TOOLS=OFF \
   -DLIBOMP_OMPD_SUPPORT=OFF -DLIBOMP_OMPT_SUPPORT=OFF -DOPENMP_ENABLE_LIBOMPTARGET=OFF
 cmake --build build -j 4 --target install
+# link name @rpath/libomp.dylib: the wheel resolves it to faiss-cpu's bundled copy (one OpenMP runtime per process)
+install_name_tool -id @rpath/libomp.dylib "$PREFIX/lib/libomp.dylib"
 ls -l "$PREFIX/lib" "$PREFIX/include"
