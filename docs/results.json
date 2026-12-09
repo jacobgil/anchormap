@@ -2007,7 +2007,7 @@
    "c": "<b>distance correlation</b> (Spearman); t-SNE 0.50, UMAP 0.45"
   },
   {
-   "v": "1.8",
+   "v": "1.6",
    "u": " s",
    "c": "<b>MNIST 70k on a GPU</b>; 14 s on 6 CPU cores, openTSNE 58 s"
   }

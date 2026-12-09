@@ -111,7 +111,7 @@ select{font:600 15px Overpass,sans-serif;background:var(--panel);color:var(--ink
 .row .bar .rng{position:absolute;top:8px;height:2px;background:var(--ink);opacity:.55}
 .row .bar .chance{position:absolute;top:-4px;bottom:-4px;width:0;border-left:2px dashed var(--contour)}
 .two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(20px,4vw,56px)}
-.shep{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.shep{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;max-width:1100px}
 .shep div{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--muted)}
 .shep canvas{width:100%;aspect-ratio:1/1;background:var(--panel);border:1px solid var(--rule);image-rendering:pixelated}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px}
@@ -213,22 +213,11 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
 
 <section class="band sea" id="why"><div class="wrap">
  <div class="sec-head">
-  <h2>AnchorMap preserves distance relations between triplets</h2>
-  <p>t-SNE keeps each point's neighbours well, and PCA keeps the large-scale layout well. Each fails at the other. People read both from a map: which points belong together, and which cell types, topics or classes sit next to each other.</p>
+  <h2>Distances on the map follow the data</h2>
+  <p>Each square takes 200,000 random pairs of points and ranks them by distance in the data (across) and on the map (up). A faithful map is a thin diagonal; ρ is the rank correlation. <span id="shepN"></span></p>
  </div>
- <div class="two">
-  <div>
-   <h3>Which group is closer?</h3>
-   <p class="note">For random triples of classes A, B, C: is A closer to B than to C, both in the data (class means) and on the map? <span id="grpN"></span></p>
-   <div class="rows" id="grpRows" style="margin-top:14px"></div>
-  </div>
-  <div>
-   <h3>Pair distances, data against map</h3>
-   <p class="note">Each square: 200,000 random pairs of points, ranked by distance in the data (across) and on the map (up). A faithful map is a thin diagonal; ρ is the rank correlation. <span id="shepN"></span></p>
-   <select id="shepData" aria-label="Dataset" style="margin:10px 0 14px"></select>
-   <div class="shep" id="shepGrid"></div>
-  </div>
- </div>
+ <select id="shepData" aria-label="Dataset" style="margin:0 0 16px"></select>
+ <div class="shep" id="shepGrid"></div>
 </div></section>
 
 <section class="band" id="gallery"><div class="wrap">
@@ -540,15 +529,6 @@ async function pairsHero(idx) {
   galLoad(g0.key);
 })();
 
-/* ---------- which group is closer ---------- */
-getJ('why/groups.json').then(g => {
-  const S = g.summary.slice().sort((a, b) => b.triplet - a.triplet), n = Math.max(...S.map(s => s.datasets));
-  $('#grpN').textContent = `Mean over ${n} labelled datasets.`;
-  const lo = 0.4, hi = 1;
-  $('#grpRows').innerHTML = S.map(s => `<div class="row${s.method === 'AnchorMap' ? ' me' : ''}"><span>${esc(s.method)}</span><span class="bar"><i style="width:${((s.triplet - lo) / (hi - lo) * 100).toFixed(1)}%"></i><span class="chance" style="left:${((0.5 - lo) / (hi - lo) * 100).toFixed(1)}%"></span></span><span class="v">${(s.triplet * 100).toFixed(0)}%</span></div>`).join('')
-    + `<div class="note" style="margin-top:4px">Dashed line: a coin flip (50%). Bars start at 40%.</div>`;
-}).catch(() => { $('#grpRows').textContent = 'Data did not load.'; });
-
 /* ---------- rank-rank density ---------- */
 Promise.all([getJ('why/shepard.json'), getJ('why/index.json')]).then(([sh, ix]) => {
   const order = ['hierarchy', 'pbmc3k', 'mammoth', 'pbmc10k', 'mnist', 'llm_dbpedia', 'dino_cifar100'];
@@ -655,7 +635,7 @@ getJ('why/three.json').then(T3 => {
 getJ('why/ablation.json').then(A => {
   const C = [['knn', '10-NN recall', 0.05], ['trust', 'Trust', 0.02], ['cont', 'Continuity', 0.02], ['sp', 'Dist. Spearman', 0.15], ['triplet', 'Group order', 0.1]];
   const full = A.rows.find(r => r.key === 'full');
-  $('#ablNote').textContent = `Change against the full method, GPU, mean over ${A.datasets.length} datasets × 2 seeds; group order is the class-triplet test above. Magenta bars: worse; blue: better. The point-level global term carries most of the layout; the start layout does not matter. The Swiss roll is left out: unrolling it is the goal, and straight-line measures penalise that, which is also why the straight-line-only target scores a little higher here (the geodesic option shows its gain on geodesic measures such as DEMaP).`;
+  $('#ablNote').textContent = `Change against the full method, GPU, mean over ${A.datasets.length} datasets × 2 seeds; group order: for random triples of classes A, B, C, whether A is closer to B than to C both in the data and on the map. Magenta bars: worse; blue: better. The point-level global term carries most of the layout; the start layout does not matter. The Swiss roll is left out: unrolling it is the goal, and straight-line measures penalise that, which is also why the straight-line-only target scores a little higher here (the geodesic option shows its gain on geodesic measures such as DEMaP).`;
   const cell = (r, k, sc) => { if (r.key === 'full') return `<td><b>${r[k].toFixed(3)}</b></td>`;
     const d = r['d_' + k], w = Math.min(50, Math.abs(d) / sc * 50);
     return `<td>${d >= 0 ? '+' : '−'}${Math.abs(d).toFixed(3)}<span class="db"><i style="${d < 0 ? `right:50%;width:${w}%;background:var(--route)` : `left:50%;width:${w}%;background:#3a8fbf`}"></i><b></b></span></td>`; };
