@@ -254,7 +254,7 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
 
 <section class="band" id="speed"><div class="wrap">
  <div class="sec-head">
-  <h2 id="spTitle">Seconds, not minutes</h2>
+  <h2 id="spTitle">Ultra fast</h2>
   <p>Warm runs (the second fit in a process). GPU: one RTX 5070 Ti. CPU: 6 cores. Time includes the neighbour search and moving the data to the GPU.</p>
  </div>
  <div class="two">
@@ -619,9 +619,8 @@ getJ('results.json').then(R => {
   $('#spData').innerHTML = dk.slice(0, 6).map(k => `<button aria-pressed="${k === cur}" data-k="${k}">${esc(T[k].short)}</button>`).join('');
   function speed() {
     const t = T[cur], ms = Object.entries(t.methods).sort((a, b) => a[1].s - b[1].s), mx = Math.log10(Math.max(...ms.map(([, v]) => v.s)) * 1.2), mn = Math.log10(0.5);
-    $('#spTitle').textContent = `${t.short}, ${t.n.toLocaleString('en')} points: ${t.methods.anchormap ? t.methods.anchormap.s.toFixed(1) + ' s on a GPU, ' : ''}${t.methods.anchormapcpu ? Math.round(t.methods.anchormapcpu.s) + ' s on a CPU' : ''}`;
     $('#spRows').innerHTML = ms.map(([k, v]) => `<div class="row${k.startsWith('anchormap') ? ' me' : ''}"><span>${esc(v.name)} ${v.gpu ? 'GPU' : 'CPU'}</span><span class="bar"><i style="width:${Math.max(2, (Math.log10(v.s) - mn) / (mx - mn) * 100).toFixed(1)}%"></i></span><span class="v">${v.s < 10 ? v.s.toFixed(1) : Math.round(v.s)} s</span></div>`).join('')
-      + '<div class="note" style="margin-top:4px">Log scale.</div>';
+      + `<div class="note" style="margin-top:4px">${esc(t.short)}, ${t.n.toLocaleString('en')} points. Log scale.</div>`;
   }
   $('#spData').onclick = ev => { const b = ev.target.closest('button'); if (!b) return; cur = b.dataset.k;
     $('#spData').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b)); speed(); };
