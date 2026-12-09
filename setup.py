@@ -1,7 +1,8 @@
 """Native CPU loop: plain shared libraries (C ABI, loaded with ctypes), one per x86-64 level.
 
 Built as setuptools Extensions so that wheels carry them; they are not Python modules (no PyInit), so the export list
-is the library's own `an_*` C functions. Compilers: GCC/Clang with OpenMP on Linux and macOS (libomp), MSVC on Windows.
+is the library's own `an_*` C functions. Compilers: GCC/Clang with OpenMP on Linux and macOS (libomp), clang-cl with
+LLVM's OpenMP on Windows.
 """
 import glob
 import os
@@ -18,11 +19,16 @@ DEPENDS = [os.path.join(NAT, f) for f in ('anchor_native.cpp', 'fft2d.hpp', 'set
 X86 = platform.machine().lower() in ('x86_64', 'amd64', 'x64', 'i686')
 MSVC = sys.platform == 'win32'
 
+LLVM = os.environ.get('ANCHORMAP_LLVM', r'C:\Program Files\LLVM')
 if MSVC:
-    # /openmp:llvm: OpenMP 3.x (min/max reductions, collapse, simd); /fp:fast is not used so float semantics stay strict
-    COMMON = ['/O2', '/std:c++17', '/openmp:llvm', '/EHsc', '/DNOMINMAX']
-    OMP_L = []
-    LEVELS = [('_lib_v3', ['/arch:AVX2']), ('_lib_v2', [])] if X86 else [('_lib', [])]
+    # Windows: clang-cl (LLVM) with LLVM's OpenMP runtime. MSVC's own OpenMP lacks simd / non-rectangular collapse
+    # and MSVC has no __int128, which the native code uses. Same math flags as on Linux and macOS.
+    COMMON = ['/O2', '/std:c++17', '/openmp', '/EHsc', '/DNOMINMAX', '/D_USE_MATH_DEFINES',
+              '/clang:-fno-math-errno', '/clang:-fno-trapping-math', '/clang:-fassociative-math', '/clang:-freciprocal-math',
+              '/clang:-fno-signed-zeros']
+    OMP_L = [f'/LIBPATH:{os.path.join(LLVM, "lib")}', 'libomp.lib']
+    LEVELS = ([('_lib_v3', ['/clang:-march=x86-64-v3', '/clang:-mrecip=all']), ('_lib_v2', ['/clang:-march=x86-64-v2'])]
+              if X86 else [('_lib', [])])
 else:
     # fast-math pieces without -ffast-math (which would link crtfastmath: flush-to-zero for the whole process)
     COMMON = ['-O3', '-fno-math-errno', '-fno-trapping-math', '-fassociative-math', '-freciprocal-math', '-fno-signed-zeros',
@@ -51,6 +57,23 @@ def exported():
 class BuildLib(build_ext):
     def get_export_symbols(self, ext):
         return exported()          # not a Python module: no PyInit_<name>
+
+    def build_extensions(self):
+        if MSVC:
+            cc = self.compiler
+            if not getattr(cc, 'initialized', True):
+                cc.initialize()
+            clang = os.path.join(LLVM, 'bin', 'clang-cl.exe')
+            if not os.path.exists(clang):
+                raise RuntimeError(f'anchormap needs clang-cl (LLVM) on Windows: {clang} not found; set ANCHORMAP_LLVM')
+            cc.cc = clang
+            # no whole-program optimisation: link.exe cannot read clang's LTO objects
+            cc.compile_options = [o for o in cc.compile_options if o != '/GL']
+            cc.ldflags_shared = [o for o in cc.ldflags_shared if o != '/LTCG']
+            if hasattr(cc, '_ldflags'):
+                for k, v in list(cc._ldflags.items()):
+                    cc._ldflags[k] = [o for o in v if o != '/LTCG']
+        super().build_extensions()
 
 
 def lib(name, march):
