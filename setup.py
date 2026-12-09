@@ -68,7 +68,8 @@ class BuildLib(build_ext):
                 raise RuntimeError(f'anchormap needs clang-cl (LLVM) on Windows: {clang} not found; set ANCHORMAP_LLVM')
             cc.cc = clang
             # no whole-program optimisation: link.exe cannot read clang's LTO objects
-            cc.compile_options = [o for o in cc.compile_options if o != '/GL']
+            # static C++ runtime (/MT): no dependency on the user's msvcp140.dll version
+            cc.compile_options = ['/MT' if o == '/MD' else o for o in cc.compile_options if o != '/GL']
             cc.ldflags_shared = [o for o in cc.ldflags_shared if o != '/LTCG']
             if hasattr(cc, '_ldflags'):
                 for k, v in list(cc._ldflags.items()):

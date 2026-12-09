@@ -59,6 +59,8 @@ def _prebuilt():
 
 def _build():
     """Compile for this machine (source checkouts; cached by source hash)."""
+    if os.environ.get('ANCHORMAP_NO_BUILD') == '1':       # wheel tests: the prebuilt library must be found
+        raise RuntimeError('anchormap: no prebuilt CPU library found (ANCHORMAP_NO_BUILD=1)')
     flags = COMMON + (['-march=x86-64-v3', '-mrecip=all'] if _has_avx2_fma() else ['-march=x86-64-v2'] if _x86() else [])
     src = b''.join(open(os.path.join(HERE, f), 'rb').read() for f in ('anchor_native.cpp', 'fft2d.hpp', 'setup_kernels.inc', 'native3d.inc'))
     tag = hashlib.sha1(src + ' '.join(flags + LIBS).encode()).hexdigest()[:12]
