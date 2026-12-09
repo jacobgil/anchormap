@@ -1,6 +1,8 @@
 # AnchorMap
 
-**Dimensionality reduction that preserves the global layout.** Fast, on GPU or CPU, in 2-D or 3-D.
+**Dimensionality reduction that preserves the global layout.**\
+Maps you can reason about: when clusters look close, they are close.\
+Fast on GPU or CPU, 2-D or 3-D.
 
 By Jacob Gildenblat and Jens Pahnke.
 

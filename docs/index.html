@@ -40,7 +40,8 @@ nav a:hover{color:var(--route)}
 .mark{font-size:clamp(64px,15vw,210px);line-height:.9;letter-spacing:-.045em;font-weight:800;margin:0 0 clamp(14px,2vw,22px);background:linear-gradient(90deg,#ff5cad,#f39a4c 45%,#7fd0a8 75%,#62a8ff);-webkit-background-clip:text;background-clip:text;color:transparent}
 .tagrow{display:flex;flex-wrap:wrap;gap:14px 28px;align-items:center;justify-content:space-between}
 .tag{font-size:clamp(22px,2.8vw,36px);font-weight:800;letter-spacing:-.02em;line-height:1.12;margin:0;max-width:22em}
-.sub{color:#9fb2b8;font-size:18px;margin:10px 0 clamp(20px,3vw,34px)}
+.sub{color:#9fb2b8;font-size:18px;line-height:1.5;margin:10px 0 clamp(20px,3vw,34px)}
+.sub .by{font-size:15px;color:#7f959c}
 .inst{display:flex;align-items:stretch;border:1px solid #2c4757;border-radius:4px;overflow:hidden;background:#102530}
 .inst code{padding:11px 14px;font-size:16px;color:#eef3ef;white-space:nowrap}
 .inst button{font:600 14px Overpass,sans-serif;background:#eef3ef;color:#0b1820;border:0;padding:0 16px;cursor:pointer}
@@ -152,7 +153,7 @@ svg text{paint-order:stroke;stroke:var(--land);stroke-width:4px;fill:var(--ink);
   <p class="tag">Dimensionality reduction that preserves the global layout.</p>
   <div class="inst"><code id="pipcmd">pip install anchormap</code><button id="copy" type="button">Copy</button></div>
  </div>
- <p class="sub">Modern, fast, performant. GPU or CPU, 2-D or 3-D. By Jacob Gildenblat and Jens Pahnke.</p>
+ <p class="sub">Maps you can reason about: when clusters look close, they are close.<br>Fast on GPU or CPU, 2-D or 3-D.<br><span class="by">By Jacob Gildenblat and Jens Pahnke</span></p>
  <div class="bigfig">
   <div class="bf"><canvas id="bf0" aria-label="Original data in 3-D"></canvas><span class="bfl">The data, in 3-D</span></div>
   <div class="bf me"><canvas id="bf1" aria-label="AnchorMap"></canvas><span class="bfl"><b>AnchorMap</b></span></div>
