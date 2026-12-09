@@ -3,6 +3,14 @@
     from anchormap import AnchorMap
     Y = AnchorMap().fit_transform(X)          # GPU when available, else CPU
 """
+import os as _os
+import sys as _sys
+
+if _sys.platform == 'darwin':
+    # macOS wheels carry LLVM's OpenMP runtime, and faiss-cpu (and PyTorch) ship their own copy; two copies in one
+    # process abort with "OMP: Error #15" unless this is set. They are not used concurrently here.
+    _os.environ.setdefault('KMP_DUPLICATE_LIB_OK', 'TRUE')
+
 from anchormap._api import AnchorMap
 from anchormap._params import PRESETS
 
