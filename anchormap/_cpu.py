@@ -1,0 +1,282 @@
+"""CPU engine: NumPy / Numba / FAISS setup and the iteration loop in C++ (anchormap._native, OpenMP).
+
+Same algorithm as the GPU engine without the cluster heads: multiscale affinities, centres-first SMACOF start,
+FFT t-SNE, point LMC (global ranks, measured global target), cluster LMC on an e-means pool, rigid cluster moves,
+snapping, automatic late exaggeration.
+"""
+import math
+import os
+import time
+
+import numpy as np
+
+from anchormap._cpu_setup import (_pca, knn, cdist, classical_mds, smacof, local_offsets, centre_geodesic, _scatter2,
+                                  emeans)
+from anchormap import _cpu_kernels as CK
+
+
+def fit_cpu(X, p, threads=None, log=None):
+    """2-D embedding of X with resolved parameters p (anchormap._params.internal). Returns (Y, info)."""
+    run = _CPURun(p, threads, log)
+    Y = run.fit(X)
+    return Y, run.info
+
+
+class _CPURun:
+    def __init__(self, p, threads, log):
+        self.p = p
+        self.threads = threads
+        self._logf = log
+        self.info = {}
+
+    def _log(self, *a):
+        if self._logf:
+            self._logf(f'[{time.perf_counter() - self._t0:7.2f}s] ' + ' '.join(str(v) for v in a))
+
+    def fit(self, X):
+        self.threads = int(self.threads or CK.default_threads())
+        return self._fit(X)
+
+    def _fit(self, X):
+        p = self.p
+        self._t0 = time.perf_counter()
+        seed = int(p['random_state'])
+        rng = np.random.default_rng(seed)
+        X = np.asarray(X, dtype=np.float32)
+        n = len(X)
+        dk = min(X.shape[1], p['knn_dim'])
+        exact = float(n) * n * dk <= p['knn_exact_flops']
+        Xfull = None
+        if not exact:
+            # one PCA serves both: kNN on the leading knn_approx_dim components, LMC/centres on pca_dim
+            dk = min(X.shape[1], p['knn_approx_dim'])
+            if p.get('knn_cand', 0):
+                Xfull = X            # candidates re-ranked by exact distances in the full space
+            if X.shape[1] > dk and len(X) >= X.shape[1] and p.get('knn_approx_max', dk) > dk:
+                # as many components as reach 90 % of the variance, in [knn_approx_dim, knn_approx_max]: 100 keeps
+                # image pixels denoised (MNIST), text / image-model embeddings need more (LLM features: 256)
+                from anchormap._cpu_setup import pca_adaptive
+                X, dk = pca_adaptive(X, dk, p['knn_approx_max'])
+                self.info['knn_dims'] = dk
+            else:
+                X = _pca(X, dk, seed) if X.shape[1] > dk else X - X.mean(0)
+        x = (X[:, :p['pca_dim']].copy() if not exact else _pca(X, p['pca_dim'], seed)) if X.shape[1] > p['pca_dim'] \
+            else (X - X.mean(0)).astype(np.float32)
+        # Micro-centres first; points are then reordered by centre so that kNN neighbours (mostly in the same or
+        # nearby centres) are close in memory.
+        k = max(2, min(p['n_centers'], n // 4))
+        c, assign, cnt = emeans(x, k, seed=seed, threads=self.threads)
+        perm = np.argsort(assign, kind='stable'); inv = np.empty_like(perm); inv[perm] = np.arange(n)
+        X = X[perm]; x = np.ascontiguousarray(x[perm]); assign = assign[perm]
+        if exact:
+            xk = _pca(X, dk, seed) if X.shape[1] > dk else X - X.mean(0)
+            idx, dist = knn(xk, p['n_neighbors'], seed, exact_max=n, threads=self.threads)
+            del xk
+        elif Xfull is not None:
+            # HNSW candidates (knn_cand x k) on PCA-100, then exact full-space distances (recall ~.99)
+            kc_ = int(round(p['knn_cand'] * p['n_neighbors']))
+            cand, _ = knn(X, kc_, seed, exact_max=0, M=16, efc=64, efs=kc_ + 20, threads=self.threads)
+            Xf = np.ascontiguousarray(Xfull[perm] - Xfull.mean(0), np.float32)
+            idx, dist = CK.knn_rerank(Xf, cand, p['n_neighbors'], self.threads)
+            del Xf, cand, Xfull
+        else:
+            # HNSW (M 16, efConstruction 64) on PCA-100
+            idx, dist = knn(X, p['n_neighbors'], seed, exact_max=0, M=16, efc=64, efs=128, threads=self.threads)
+        knn10 = np.ascontiguousarray(idx[:, :10]) if p['global_target'] == 'test' else None
+        self._log('centres + knn')
+        ms = p['local_neighbors']
+        dd = np.maximum(dist[:, :ms], 1e-12)
+        okr = dd[:, 0] > 1e-9 * np.median(dd[:, -1])
+        dd = dd[okr] if okr.sum() > 100 else dd
+        self.info['intrinsic_dim'] = idim = float(1.0 / max(np.log(dd[:, -1:] / dd[:, :-1]).mean(1).mean(), 1e-6))
+        ws = CK.fuzzy_rows(dist, ms, self.threads)
+        wb = CK.perplexity_rows(dist, p['perplexity'], self.threads)
+        w = p['local_mix'] * ws / ws.sum(1, keepdims=True) + (1 - p['local_mix']) * wb / wb.sum(1, keepdims=True)
+        # (1 - b) (w_ij + w_ji) / 2 + b sqrt(w_ij w_ji): one-sided (hub) edges lose weight (b = 0: t-SNE's mean)
+        rowptr, col, ew, ei = CK.symmetric_edges_blend(idx, w, n, float(p['aff_geo']), self.threads)
+        ej = None                 # (the native path uses the CSR arrays; no int64 copy of the columns)
+        P = (ew / ew.sum()).astype(np.float32)
+        del idx, dist, w, ws, wb
+        self._log('affinities', len(col), 'edges; ID', round(idim, 2))
+        dc = cdist(c, c)
+        dim = int(p.get('dim', 2))
+        cy = smacof(dc, classical_mds(dc, dim), cnt.astype(np.float64), threads=self.threads)
+        cy = cy / cy.std() * p['init_scale'] / 3
+        y0 = cy[assign] + local_offsets(x, c, cy, assign, p['init_neighbours'])
+        y = np.ascontiguousarray(y0 / y0[:, 0].std() * 1e-2, dtype=np.float32)
+        gt = p['global_target']
+        lo_, hi_ = p['geo_id']
+        geo_w = (min(1.0, max(0.0, (hi_ - idim) / (hi_ - lo_))) if gt in ('auto', 'test')
+                 else {'euclidean': 0.0, 'geodesic': 1.0}.get(gt, gt))
+        geo_w = float(geo_w)
+        self.info['geodesic_weight'] = geo_w
+        Ggeo = centre_geodesic(c, p['geo_k']) if geo_w > 0 else np.zeros((1, 1), np.float32)
+        self._log('start layout')
+        pool = []
+        if p['cluster_weight'] > 0 or p['rigid'] > 0:
+            rows_ = assign[rng.integers(0, n, min(n, 65536))]
+            kmax = max(2, min(p['pool_kmax'], k // 2))
+            kmin = min(p['pool_kmin'], kmax)
+            kls = [int(round(math.exp(math.log(kmin) + rng.random() * (math.log(kmax) - math.log(kmin)))))
+                   for _ in range(p['pool_size'])]
+            xc32 = np.ascontiguousarray(x, np.float32)
+
+            def _entry(j):      # independent clusterings (own seeds), built in threads (native kernels release the GIL)
+                kl = kls[j]
+                cl, _, _ = CK.emeans(c, kl, seed=seed + 100 + j, threads=1, rows=rows_)
+                lab = cdist(c, cl).argmin(1)[assign]
+                mx, cn_ = CK.group_means(xc32, lab, kl)
+                cntl = cn_.astype(np.float32)
+                ok = cntl > 0
+                D = cdist(mx[ok], mx[ok])
+                iu = np.triu_indices(int(ok.sum()), 1)
+                return dict(lab=lab, kl=kl, cntl=cntl, ok=ok, iu=iu, dh=np.sqrt(D[iu]), D=D)
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max(1, int(self.threads or os.cpu_count() or 1))) as ex_:
+                pool = list(ex_.map(_entry, range(p['pool_size'])))
+            self._log('pool')
+        late = p['late_exaggeration']
+        late = (1 + min(2.0, max(0.0, (5 - idim) / 1.5))) if late == 'auto' else float(late)
+        self.info['late_exaggeration'] = late
+        upd = np.zeros_like(y); gains = np.ones_like(y)
+        total = p['early_iters'] + p['n_iter']
+        cntc = np.maximum(np.bincount(assign, minlength=k), 1).astype(np.float64)
+        pw = np.maximum(np.bincount(ei, weights=P, minlength=n), 1e-12).astype(np.float32)
+        m = min(p['lmc_points'], n); L = p['lmc_landmarks']
+        y = self._loop(y, upd, gains, x, rowptr, col, P, assign, k, Ggeo, geo_w, cntc, pw, pool, ei, ej, late,
+                       total, n, m, L, knn10)
+        self._log('done')
+        return y[inv]
+
+    def _loop(self, y, upd, gains, x, rowptr, col, P, assign, k, Ggeo, geo_w, cntc, pw, pool, ei, ej, late, total,
+              n, m, L, knn10):
+        """Iterations in C++: segments of rigid_every iterations; snapping and rigid moves run between segments."""
+        from anchormap._native import NativeLoop
+        p = self.p
+        threads = self.threads
+        self._csr = (rowptr, col)
+        nl = NativeLoop(x, rowptr, col, P, assign, k, Ggeo, geo_w, cntc, L, m, True, p['coherent_mix'],
+                        p['global_weight'], p['cluster_weight'] if pool else 0.0, p['fft_cell'], 2048, 1.0,
+                        threads, int(p['random_state']) + 7)
+        if y.shape[1] == 3:
+            nl.set(6, 3); nl.set(7, p.get('fft_cell3', 0.75)); nl.set(8, p.get('fft_max_n3', 128)); nl.set(9, p.get('exact_n3', 5000))
+        nl.set(0, 1); nl.set(1, 1)          # tiled LMC pass, robust FFT box
+        nl.set(2, 1)                        # point-LMC data side = global ranks
+        if p['lmc_reuse'] > 1:
+            nl.set(3, int(p['lmc_reuse']))  # point-LMC sample (and its data-side distances) reused for lmc_reuse steps
+        ts = [float(t_) for t_, _ in p['schedule']]; ws_ = [float(w_) for _, w_ in p['schedule']]
+        nl.sched(np.interp(np.arange(total) / max(1, total - 1), ts, ws_))
+        for q in pool:
+            nl.add_pool(q['lab'], q['kl'], q['cntl'], np.flatnonzero(q['ok']), q['iu'][0], q['iu'][1], q['dh'])
+        early_iters = p['early_iters']
+        late_end = early_iters + int(math.ceil(p['late_until'] * p['n_iter']))
+        snap_every = p['snap_every'] if p['snap_threshold'] else 0
+        rigid_every = p['rigid_every']
+        seg = max(1, min(rigid_every, snap_every or rigid_every))
+        it = 0
+        # global_target='test': after the early phase run test_iters iterations with the Euclidean target, rewind,
+        # run them with the ID-gated geodesic blend, keep the geodesic branch only when its sampled 10-NN overlap
+        # (data vs map) is higher by more than test_eps, else restore the Euclidean branch.
+        gT = int(p['test_iters'])
+        gtest = p['global_target'] == 'test' and geo_w > 0 and knn10 is not None and 0 < gT <= p['n_iter']
+        gphase = 0; gsnap = gE = qE = None
+        if gtest:
+            nl.set(4, 0.0); self.info['geodesic_weight'] = 0.0
+            gpts = np.random.default_rng(int(p['random_state']) + 31).permutation(n)[:min(4096, n)]
+
+            def glocal(y_):
+                from scipy.spatial import cKDTree
+                _, e_ = cKDTree(y_).query(y_[gpts], k=11, workers=threads)
+                e_ = np.where(e_[:, :1] == gpts[:, None], e_[:, 1:], e_[:, :10])     # drop the point itself
+                t_ = knn10[gpts]
+                return float((t_[:, :, None] == e_[:, None, :]).any(2).mean())
+            gsave = lambda: (y.copy(), upd.copy(), gains.copy(), nl.save_state())
+
+            def gload(st):
+                y[:] = st[0]; upd[:] = st[1]; gains[:] = st[2]; nl.load_state(st[3])
+        while True:
+            if gtest and gphase < 2:
+                if gphase == 0 and it == early_iters and gsnap is None:
+                    gsnap = gsave()
+                elif gphase == 0 and it == early_iters + gT:
+                    qE = glocal(y); gE = gsave(); gload(gsnap); gsnap = None
+                    nl.set(4, geo_w); gphase = 1; it = early_iters
+                elif gphase == 1 and it == early_iters + gT:
+                    qG = glocal(y); use = qG - qE > float(p['test_eps'])
+                    if not use:
+                        gload(gE); nl.set(4, 0.0)
+                    gE = None; gphase = 2
+                    self.info['global_test'] = dict(local_euclidean=qE, local_geodesic=qG, gate=geo_w,
+                                                     chose='geodesic' if use else 'euclidean')
+                    self.info['geodesic_weight'] = geo_w if use else 0.0
+            if it >= total:
+                break
+            early = it < early_iters
+            if snap_every and not early and it % snap_every == 0:
+                nl.snap(y, upd, gains, pw, p['snap_threshold'])
+            if pool and p['rigid'] > 0 and not early and it < p['rigid_until'] * total and it % rigid_every == 0:
+                y[:] = self._rigid(y, pool[(it // rigid_every) % len(pool)], ei, ej, P)
+            nxt = min(total, (it // seg + 1) * seg)
+            if it < early_iters < nxt:
+                nxt = early_iters
+            if gtest and gphase < 2 and it < early_iters + gT < nxt:
+                nxt = early_iters + gT
+            nl.run(y, upd, gains, it, nxt, early_iters, total, p['early_exaggeration'], late, late_end, p['lr_div'])
+            it = nxt
+            if it == early_iters:
+                self._log('early phase')
+        self.info['timing'] = {k_: round(float(v_), 3) for k_, v_ in zip(['attraction', 'repulsion', 'point_lmc', 'cluster+step'], nl.timing)}
+        self.info['timing'].update({f'lmc_{k_}': round(nl.L.an_last(nl.h, 3 + j), 3) for j, k_ in enumerate(['setup', 'pass1', 'pass2', 'scatter'])})
+        return y
+
+    def _rigid(self, y, item, ei, ej, P):
+        """Rigid cluster moves: SMACOF of the clusters' map means toward the data's cluster-mean distances, applied
+        as a translation per cluster (halved, then dropped, where it would stretch the kNN edges leaving it)."""
+        p = self.p
+        lab, kl, cntl, ok, D = item['lab'], item['kl'], item['cntl'], item['ok'], item['D']
+        idx = np.flatnonzero(ok)
+        gm = (_scatter2(lab, y, kl) / np.maximum(cntl, 1)[:, None])[idx]
+        dl = cdist(gm, gm)
+        Dp = D * (dl.sum() / max(D.sum(), 1e-12))
+        w = cntl[idx]
+        if 'smacof' not in item:      # weights are fixed per clustering: build W and the pseudo-inverse once
+            W_ = np.outer(w, w).astype(np.float64); W_ = W_ / W_.mean(); np.fill_diagonal(W_, 0)
+            V_ = -W_.copy(); np.fill_diagonal(V_, W_.sum(1))
+            J_ = np.full_like(V_, 1.0 / len(V_))
+            Vp_ = (np.linalg.inv(V_ + J_) if (W_.sum(1) > 0).all() else np.linalg.pinv(V_ + J_)) - J_
+            item['smacof'] = (W_, Vp_)
+        W_, Vp_ = item['smacof']
+        Dp64 = np.ascontiguousarray(Dp, dtype=np.float64); ys = np.ascontiguousarray(gm, dtype=np.float64)
+        floor = 1e-6 * float(Dp64.mean())
+        ys = CK.smacof_loop(W_, Dp64, ys, Vp_, floor, 30, 1)
+        tgt = ys.astype(np.float32) if np.isfinite(ys).all() else gm.astype(np.float32)
+        wn = (w / w.sum())[:, None]
+        mu_t = (wn * tgt).sum(0); mu_g = (wn * gm).sum(0)
+        H = ((tgt - mu_t) * wn).T @ (gm - mu_g)
+        U, _, Vt = np.linalg.svd(H)
+        R = U @ np.diag([1.0] * (gm.shape[1] - 1) + [np.sign(np.linalg.det(U @ Vt))]) @ Vt
+        tgt = (tgt - mu_t) @ R + mu_g
+        delta = np.zeros((kl, y.shape[1]), np.float32); delta[idx] = p['rigid'] * (tgt - gm)
+        if 'cross' not in item:      # kNN edges leaving each cluster (fixed per clustering): pair id a*kl+b
+            item['cross'] = item['cross32'] = CK.cross_edges(lab, self._csr[0], self._csr[1], P, kl, self.threads)
+        ce, cj, cp, pid = item['cross']
+        # seam(delta)[a] = sum over a's leaving edges of p |(y_i - y_j) + (delta_a - delta_b)|^2
+        #               = S0[a] + 2 sum_b V[a,b].(delta_a - delta_b) + sum_b W[a,b] |delta_a - delta_b|^2
+        kk = kl * kl
+        if 'seamW' not in item:
+            item['seamW'] = np.bincount(pid, weights=cp, minlength=kk).reshape(kl, kl)
+        W = item['seamW']
+        from anchormap._native import seam as _seam
+        V, S0 = _seam(item, y, kl, self.threads)
+
+        def seam(d_):
+            dd = d_[:, None, :] - d_[None, :, :]                       # [a, b, dim]
+            return S0 + 2 * (V * dd).sum((1, 2)) + (W * (dd * dd).sum(2)).sum(1)
+        before = np.maximum(S0, 1e-12)
+        for _ in range(3):
+            bad = seam(delta) > p['rigid_seam'] * before
+            if not bad.any():
+                break
+            delta[bad] *= 0.5
+        delta[seam(delta) > p['rigid_seam'] * before] = 0
+        return (y + delta[lab]).astype(np.float32)

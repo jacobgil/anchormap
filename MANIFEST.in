@@ -1,0 +1,3 @@
+include README.md LICENSE
+recursive-include anchormap/_native *.cpp *.hpp *.h *.inc *.md
+recursive-include tests_pkg *.py

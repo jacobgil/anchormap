@@ -1,0 +1,854 @@
+// Native CPU loop for anchor.cpu (AnchorCPU): whole stretches of iterations in C++ (OpenMP threads, AVX2/FMA by the
+// compiler, pocketfft single precision). Same algorithm and update as the numba kernels in anchor/cpu.py:
+//   attraction (Student-t, CSR edges)  +  FFT repulsion (quadratic Lagrange spreading, FIt-SNE style)
+//   + point LMC (65k points x 64 landmarks, sqrt map vs sqrt data distance, ID-gated geodesic blend, centre coherence)
+//   + cluster LMC (pool of clusterings, one per iteration)  ->  openTSNE step (gains, momentum, step cap) + centring.
+// Python keeps the setup and the occasional rigid moves / snapping, calling run() between them.
+// Build: see anchor/native/build.sh.  C ABI (ctypes), no Python headers needed.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <vector>
+#include <cstdlib>
+#include "fft2d.hpp"
+// FFT: pocketfft 1-D plans in our OpenMP pool (fft2d.hpp). The buffers keep FFTW's complex layout (float[2]).
+typedef float fftwf_complex[2];
+#ifdef _MSC_VER
+#include <malloc.h>
+static inline void* an_alloc(size_t bytes) { return _aligned_malloc((bytes + 63) / 64 * 64, 64); }
+static inline void an_aligned_free(void* p) { _aligned_free(p); }
+#else
+static inline void* an_alloc(size_t bytes) { return std::aligned_alloc(64, (bytes + 63) / 64 * 64); }
+static inline void an_aligned_free(void* p) { std::free(p); }
+#endif
+static inline float* fftwf_alloc_real(size_t n) { return (float*)an_alloc(n * sizeof(float)); }
+static inline fftwf_complex* fftwf_alloc_complex(size_t n) { return (fftwf_complex*)an_alloc(n * sizeof(fftwf_complex)); }
+static inline void fftwf_free(void* p) { an_aligned_free(p); }
+#include <omp.h>
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
+
+
+namespace {
+
+struct Plan3;
+struct Pool {                 // one clustering of the pool
+    std::vector<int32_t> lab; int kl = 0;
+    std::vector<float> cntl;  // [kl]
+    std::vector<int32_t> ok;  // ids of non-empty clusters [nok]
+    std::vector<int32_t> iu0, iu1;  // pairs (positions in ok)
+    std::vector<double> dh;   // data target per pair
+};
+
+struct FFTPlan {
+    int N = 0;
+    float* grid = nullptr;            // [3][N][N] real
+    fftwf_complex* F = nullptr;       // [3][N][N/2+1]
+    float* kgrid = nullptr;           // [2][N][N]
+    fftwf_complex* KF = nullptr;      // [2][N][N/2+1]
+    float* phi = nullptr;             // [4][N][N]
+    fftwf_complex* T = nullptr;       // [4][N][N/2+1] products
+    std::shared_ptr<FFT2> fft;
+};
+
+struct KernCache { int N; int64_t rung; fftwf_complex* KF; };
+
+struct Rng {                  // xoshiro128+ style splitmix64 stream
+    uint64_t s;
+    explicit Rng(uint64_t seed) : s(seed * 0x9E3779B97F4A7C15ULL + 1) {}
+    inline uint64_t next() { uint64_t z = (s += 0x9E3779B97F4A7C15ULL); z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                             z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL; return z ^ (z >> 31); }
+    inline int64_t below(int64_t n) { return (int64_t)((unsigned __int128)next() * (uint64_t)n >> 64); }
+};
+
+struct Ctx {
+    int64_t n; int D; const float* x;            // data [n][D] (PCA space), reordered by centre
+    const int64_t* rowptr; const int32_t* col; const float* P;
+    const int32_t* assign; int kc; const float* G; float geo_w; const double* cntc;
+    int L; int64_t m; int coherent; float mix; float lmc_w; float gmics_w;
+    float cell; int max_n; float alpha; int nthreads;
+    Rng rng;
+    std::vector<Pool> pool;
+    std::map<int, FFTPlan> plans;
+    std::vector<int> fastN;
+    // buffers
+    std::vector<float> attr, rep, extra, Bbuf, Abuf, gq, XT, GL, ylm;
+    std::vector<double> gl;      // [n][2] LMC gradient (double, as numba g_l_buf)
+    std::vector<int64_t> pts; std::vector<int32_t> lm;
+    std::vector<float> tgrid;    // per-thread spreading grids
+    std::vector<float> interp;   // [n][5]
+    std::vector<float> xsq; int tiled = 1; int robust = 1; int64_t last_nout = 0;
+    std::vector<int32_t> outl; std::vector<uint8_t> isout; std::vector<KernCache> kcache;
+    double lastZ = 0, last_r = 0, last_rg = 0;
+    std::vector<float> sched;    // per-iteration factor on point + cluster LMC (lmc_sched), empty = 1 after early
+    float gscale = 1.f;          // current factor
+    int reuse = 1; int64_t lmc_calls = 0; double sb_c = 0, sbb_c = 0;   // lmc sample reuse (data side fixed for `reuse` steps)
+    int rank_global = 0;         // lmc_rank 'global': data side -> its global rank (empirical CDF, quantile table)
+    std::vector<float> lut; float lut_lo = 0.f, lut_inv = 0.f;   // CDF on 16384 uniform bins of the data side
+    double tl[4] = {0, 0, 0, 0};   // point LMC stages: setup, pass 1, pass 2, scatter
+    int sym_attr = 1;              // attraction over the upper triangle (P is symmetric): half the edge traffic
+    std::vector<int64_t> urp; std::vector<int32_t> ucol; std::vector<float> uP, tbuf;
+    int dim = 2;                   // 3: n_components=3 (native3d.inc)
+    float cell3 = 0.75f; int max_n3 = 128; int n3_grow = 0; int64_t exact3 = 0; std::shared_ptr<Plan3> p3;
+    Ctx(uint64_t seed) : rng(seed) {}
+};
+
+// ------------------------------------------------------------------------------------------------ attraction
+void attraction(const Ctx& c, const float* y, float* out) {
+    const float inv_dof = 1.0f / c.alpha;
+#pragma omp parallel for schedule(dynamic, 2048)
+    for (int64_t i = 0; i < c.n; ++i) {
+        float a0 = 0.f, a1 = 0.f; const float yi0 = y[2 * i], yi1 = y[2 * i + 1];
+        for (int64_t e = c.rowptr[i]; e < c.rowptr[i + 1]; ++e) {
+            const int32_t j = c.col[e];
+            const float d0 = yi0 - y[2 * j], d1 = yi1 - y[2 * j + 1];
+            const float f = c.P[e] / (1.f + (d0 * d0 + d1 * d1) * inv_dof);
+            a0 += f * d0; a1 += f * d1;
+        }
+        out[2 * i] = a0; out[2 * i + 1] = a1;
+    }
+}
+
+// Same forces from the upper triangle of the symmetric P: each pair read once, f_ij added to i and subtracted from j
+// (per-thread force buffers, then a sum). The edge arrays are the memory traffic of this step, so this halves it.
+void attraction_sym(Ctx& c, const float* y, float* out) {
+    const int64_t n = c.n; const int T = c.nthreads;
+    if (c.urp.empty()) {
+        c.urp.assign((size_t)n + 1, 0);
+        for (int64_t i = 0; i < n; ++i) { int64_t k = 0; for (int64_t e = c.rowptr[i]; e < c.rowptr[i + 1]; ++e) k += c.col[e] > i; c.urp[i + 1] = c.urp[i] + k; }
+        c.ucol.resize((size_t)c.urp[n]); c.uP.resize((size_t)c.urp[n]);
+#pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < n; ++i) { int64_t p = c.urp[i]; for (int64_t e = c.rowptr[i]; e < c.rowptr[i + 1]; ++e) if (c.col[e] > i) { c.ucol[p] = c.col[e]; c.uP[p] = c.P[e]; ++p; } }
+        c.tbuf.resize((size_t)T * 2 * n);
+    }
+    const float inv_dof = 1.0f / c.alpha;
+    float* tb = c.tbuf.data();
+#pragma omp parallel num_threads(T)
+    {
+        const int t = omp_get_thread_num();
+        float* f = tb + (int64_t)t * 2 * n;
+        std::memset(f, 0, sizeof(float) * 2 * n);
+        const int64_t chunk = (n + T - 1) / T, s0 = t * chunk, s1 = std::min(n, s0 + chunk);
+        for (int64_t i = s0; i < s1; ++i) {
+            float a0 = 0.f, a1 = 0.f; const float yi0 = y[2 * i], yi1 = y[2 * i + 1];
+            for (int64_t e = c.urp[i]; e < c.urp[i + 1]; ++e) {
+                const int32_t j = c.ucol[e];
+                const float d0 = yi0 - y[2 * j], d1 = yi1 - y[2 * j + 1];
+                const float q = c.uP[e] / (1.f + (d0 * d0 + d1 * d1) * inv_dof);
+                a0 += q * d0; a1 += q * d1;
+                f[2 * j] -= q * d0; f[2 * j + 1] -= q * d1;
+            }
+            f[2 * i] += a0; f[2 * i + 1] += a1;
+        }
+    }
+#pragma omp parallel for schedule(static) num_threads(T)
+    for (int64_t k = 0; k < 2 * n; ++k) { float s_ = 0.f; for (int t = 0; t < T; ++t) s_ += tb[(int64_t)t * 2 * n + k]; out[k] = s_; }
+}
+
+// ------------------------------------------------------------------------------------------------ FFT repulsion
+FFTPlan& plan_for(Ctx& c, int N) {
+    auto it = c.plans.find(N);
+    if (it != c.plans.end()) return it->second;
+    FFTPlan p; p.N = N; const int NC = N / 2 + 1;
+    p.grid = fftwf_alloc_real(3 * N * N); p.F = fftwf_alloc_complex(3 * N * NC);
+    p.kgrid = fftwf_alloc_real(2 * N * N); p.KF = fftwf_alloc_complex(2 * N * NC);
+    p.phi = fftwf_alloc_real(4 * N * N); p.T = fftwf_alloc_complex(4 * N * NC);
+    p.fft = std::make_shared<FFT2>(N);
+    return c.plans.emplace(N, p).first->second;
+}
+
+inline void lag3(float t, float* w) { w[0] = 0.5f * t * (t - 1.f); w[1] = 1.f - t * t; w[2] = 0.5f * t * (t + 1.f); }
+
+// Kernel spectra for grid size N and spacing h (rounded up to a 5% geometric ladder: cached per rung)
+const fftwf_complex* kernels_for(Ctx& c, FFTPlan& p, int N, int64_t rung, double h) {
+    for (auto& k : c.kcache) if (k.N == N && k.rung == rung) return k.KF;
+    const int NC = N / 2 + 1; const int64_t NN = (int64_t)N * N; const double a = c.alpha;
+#pragma omp parallel for
+    for (int r = 0; r < N; ++r) {
+        const double o0 = (r <= N / 2 ? r : r - N) * h;
+        for (int s = 0; s < N; ++s) {
+            const double o1 = (s <= N / 2 ? s : s - N) * h;
+            const double w1 = std::pow(1.0 + (o0 * o0 + o1 * o1) / a, -a);
+            p.kgrid[(int64_t)r * N + s] = (float)w1;
+            p.kgrid[NN + (int64_t)r * N + s] = (float)(a == 1.0 ? w1 * w1 : std::pow(w1, 1.0 + 1.0 / a));
+        }
+    }
+    p.fft->forward(p.kgrid, (std::complex<float>*)p.KF, 2, N);
+    if (c.kcache.size() >= 8) { fftwf_free(c.kcache.front().KF); c.kcache.erase(c.kcache.begin()); }
+    KernCache k{N, rung, fftwf_alloc_complex(2 * (int64_t)N * NC)};
+    std::memcpy(k.KF, p.KF, sizeof(fftwf_complex) * 2 * (int64_t)N * NC);
+    c.kcache.push_back(k);
+    return c.kcache.back().KF;
+}
+
+inline void kern_pair(double d2, double a, float& k, float& kk) {
+    if (a == 1.0) { k = (float)(1.0 / (1.0 + d2)); kk = k * k; }
+    else { const double w = std::pow(1.0 + d2 / a, -a); k = (float)w; kk = (float)std::pow(w, 1.0 + 1.0 / a); }
+}
+
+double repulsion(Ctx& c, const float* y, float* rep) {
+    const int64_t n = c.n;
+    float lo0 = y[0], lo1 = y[1], hi0 = y[0], hi1 = y[1];
+#pragma omp parallel for reduction(min : lo0, lo1) reduction(max : hi0, hi1)
+    for (int64_t i = 0; i < n; ++i) {
+        lo0 = std::min(lo0, y[2 * i]); hi0 = std::max(hi0, y[2 * i]);
+        lo1 = std::min(lo1, y[2 * i + 1]); hi1 = std::max(hi1, y[2 * i + 1]);
+    }
+    // Robust grid: when a few far points stretch the map, the grid covers the 0.5-99.5% box (+25% margin) and the
+    // points outside it get exact pairwise repulsion with every point (n x outliers; the grid would otherwise grow
+    // with the outliers' extent, not with n).
+    double b0 = lo0, b1 = lo1, e0 = hi0, e1 = hi1;
+    std::vector<int32_t>& outl = c.outl; outl.clear();
+    if ((int64_t)c.isout.size() != n) c.isout.assign(n, 0);
+    if (c.robust && n >= 1000) {
+        const int S = (int)std::min<int64_t>(n, 8192);
+        std::vector<float> v0(S), v1(S);
+        for (int k = 0; k < S; ++k) { const int64_t i = (int64_t)k * n / S; v0[k] = y[2 * i]; v1[k] = y[2 * i + 1]; }
+        const int ql = (int)(0.005 * S), qh = std::max(ql, (int)std::ceil(0.995 * S) - 1);
+        std::nth_element(v0.begin(), v0.begin() + ql, v0.end()); const float q0l = v0[ql];
+        std::nth_element(v0.begin(), v0.begin() + qh, v0.end()); const float q0h = v0[qh];
+        std::nth_element(v1.begin(), v1.begin() + ql, v1.end()); const float q1l = v1[ql];
+        std::nth_element(v1.begin(), v1.begin() + qh, v1.end()); const float q1h = v1[qh];
+        const double er = std::max((double)q0h - q0l, (double)q1h - q1l), mg = 0.25 * er + 2.0 * c.cell;
+        const double rb0 = q0l - mg, rb1 = q1l - mg, re0 = q0h + mg, re1 = q1h + mg;
+        const double full = std::max((double)hi0 - lo0, (double)hi1 - lo1);
+        if (full > 1.5 * std::max(re0 - rb0, re1 - rb1)) {
+            for (int64_t i = 0; i < n; ++i) {
+                const bool o = y[2 * i] < rb0 || y[2 * i] > re0 || y[2 * i + 1] < rb1 || y[2 * i + 1] > re1;
+                c.isout[i] = o; if (o) outl.push_back((int32_t)i);
+            }
+            if ((int64_t)outl.size() > n / 50) {          // not a few strays: whole-map grid
+                for (int32_t i : outl) c.isout[i] = 0;
+                outl.clear();
+            } else { b0 = rb0; b1 = rb1; e0 = re0; e1 = re1; }
+        }
+    }
+    const uint8_t* isout = c.isout.data();
+    const bool any_out = !outl.empty();
+    const double extent = std::max(e0 - b0, e1 - b1) + 1e-6;
+    const int need = 2 * (std::min(c.max_n / 2 - 3, std::max(30, (int)(extent / c.cell) + 2)) + 3);
+    int N = c.fastN.back();
+    for (int v : c.fastN) if (v >= need) { N = v; break; }
+    N = std::min(N, c.max_n);
+    const int G = N / 2 - 2;
+    const double h_need = extent / (G - 3);
+    const int64_t rung = (int64_t)std::ceil(std::log(h_need / 1e-4) / std::log(1.05));
+    const double h = 1e-4 * std::pow(1.05, (double)rung);          // >= h_need: the grid still covers the box
+    const double L0 = b0 - h, L1 = b1 - h, inv_h = 1.0 / h;
+    FFTPlan& p = plan_for(c, N);
+    const int NC = N / 2 + 1; const int64_t NN = (int64_t)N * N;
+    const double a = c.alpha;
+    const fftwf_complex* KF = kernels_for(c, p, N, rung, h);
+    // spread (per-thread grids over the used G x G block, then a parallel sum)
+    const int T = c.nthreads;
+    const int64_t GG = (int64_t)G * G;
+    if ((int64_t)c.tgrid.size() < (int64_t)T * 3 * GG) c.tgrid.resize((size_t)T * 3 * GG);
+    float* tg = c.tgrid.data();
+#pragma omp parallel num_threads(T)
+    {
+        const int t = omp_get_thread_num();
+        float* g = tg + (int64_t)t * 3 * GG;
+        std::memset(g, 0, sizeof(float) * 3 * GG);
+        const int64_t chunk = (n + T - 1) / T, s0 = t * chunk, s1 = std::min(n, s0 + chunk);
+        float wx[3], wy[3];
+        for (int64_t i = s0; i < s1; ++i) {
+            if (any_out && isout[i]) continue;
+            const double g0 = (y[2 * i] - L0) * inv_h, g1 = (y[2 * i + 1] - L1) * inv_h;
+            const double c0 = std::min(std::max(std::floor(g0 + 0.5), 1.0), G - 2.0), c1 = std::min(std::max(std::floor(g1 + 0.5), 1.0), G - 2.0);
+            lag3((float)(g0 - c0), wx); lag3((float)(g1 - c1), wy);
+            const int64_t b = ((int64_t)c0 - 1) * G + (int64_t)c1 - 1;
+            const float v0 = y[2 * i], v1 = y[2 * i + 1];
+            for (int aa = 0; aa < 3; ++aa)
+                for (int cc = 0; cc < 3; ++cc) {
+                    const float w = wx[aa] * wy[cc]; const int64_t k = b + aa * G + cc;
+                    g[k] += w; g[GG + k] += w * v0; g[2 * GG + k] += w * v1;
+                }
+        }
+    }
+    std::memset(p.grid, 0, sizeof(float) * 3 * NN);
+#pragma omp parallel for collapse(2)
+    for (int ch = 0; ch < 3; ++ch)
+        for (int r = 0; r < G; ++r)
+            for (int s_ = 0; s_ < G; ++s_) {
+                float v = 0.f; const int64_t k = (int64_t)ch * GG + (int64_t)r * G + s_;
+                for (int t = 0; t < T; ++t) v += tg[(int64_t)t * 3 * GG + k];
+                p.grid[(int64_t)ch * NN + (int64_t)r * N + s_] = v;
+            }
+    p.fft->forward(p.grid, (std::complex<float>*)p.F, 3, G);         // rows >= G are zero padding
+    const int64_t NNC = (int64_t)N * NC;
+    const float scale = 1.f / (float)NN;
+#pragma omp parallel for
+    for (int64_t k = 0; k < NNC; ++k) {
+        const float k1r = KF[k][0], k1i = KF[k][1], k2r = KF[NNC + k][0], k2i = KF[NNC + k][1];
+        const float f0r = p.F[k][0], f0i = p.F[k][1];
+        p.T[k][0] = (f0r * k1r - f0i * k1i) * scale; p.T[k][1] = (f0r * k1i + f0i * k1r) * scale;
+        for (int ch = 0; ch < 3; ++ch) {
+            const float fr = p.F[ch * NNC + k][0], fi = p.F[ch * NNC + k][1];
+            p.T[(ch + 1) * NNC + k][0] = (fr * k2r - fi * k2i) * scale; p.T[(ch + 1) * NNC + k][1] = (fr * k2i + fi * k2r) * scale;
+        }
+    }
+    p.fft->inverse((std::complex<float>*)p.T, p.phi, 4, G);          // only rows < G are read back
+    float kself[3][3];
+    for (int aa = 0; aa < 3; ++aa) for (int cc = 0; cc < 3; ++cc) kself[aa][cc] = (float)std::pow(1.0 + (aa * aa + cc * cc) * h * h / a, -a);
+    double zs = 0.0;
+    float* io = c.interp.data();
+    const int64_t no = (int64_t)outl.size(); const int32_t* ol = outl.data();
+#pragma omp parallel for reduction(+ : zs) schedule(static)
+    for (int64_t i = 0; i < n; ++i) {
+        if (any_out && isout[i]) continue;
+        float wx[3], wy[3];
+        const double g0 = (y[2 * i] - L0) * inv_h, g1 = (y[2 * i + 1] - L1) * inv_h;
+        const double c0 = std::min(std::max(std::floor(g0 + 0.5), 1.0), G - 2.0), c1 = std::min(std::max(std::floor(g1 + 0.5), 1.0), G - 2.0);
+        lag3((float)(g0 - c0), wx); lag3((float)(g1 - c1), wy);
+        const int64_t b = ((int64_t)c0 - 1) * N + (int64_t)c1 - 1;
+        float acc[4] = {0, 0, 0, 0};
+        for (int aa = 0; aa < 3; ++aa)
+            for (int cc = 0; cc < 3; ++cc) {
+                const float w = wx[aa] * wy[cc]; const int64_t k = b + aa * N + cc;
+                acc[0] += w * p.phi[k]; acc[1] += w * p.phi[NN + k]; acc[2] += w * p.phi[2 * NN + k]; acc[3] += w * p.phi[3 * NN + k];
+            }
+        float s = 0.f;
+        for (int aa = 0; aa < 3; ++aa) for (int cc = 0; cc < 3; ++cc) {
+            const float w = wx[aa] * wy[cc];
+            for (int a2 = 0; a2 < 3; ++a2) for (int c2 = 0; c2 < 3; ++c2)
+                s += w * wx[a2] * wy[c2] * kself[std::abs(aa - a2)][std::abs(cc - c2)];
+        }
+        // exact interaction with the outliers (grid holds the inliers only)
+        float zo = 0.f, fo0 = 0.f, fo1 = 0.f;
+        for (int64_t u = 0; u < no; ++u) {
+            const int64_t o = ol[u]; const float d0 = y[2 * i] - y[2 * o], d1 = y[2 * i + 1] - y[2 * o + 1];
+            float k_, kk_; kern_pair((double)d0 * d0 + (double)d1 * d1, a, k_, kk_);
+            zo += k_; fo0 += kk_ * d0; fo1 += kk_ * d1;
+        }
+        io[5 * i] = acc[0]; io[5 * i + 1] = acc[1]; io[5 * i + 2] = acc[2] - fo0; io[5 * i + 3] = acc[3] - fo1; io[5 * i + 4] = s;
+        zs += (double)acc[0] - (double)s + zo;
+    }
+    // outlier rows: exact sums over every other point
+    std::vector<float> ofo((size_t)2 * no);
+    double zo_rows = 0.0;
+#pragma omp parallel for reduction(+ : zo_rows) schedule(dynamic, 1)
+    for (int64_t u = 0; u < no; ++u) {
+        const int64_t o = ol[u]; double z = 0, f0 = 0, f1 = 0;
+        for (int64_t j = 0; j < n; ++j) {
+            if (j == o) continue;
+            const float d0 = y[2 * o] - y[2 * j], d1 = y[2 * o + 1] - y[2 * j + 1];
+            float k_, kk_; kern_pair((double)d0 * d0 + (double)d1 * d1, a, k_, kk_);
+            z += k_; f0 += kk_ * d0; f1 += kk_ * d1;
+        }
+        ofo[2 * u] = (float)f0; ofo[2 * u + 1] = (float)f1; zo_rows += z;
+    }
+    const double Z = std::max(zs + zo_rows, 1e-12);
+    const float iz = (float)(1.0 / Z);
+#pragma omp parallel for
+    for (int64_t i = 0; i < n; ++i) {
+        if (any_out && isout[i]) continue;
+        rep[2 * i] = (y[2 * i] * io[5 * i + 1] - io[5 * i + 2]) * iz;
+        rep[2 * i + 1] = (y[2 * i + 1] * io[5 * i + 1] - io[5 * i + 3]) * iz;
+    }
+    for (int64_t u = 0; u < no; ++u) { rep[2 * (int64_t)ol[u]] = ofo[2 * u] * iz; rep[2 * (int64_t)ol[u] + 1] = ofo[2 * u + 1] * iz; }
+    c.last_nout = no;
+    return Z;
+}
+
+// ------------------------------------------------------------------------------------------------ point LMC
+// Fused: data distances (landmarks as the vector dimension), A/B and the correlation sums, then the gradient per
+// sample and its scatter (+ centre coherence) into c.gl (double [n][2]).
+void lmc_finish(Ctx& c, const float* y, double sa, double sb, double saa, double sbb, double sab, double tp1);
+void point_lmc(Ctx& c, const float* y) {
+    const double tps = omp_get_wtime();
+    const int64_t m = c.m; const int L = c.L, D = c.D;
+    const bool fresh = (c.lmc_calls++ % c.reuse) == 0 || c.lut.empty() != !c.rank_global;
+    if (!fresh) {
+        // Reuse the previous sample (points, landmarks, data-side B): only the map side A and the cross sums change.
+        for (int l = 0; l < L; ++l) { c.ylm[2 * l] = y[2 * (int64_t)c.lm[l]]; c.ylm[2 * l + 1] = y[2 * (int64_t)c.lm[l] + 1]; }
+        const float* B = c.Bbuf.data(); float* Ab = c.Abuf.data(); const float* yl = c.ylm.data();
+        double sa = 0, saa = 0, sab = 0;
+        const double tq0 = omp_get_wtime(); c.tl[0] += tq0 - tps;
+#pragma omp parallel for reduction(+ : sa, saa, sab) schedule(static)
+        for (int64_t q = 0; q < m; ++q) {
+            const int64_t i = c.pts[q]; const float yi0 = y[2 * i], yi1 = y[2 * i + 1];
+            const float* Bq = B + q * L; float* Aq = Ab + q * L;
+            float ta = 0, taa = 0, tab = 0;
+#pragma omp simd reduction(+ : ta, taa, tab)
+            for (int l = 0; l < L; ++l) {
+                const float d0 = yi0 - yl[2 * l], d1 = yi1 - yl[2 * l + 1];
+                const float av = std::sqrt(std::sqrt(d0 * d0 + d1 * d1) + 1e-6f);
+                Aq[l] = av; ta += av; taa += av * av; tab += av * Bq[l];
+            }
+            sa += ta; saa += taa; sab += tab;
+        }
+        const double tq1 = omp_get_wtime(); c.tl[1] += tq1 - tq0;
+        lmc_finish(c, y, sa, c.sb_c, saa, c.sbb_c, sab, tq1);
+        return;
+    }
+    for (int64_t q = 0; q < m; ++q) c.pts[q] = c.rng.below(c.n);
+    for (int l = 0; l < L; ++l) c.lm[l] = (int32_t)c.rng.below(c.n);
+    for (int t = 0; t < D; ++t) for (int l = 0; l < L; ++l) c.XT[(int64_t)t * L + l] = c.x[(int64_t)c.lm[l] * D + t];
+    if (c.geo_w > 0) {
+#pragma omp parallel for
+        for (int k = 0; k < c.kc; ++k) for (int l = 0; l < L; ++l) c.GL[(int64_t)k * L + l] = c.G[(int64_t)k * c.kc + c.assign[c.lm[l]]];
+    }
+    for (int l = 0; l < L; ++l) { c.ylm[2 * l] = y[2 * (int64_t)c.lm[l]]; c.ylm[2 * l + 1] = y[2 * (int64_t)c.lm[l] + 1]; }
+    double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+    float* B = c.Bbuf.data(); float* Ab = c.Abuf.data(); const float* XT = c.XT.data(); const float* GL = c.GL.data(); const float* yl = c.ylm.data();
+    const float gw = c.geo_w;
+    const double tp0 = omp_get_wtime(); c.tl[0] += tp0 - tps;
+    // landmark squared norms (exact, from x)
+    alignas(32) float lsq[256];
+    for (int l = 0; l < L; ++l) { float s_ = 0.f; const float* xl = c.x + (int64_t)c.lm[l] * D; for (int t = 0; t < D; ++t) s_ += xl[t] * xl[t]; lsq[l] = s_; }
+    const float* xsq = c.xsq.data();
+    const bool tiled = c.tiled && (L % 16 == 0);
+    const int NL = 16385;
+    const bool rk = c.rank_global && !c.lut.empty();
+    const float* lt = c.lut.data(); const float lo_ = c.lut_lo, inv_ = c.lut_inv;
+#pragma omp parallel for reduction(+ : sa, sb, saa, sbb, sab) schedule(static)
+    for (int64_t q0 = 0; q0 < m; q0 += 4) {
+        const int np = (int)std::min<int64_t>(4, m - q0);
+        alignas(32) float dd[4][256];
+        const float* xr[4];
+        for (int p = 0; p < 4; ++p) xr[p] = c.x + c.pts[q0 + std::min(p, np - 1)] * D;
+        if (tiled) {
+            // 4 points x 16 landmarks of dot products in 8 AVX2 accumulators: per data dimension 2 loads, 4 broadcasts, 8 FMAs
+#if defined(__AVX2__) && defined(__FMA__)
+            for (int lb = 0; lb < L; lb += 16) {
+                __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+                __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps(), a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
+                for (int t = 0; t < D; ++t) {
+                    const __m256 v0 = _mm256_loadu_ps(XT + (int64_t)t * L + lb), v1 = _mm256_loadu_ps(XT + (int64_t)t * L + lb + 8);
+                    __m256 b = _mm256_broadcast_ss(xr[0] + t); a00 = _mm256_fmadd_ps(b, v0, a00); a01 = _mm256_fmadd_ps(b, v1, a01);
+                    b = _mm256_broadcast_ss(xr[1] + t); a10 = _mm256_fmadd_ps(b, v0, a10); a11 = _mm256_fmadd_ps(b, v1, a11);
+                    b = _mm256_broadcast_ss(xr[2] + t); a20 = _mm256_fmadd_ps(b, v0, a20); a21 = _mm256_fmadd_ps(b, v1, a21);
+                    b = _mm256_broadcast_ss(xr[3] + t); a30 = _mm256_fmadd_ps(b, v0, a30); a31 = _mm256_fmadd_ps(b, v1, a31);
+                }
+                _mm256_store_ps(&dd[0][lb], a00); _mm256_store_ps(&dd[0][lb + 8], a01);
+                _mm256_store_ps(&dd[1][lb], a10); _mm256_store_ps(&dd[1][lb + 8], a11);
+                _mm256_store_ps(&dd[2][lb], a20); _mm256_store_ps(&dd[2][lb + 8], a21);
+                _mm256_store_ps(&dd[3][lb], a30); _mm256_store_ps(&dd[3][lb + 8], a31);
+            }
+#else
+            // portable version (same dot products; the compiler vectorises the 16-wide inner loop)
+            for (int lb = 0; lb < L; lb += 16) {
+                float acc4[4][16] = {};
+                for (int t = 0; t < D; ++t) {
+                    const float* xt = XT + (int64_t)t * L + lb;
+                    for (int p = 0; p < 4; ++p) {
+                        const float xv = xr[p][t];
+#pragma omp simd
+                        for (int j = 0; j < 16; ++j) acc4[p][j] += xv * xt[j];
+                    }
+                }
+                for (int p = 0; p < 4; ++p) for (int j = 0; j < 16; ++j) dd[p][lb + j] = acc4[p][j];
+            }
+#endif
+            for (int p = 0; p < np; ++p) {
+                const float xs = xsq[c.pts[q0 + p]];
+                for (int l = 0; l < L; ++l) {
+                    const float ss = xs + lsq[l];
+                    float d2 = ss - 2.f * dd[p][l];
+                    if (d2 < 1e-3f * ss) {          // cancellation: close pair, recompute exactly
+                        float e2 = 0.f; const float* xl = c.x + (int64_t)c.lm[l] * D;
+                        for (int t = 0; t < D; ++t) { const float e = xr[p][t] - xl[t]; e2 += e * e; }
+                        d2 = e2;
+                    }
+                    dd[p][l] = std::max(d2, 0.f);
+                }
+            }
+        } else {
+            for (int p = 0; p < np; ++p) {
+                for (int l = 0; l < L; ++l) dd[p][l] = 0.f;
+                for (int t = 0; t < D; ++t) {
+                    const float xv = xr[p][t]; const float* xt = XT + (int64_t)t * L;
+#pragma omp simd
+                    for (int l = 0; l < L; ++l) { const float e = xv - xt[l]; dd[p][l] += e * e; }
+                }
+            }
+        }
+        for (int p = 0; p < np; ++p) {
+            const int64_t q = q0 + p, i = c.pts[q];
+            const float* acc = dd[p];
+            const float yi0 = y[2 * i], yi1 = y[2 * i + 1];
+            const float* gl = GL + (int64_t)c.assign[i] * L;
+            float ta = 0, tb = 0, taa = 0, tbb = 0, tab = 0;
+            float* Bq = B + q * L; float* Aq = Ab + q * L;
+#pragma omp simd reduction(+ : ta, tb, taa, tbb, tab)
+            for (int l = 0; l < L; ++l) {
+                const float d0 = yi0 - yl[2 * l], d1 = yi1 - yl[2 * l + 1];
+                const float av = std::sqrt(std::sqrt(d0 * d0 + d1 * d1) + 1e-6f);
+                Aq[l] = av;
+                float dh = std::sqrt(acc[l]) + 1e-6f;
+                if (gw > 0) dh = (1.f - gw) * dh + gw * std::max(dh, gl[l]);
+                float bv = std::sqrt(dh);
+                if (rk) {        // global rank = empirical CDF (lookup table, linear within a bin)
+                    const float u = std::min(std::max((bv - lo_) * inv_, 0.f), (float)(NL - 1) - 1e-3f);
+                    const int j = (int)u; const float f = u - (float)j;
+                    bv = lt[j] + f * (lt[j + 1] - lt[j]);
+                }
+                Bq[l] = bv;
+                ta += av; tb += bv; taa += av * av; tbb += bv * bv; tab += av * bv;
+            }
+            sa += ta; sb += tb; saa += taa; sbb += tbb; sab += tab;
+        }
+    }
+    if (c.rank_global && !rk) {
+        // GPU: B <- rank(B) / (m L) over all sampled pairs. Random point / landmark pairs follow a fixed distribution,
+        // so the rank is its empirical CDF: built once from the first sample as a lookup table on uniform bins
+        // (later steps map inline in the pass above; sorting 4M values per step would cost more than the step).
+        const int64_t NB = m * (int64_t)L;
+        std::vector<float> sv(B, B + NB);
+        std::sort(sv.begin(), sv.end());
+        const float lo = sv.front(), hi = sv[(size_t)(0.9999 * (double)(NB - 1))];   // far tail -> clamped (CDF ~1)
+        c.lut.resize(NL); c.lut_lo = lo; c.lut_inv = hi > lo ? (float)(NL - 1) / (hi - lo) : 0.f;
+        for (int j = 0; j < NL; ++j) {
+            const float b = lo + (hi - lo) * (float)j / (float)(NL - 1);
+            c.lut[j] = (float)((double)(std::upper_bound(sv.begin(), sv.end(), b) - sv.begin()) / (double)NB);
+        }
+        const float* lt2 = c.lut.data(); const float inv2 = c.lut_inv;
+        sb = 0; sbb = 0; sab = 0;
+#pragma omp parallel for reduction(+ : sb, sbb, sab) schedule(static)
+        for (int64_t e = 0; e < NB; ++e) {
+            const float u = std::min(std::max((B[e] - lo) * inv2, 0.f), (float)(NL - 1) - 1e-3f);
+            const int j = (int)u; const float f = u - (float)j;
+            const float r = lt2[j] + f * (lt2[j + 1] - lt2[j]);
+            B[e] = r; sb += r; sbb += (double)r * r; sab += (double)r * Ab[e];
+        }
+    }
+    const double tp1 = omp_get_wtime(); c.tl[1] += tp1 - tp0;
+    c.sb_c = sb; c.sbb_c = sbb;
+    lmc_finish(c, y, sa, sb, saa, sbb, sab, tp1);
+}
+
+// Correlation, per-sample gradient and scatter (shared by fresh and reused samples).
+void lmc_finish(Ctx& c, const float* y, double sa, double sb, double saa, double sbb, double sab, double tp1) {
+    const int64_t m = c.m; const int L = c.L;
+    const float* B = c.Bbuf.data(); const float* Ab = c.Abuf.data(); const float* yl = c.ylm.data();
+    const double N_ = (double)m * L, ma = sa / N_, mb = sb / N_;
+    const double na = std::sqrt(std::max(saa - sa * ma, 0.0)) + 1e-12, nb = std::sqrt(std::max(sbb - sb * mb, 0.0)) + 1e-12;
+    const double r = (sab - sa * mb) / (na * nb);
+    c.last_r = r;
+    const float fma_ = (float)ma, fmb = (float)mb, fna = (float)na, fnb = (float)nb, fr = (float)r;
+    float* gq = c.gq.data();
+#pragma omp parallel for schedule(static)
+    for (int64_t q = 0; q < m; ++q) {
+        const int64_t i = c.pts[q]; const float yi0 = y[2 * i], yi1 = y[2 * i + 1];
+        const float* Bq = B + q * L; const float* Aq = Ab + q * L;
+        float g0 = 0.f, g1 = 0.f;
+        const float c1 = 1.f / fnb, c2 = fr / fna, c3 = -0.5f / fna;
+#pragma omp simd reduction(+ : g0, g1)
+        for (int l = 0; l < L; ++l) {
+            const float d0 = yi0 - yl[2 * l], d1 = yi1 - yl[2 * l + 1];
+            const float av = Aq[l];
+            const float rr = av * av - 1e-6f;                       // map distance (av = sqrt(rr + 1e-6))
+            const float ga = c3 * ((Bq[l] - fmb) * c1 - c2 * (av - fma_));   // d(1 - corr)/dA / 2
+            const float cf = rr < 1e-9f ? 0.f : ga / (av * rr);
+            g0 += cf * d0; g1 += cf * d1;
+        }
+        gq[2 * q] = g0; gq[2 * q + 1] = g1;
+    }
+    const double tp2 = omp_get_wtime(); c.tl[2] += tp2 - tp1;
+    // scatter (serial: duplicates add; m ~ 65k, cheap) + coherence
+    double* g = c.gl.data();
+    std::fill(c.gl.begin(), c.gl.end(), 0.0);
+    std::vector<double> gm;
+    if (c.coherent) gm.assign((size_t)2 * c.kc, 0.0);
+    for (int64_t q = 0; q < m; ++q) {
+        const int64_t i = c.pts[q];
+        g[2 * i] += gq[2 * q]; g[2 * i + 1] += gq[2 * q + 1];
+        if (c.coherent) { const int a = c.assign[i]; gm[2 * a] += gq[2 * q]; gm[2 * a + 1] += gq[2 * q + 1]; }
+    }
+    if (c.coherent) {
+        const double mix = c.mix;
+#pragma omp parallel for
+        for (int64_t i = 0; i < c.n; ++i) {
+            const int a = c.assign[i];
+            g[2 * i] = (1 - mix) * g[2 * i] + mix * gm[2 * a] / c.cntc[a];
+            g[2 * i + 1] = (1 - mix) * g[2 * i + 1] + mix * gm[2 * a + 1] / c.cntc[a];
+        }
+    }
+    c.tl[3] += omp_get_wtime() - tp2;
+}
+
+// ------------------------------------------------------------------------------------------------ cluster LMC
+void cluster_lmc(Ctx& c, const float* y, const Pool& p, float* extra, bool has_extra) {
+    const int kl = p.kl; const int nok = (int)p.ok.size(); const int64_t np_ = (int64_t)p.iu0.size();
+    std::vector<double> mu((size_t)2 * kl, 0.0);
+    const int T = c.nthreads;
+    std::vector<double> part((size_t)T * 2 * kl, 0.0);
+#pragma omp parallel num_threads(T)
+    {
+        double* pm = part.data() + (int64_t)omp_get_thread_num() * 2 * kl;
+#pragma omp for schedule(static)
+        for (int64_t i = 0; i < c.n; ++i) { const int a = p.lab[i]; pm[2 * a] += y[2 * i]; pm[2 * a + 1] += y[2 * i + 1]; }
+    }
+    for (int t = 0; t < T; ++t) for (int k = 0; k < 2 * kl; ++k) mu[k] += part[(int64_t)t * 2 * kl + k];
+    std::vector<double> g2((size_t)2 * nok);
+    for (int u = 0; u < nok; ++u) { const int a = p.ok[u]; const double w = std::max(p.cntl[a], 1.f);
+        g2[2 * u] = mu[2 * a] / w; g2[2 * u + 1] = mu[2 * a + 1] / w; }
+    std::vector<double> s2(np_), av(np_);
+    double sa = 0, sb = 0;
+    for (int64_t e = 0; e < np_; ++e) {
+        const double d0 = g2[2 * p.iu0[e]] - g2[2 * p.iu1[e]], d1 = g2[2 * p.iu0[e] + 1] - g2[2 * p.iu1[e] + 1];
+        s2[e] = d0 * d0 + d1 * d1 + 1e-8; av[e] = std::pow(s2[e], 0.25); sa += av[e]; sb += p.dh[e];
+    }
+    const double ma = sa / np_, mb = sb / np_;
+    double saa = 0, sbb = 0, sab = 0;
+    for (int64_t e = 0; e < np_; ++e) { const double ac = av[e] - ma, bc = p.dh[e] - mb; saa += ac * ac; sbb += bc * bc; sab += ac * bc; }
+    const double na = std::sqrt(saa) + 1e-12, nb = std::sqrt(sbb) + 1e-12, r = sab / (na * nb);
+    c.last_rg = r;
+    std::vector<double> gk((size_t)2 * nok, 0.0);
+    for (int64_t e = 0; e < np_; ++e) {
+        const double gdl = -((p.dh[e] - mb) / nb - r * (av[e] - ma) / na) / na;
+        const double coef = gdl * 0.5 * std::pow(s2[e], -0.75);
+        const int u = p.iu0[e], v = p.iu1[e];
+        const double d0 = g2[2 * u] - g2[2 * v], d1 = g2[2 * u + 1] - g2[2 * v + 1];
+        gk[2 * u] += coef * d0; gk[2 * u + 1] += coef * d1; gk[2 * v] -= coef * d0; gk[2 * v + 1] -= coef * d1;
+    }
+    std::vector<float> gc((size_t)2 * kl, 0.f);
+    for (int u = 0; u < nok; ++u) { const int a = p.ok[u]; const double w = std::max(p.cntl[a], 1.f);
+        gc[2 * a] = (float)(c.gmics_w * c.gscale * gk[2 * u] / w); gc[2 * a + 1] = (float)(c.gmics_w * c.gscale * gk[2 * u + 1] / w); }
+#pragma omp parallel for
+    for (int64_t i = 0; i < c.n; ++i) {
+        const int a = p.lab[i];
+        if (has_extra) { extra[2 * i] += gc[2 * a]; extra[2 * i + 1] += gc[2 * a + 1]; }
+        else { extra[2 * i] = gc[2 * a]; extra[2 * i + 1] = gc[2 * a + 1]; }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ update step
+void step(Ctx& c, float* y, float* upd, float* gains, const float* attr, const float* rep, const float* extra,
+          bool has_extra, float exag, float mom, float lr) {
+    const int64_t n = c.n;
+    double s0 = 0, s1 = 0;
+#pragma omp parallel for reduction(+ : s0, s1) schedule(static)
+    for (int64_t i = 0; i < n; ++i) {
+        for (int d = 0; d < 2; ++d) {
+            float g = 4.f * (exag * attr[2 * i + d] - rep[2 * i + d]);
+            if (has_extra) g += extra[2 * i + d];
+            const float u = upd[2 * i + d];
+            const bool same = ((g > 0) == (u > 0)) && g != 0 && u != 0;
+            const float gn = same ? gains[2 * i + d] * 0.8f : gains[2 * i + d] + 0.2f;
+            gains[2 * i + d] = std::max(gn, 0.01f);
+            upd[2 * i + d] = mom * u - lr * gains[2 * i + d] * g;
+        }
+        const float nr = std::sqrt(upd[2 * i] * upd[2 * i] + upd[2 * i + 1] * upd[2 * i + 1]);
+        if (nr > 5.f) { upd[2 * i] *= 5.f / nr; upd[2 * i + 1] *= 5.f / nr; }
+        y[2 * i] += upd[2 * i]; y[2 * i + 1] += upd[2 * i + 1];
+        s0 += y[2 * i]; s1 += y[2 * i + 1];
+    }
+    const float m0 = (float)(s0 / n), m1 = (float)(s1 / n);
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < n; ++i) { y[2 * i] -= m0; y[2 * i + 1] -= m1; }
+}
+
+#include "native3d.inc"
+
+}  // namespace
+
+extern "C" {
+
+void* an_create(int64_t n, int D, const float* x, const int64_t* rowptr, const int32_t* col, const float* P,
+                const int32_t* assign, int kc, const float* G, float geo_w, const double* cntc,
+                int L, int64_t m, int coherent, float mix, float lmc_w, float gmics_w,
+                float cell, int max_n, float alpha, int nthreads, uint64_t seed) {
+    static bool init = false;
+    if (!init) { init = true; }
+    Ctx* c = new Ctx(seed);
+    c->n = n; c->D = D; c->x = x; c->rowptr = rowptr; c->col = col; c->P = P; c->assign = assign; c->kc = kc; c->G = G;
+    c->geo_w = geo_w; c->cntc = cntc; c->L = L; c->m = m; c->coherent = coherent; c->mix = mix; c->lmc_w = lmc_w;
+    c->gmics_w = gmics_w; c->cell = cell; c->max_n = max_n; c->alpha = alpha; c->nthreads = nthreads;
+    omp_set_num_threads(nthreads);
+    for (int a = 1; a < 12; ++a) for (int b = 0; b < 3; ++b) for (int d = 0; d < 2; ++d) {
+        int v = (1 << a); for (int t = 0; t < b; ++t) v *= 3; for (int t = 0; t < d; ++t) v *= 5;
+        if (v >= 64 && v <= 4096) c->fastN.push_back(v);
+    }
+    std::sort(c->fastN.begin(), c->fastN.end()); c->fastN.erase(std::unique(c->fastN.begin(), c->fastN.end()), c->fastN.end());
+    c->attr.resize(2 * n); c->rep.resize(2 * n); c->extra.resize(2 * n); c->gl.resize(2 * n); c->interp.resize(5 * n);
+    c->Bbuf.resize((size_t)m * L); c->Abuf.resize((size_t)m * L); c->gq.resize(2 * m); c->XT.resize((size_t)D * L); c->GL.resize((size_t)std::max(kc, 1) * L);
+    c->ylm.resize(2 * L); c->pts.resize(m); c->lm.resize(L);
+    c->xsq.resize(n);
+#pragma omp parallel for
+    for (int64_t i = 0; i < n; ++i) { float s_ = 0.f; for (int t = 0; t < D; ++t) s_ += x[i * D + t] * x[i * D + t]; c->xsq[i] = s_; }
+    return c;
+}
+
+void an_add_pool(void* h, const int32_t* lab, int kl, const float* cntl, const int32_t* ok, int nok,
+                 const int32_t* iu0, const int32_t* iu1, int64_t npairs, const double* dh) {
+    Ctx* c = (Ctx*)h; Pool p;
+    p.lab.assign(lab, lab + c->n); p.kl = kl; p.cntl.assign(cntl, cntl + kl); p.ok.assign(ok, ok + nok);
+    p.iu0.assign(iu0, iu0 + npairs); p.iu1.assign(iu1, iu1 + npairs); p.dh.assign(dh, dh + npairs);
+    c->pool.push_back(std::move(p));
+}
+
+// Iterations [it0, it1). exag/mom/lr per iteration follow AnchorCPU.fit_transform.
+// timing (optional, double[4]): seconds in attraction, repulsion, point LMC, cluster LMC + step.
+void an_run(void* h, float* y, float* upd, float* gains, int it0, int it1, int early_iters, int total,
+            float tsne_exag, float late, int late_end, float lr_div, double* timing) {
+    Ctx* c = (Ctx*)h; omp_set_num_threads(c->nthreads);
+    const int64_t n = c->n;
+    for (int it = it0; it < it1; ++it) {
+        const bool early = it < early_iters;
+        float exag = early ? tsne_exag : late;
+        if (!early && it >= late_end) exag = 1.f;
+        const float mom = early ? 0.5f : 0.8f;
+        const float lr = std::max((float)n / std::max(exag, early ? 1.f : lr_div), 50.f);
+        const bool d3 = c->dim == 3;
+        double t0 = omp_get_wtime();
+        if (d3) attraction3(*c, y, c->attr.data());
+        else if (c->sym_attr) attraction_sym(*c, y, c->attr.data()); else attraction(*c, y, c->attr.data());
+        double t1 = omp_get_wtime();
+        c->lastZ = d3 ? repulsion3(*c, y, c->rep.data()) : repulsion(*c, y, c->rep.data());
+        double t2 = omp_get_wtime();
+        bool has_extra = false;
+        const bool sch = !c->sched.empty();
+        c->gscale = sch ? c->sched[std::min<int>(it, (int)c->sched.size() - 1)] : 1.f;
+        const bool lmc_on = sch ? c->gscale > 0.f : !early;
+        if (c->lmc_w > 0 && lmc_on) {
+            if (d3) point_lmc3(*c, y); else point_lmc(*c, y);
+            const float w = c->lmc_w * c->gscale; const double* g = c->gl.data(); float* ex = c->extra.data();
+            const int64_t nd = (int64_t)c->dim * n;
+#pragma omp parallel for
+            for (int64_t i = 0; i < nd; ++i) ex[i] = (float)(w * g[i]);
+            has_extra = true;
+        }
+        double t3 = omp_get_wtime();
+        if (!c->pool.empty() && c->gmics_w > 0 && !early) {
+            if (d3) cluster_lmc3(*c, y, c->pool[it % c->pool.size()], c->extra.data(), has_extra);
+            else cluster_lmc(*c, y, c->pool[it % c->pool.size()], c->extra.data(), has_extra);
+            has_extra = true;
+        }
+        if (d3) step3(*c, y, upd, gains, c->attr.data(), c->rep.data(), c->extra.data(), has_extra, exag, mom, lr);
+        else step(*c, y, upd, gains, c->attr.data(), c->rep.data(), c->extra.data(), has_extra, exag, mom, lr);
+        double t4 = omp_get_wtime();
+        if (timing) { timing[0] += t1 - t0; timing[1] += t2 - t1; timing[2] += t3 - t2; timing[3] += t4 - t3; }
+    }
+}
+
+double an_last(void* h, int what) { Ctx* c = (Ctx*)h; return what == 0 ? c->lastZ : what == 1 ? c->last_r : what == 2 ? c->last_rg : what == 7 ? (double)c->last_nout : c->tl[what - 3]; }
+
+void an_set(void* h, int what, double v) {
+    Ctx* c = (Ctx*)h;
+    if (what == 0) c->tiled = (int)v; else if (what == 1) c->robust = (int)v; else if (what == 2) c->rank_global = (int)v; else if (what == 3) c->reuse = std::max(1, (int)v);
+    else if (what == 4) { c->geo_w = (float)v; c->lut.clear(); }
+    else if (what == 5) c->sym_attr = (int)v;   // global target blend (lmc_geo test); rank CDF rebuilt
+    else if (what == 6) {                       // embedding dimension (before the first run)
+        c->dim = (int)v; const int64_t n = c->n, d = c->dim;
+        c->attr.assign(d * n, 0.f); c->rep.assign(d * n, 0.f); c->extra.assign(d * n, 0.f); c->gl.assign(d * n, 0.0);
+        c->gq.assign(d * c->m, 0.f); c->ylm.assign(d * c->L, 0.f); c->interp.assign(5 * n, 0.f); c->tbuf.clear();
+    }
+    else if (what == 7) c->cell3 = (float)v;
+    else if (what == 8) c->max_n3 = (int)v;
+    else if (what == 9) c->exact3 = (int64_t)v;
+}
+
+// lmc_geo='test' rewinds: op 0 saves (rng, lmc_calls) into buf, op 1 restores them; the rank CDF and any reused
+// sample are dropped (the next point-LMC step draws a fresh sample and rebuilds the CDF).
+void an_state(void* h, int op, uint64_t* buf) {
+    Ctx* c = (Ctx*)h;
+    if (op == 0) { buf[0] = c->rng.s; buf[1] = (uint64_t)c->lmc_calls; }
+    else { c->rng.s = buf[0]; c->lmc_calls = (int64_t)buf[1]; c->lut.clear(); }
+}
+
+void an_sched(void* h, const float* w, int len) { Ctx* c = (Ctx*)h; c->sched.assign(w, w + len); }
+// Snapping (as cpu.py attraction_mean / spread_around + the far test): points farther from their P-weighted
+// neighbour mean than thresh x the neighbours' spread jump to that mean (momentum reset, gains 1). Same OpenMP
+// pool as the loop (a numba pool here competed with the spinning OpenMP workers). Returns the number snapped.
+int64_t an_snap(void* h, float* y, float* upd, float* gains, const float* pw, float thresh) {
+    Ctx& c = *(Ctx*)h; const int64_t n = c.n;
+    if (c.dim == 3) return snap3(c, y, upd, gains, pw, thresh);
+    std::vector<float> mu((size_t)2 * n); std::vector<uint8_t> far((size_t)n);
+    const float t2 = thresh * thresh;
+    int64_t cnt = 0;
+#pragma omp parallel for schedule(static) reduction(+ : cnt)
+    for (int64_t i = 0; i < n; ++i) {
+        double a0 = 0, a1 = 0;
+        for (int64_t e = c.rowptr[i]; e < c.rowptr[i + 1]; ++e) { const float p = c.P[e]; const int64_t j = c.col[e]; a0 += p * y[2 * j]; a1 += p * y[2 * j + 1]; }
+        const float m0 = (float)a0 / pw[i], m1 = (float)a1 / pw[i];
+        double s = 0;
+        for (int64_t e = c.rowptr[i]; e < c.rowptr[i + 1]; ++e) {
+            const int64_t j = c.col[e]; const float d0 = y[2 * j] - m0, d1 = y[2 * j + 1] - m1; s += c.P[e] * (d0 * d0 + d1 * d1);
+        }
+        const float sp = (float)s / pw[i];
+        const float e0 = y[2 * i] - m0, e1 = y[2 * i + 1] - m1;
+        mu[2 * i] = m0; mu[2 * i + 1] = m1;
+        far[i] = (e0 * e0 + e1 * e1) > t2 * std::max(sp, 1e-8f);
+        cnt += far[i];
+    }
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < n; ++i) if (far[i]) {
+        y[2 * i] = mu[2 * i]; y[2 * i + 1] = mu[2 * i + 1]; upd[2 * i] = upd[2 * i + 1] = 0.f; gains[2 * i] = gains[2 * i + 1] = 1.f;
+    }
+    return cnt;
+}
+
+// Rigid-move seam statistics over the kNN edges that cross clusters (pid = a * kl + b):
+//   V[pid][d] += p (y_i - y_j)_d,  S0[a] += p |y_i - y_j|^2   (per-thread buffers, then a reduction)
+void an_seam(int64_t nc, const int32_t* ce, const int32_t* cj, const float* cp, const int32_t* pid, const float* y,
+             int kl, double* V, double* S0, int nthreads) {
+    const int64_t KK = (int64_t)kl * kl;
+    std::vector<double> buf((size_t)nthreads * (2 * KK + kl), 0.0);
+#pragma omp parallel num_threads(nthreads)
+    {
+        double* b = buf.data() + (int64_t)omp_get_thread_num() * (2 * KK + kl);
+#pragma omp for schedule(static)
+        for (int64_t e = 0; e < nc; ++e) {
+            const int64_t i = ce[e], j = cj[e];
+            const double d0 = (double)y[2 * i] - y[2 * j], d1 = (double)y[2 * i + 1] - y[2 * j + 1];
+            const int64_t k = pid[e];
+            b[2 * k] += cp[e] * d0; b[2 * k + 1] += cp[e] * d1;
+            b[2 * KK + k / kl] += cp[e] * (d0 * d0 + d1 * d1);
+        }
+    }
+#pragma omp parallel for num_threads(nthreads)
+    for (int64_t k = 0; k < 2 * KK + kl; ++k) {
+        double s_ = 0.0;
+        for (int t = 0; t < nthreads; ++t) s_ += buf[(size_t)t * (2 * KK + kl) + k];
+        if (k < 2 * KK) V[k] = s_; else S0[k - 2 * KK] = s_;
+    }
+}
+
+// repulsion only (tests): rep [n][dim], returns Z
+double an_repulsion(void* h, const float* y, float* rep) {
+    Ctx* c = (Ctx*)h; omp_set_num_threads(c->nthreads);
+    return c->dim == 3 ? repulsion3(*c, y, rep) : repulsion(*c, y, rep);
+}
+
+// an_seam for 3-D maps: V[pid][3], S0[a]
+void an_seam3(int64_t nc, const int32_t* ce, const int32_t* cj, const float* cp, const int32_t* pid, const float* y,
+              int kl, double* V, double* S0, int nthreads) {
+    const int64_t KK = (int64_t)kl * kl;
+    std::vector<double> buf((size_t)nthreads * (3 * KK + kl), 0.0);
+#pragma omp parallel num_threads(nthreads)
+    {
+        double* b = buf.data() + (int64_t)omp_get_thread_num() * (3 * KK + kl);
+#pragma omp for schedule(static)
+        for (int64_t e = 0; e < nc; ++e) {
+            const int64_t i = ce[e], j = cj[e];
+            const double d0 = (double)y[3 * i] - y[3 * j], d1 = (double)y[3 * i + 1] - y[3 * j + 1], d2 = (double)y[3 * i + 2] - y[3 * j + 2];
+            const int64_t k = pid[e];
+            b[3 * k] += cp[e] * d0; b[3 * k + 1] += cp[e] * d1; b[3 * k + 2] += cp[e] * d2;
+            b[3 * KK + k / kl] += cp[e] * (d0 * d0 + d1 * d1 + d2 * d2);
+        }
+    }
+#pragma omp parallel for num_threads(nthreads)
+    for (int64_t k = 0; k < 3 * KK + kl; ++k) {
+        double s_ = 0.0;
+        for (int t = 0; t < nthreads; ++t) s_ += buf[(size_t)t * (3 * KK + kl) + k];
+        if (k < 3 * KK) V[k] = s_; else S0[k - 3 * KK] = s_;
+    }
+}
+
+void an_free(void* h) {
+    Ctx* c = (Ctx*)h;
+    for (auto& kv : c->plans) {
+        FFTPlan& p = kv.second;
+        fftwf_free(p.grid); fftwf_free(p.F); fftwf_free(p.kgrid); fftwf_free(p.KF); fftwf_free(p.phi); fftwf_free(p.T);
+    }
+    for (auto& k : c->kcache) fftwf_free(k.KF);
+    delete c;
+}
+
+#include "setup_kernels.inc"
+
+}  // extern "C"

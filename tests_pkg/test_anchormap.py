@@ -1,0 +1,119 @@
+"""Package tests (python -m pytest tests_pkg). GPU tests are skipped without CUDA."""
+import numpy as np
+import pytest
+
+from anchormap import AnchorMap, PRESETS, embed
+from anchormap._params import schedule, internal, fit_to_n
+from anchormap._api import _cuda_available
+
+
+def blobs(n=600, d=20, k=4, seed=0):
+    rng = np.random.default_rng(seed)
+    c = rng.normal(scale=6, size=(k, d))
+    lab = rng.integers(0, k, n)
+    return (c[lab] + rng.normal(size=(n, d))).astype(np.float32), lab
+
+
+def test_default_schedule_matches_benchmark():
+    assert schedule(250, 500, 0.2) == ((0.0, 0.0), (0.332, 0.0), (0.333, 2.0), (0.667, 1.0), (0.8, 1.0), (1.0, 0.0))
+    assert schedule(250, 500, 0.0) == ((0.0, 0.0), (0.332, 0.0), (0.333, 2.0), (0.667, 1.0), (1.0, 1.0))
+    with pytest.raises(ValueError):
+        schedule(250, 500, 0.5)
+
+
+def test_presets_and_overrides():
+    m = AnchorMap(preset='global', global_weight=3.0)
+    r = m.resolved_params()
+    assert r['global_weight'] == 3.0 and r['global_fade'] == PRESETS['global']['global_fade']
+    assert AnchorMap().resolved_params()['global_target'] == 'test'
+    with pytest.raises(ValueError):
+        AnchorMap(preset='nope').resolved_params()
+    with pytest.raises(ValueError):
+        AnchorMap().set_params(nope=1)
+    assert AnchorMap().set_params(perplexity=50).perplexity == 50
+    assert 'perplexity' in AnchorMap().get_params()
+
+
+def test_small_n_parameters():
+    p = fit_to_n(internal(AnchorMap().resolved_params(), 'cpu'), 20)
+    assert p['n_neighbors'] == 19 and p['perplexity'] <= 6 and p['n_centers'] == 5
+    assert p['pool_kmin'] <= p['pool_kmax'] <= p['n_centers']
+
+
+@pytest.mark.parametrize('bad', [np.full((40, 3), np.nan), np.zeros(10), np.zeros((5, 3))])
+def test_input_validation(bad):
+    with pytest.raises(ValueError):
+        AnchorMap(device='cpu').fit_transform(bad)
+
+
+@pytest.mark.parametrize('preset', ['default', 'global', 'local'])
+def test_cpu_presets_run(preset):
+    X, lab = blobs()
+    Y = AnchorMap(preset=preset, device='cpu', n_jobs=2).fit_transform(X)
+    assert Y.shape == (len(X), 2) and np.isfinite(Y).all()
+    # clusters stay separate: 10-NN label agreement
+    from scipy.spatial import cKDTree
+    nb = cKDTree(Y).query(Y, 11)[1][:, 1:]
+    assert (lab[nb] == lab[:, None]).mean() > 0.95
+
+
+def test_cpu_deterministic():
+    X, _ = blobs(400)
+    a = AnchorMap(device='cpu', random_state=3, n_jobs=2).fit_transform(X)
+    b = AnchorMap(device='cpu', random_state=3, n_jobs=2).fit_transform(X)
+    assert np.array_equal(a, b)
+
+
+@pytest.mark.parametrize('n', [16, 50, 200])
+def test_cpu_small_inputs(n):
+    X, _ = blobs(n)
+    Y = embed(X, device='cpu', n_jobs=2)
+    assert Y.shape == (n, 2) and np.isfinite(Y).all()
+
+
+def test_info_and_fit():
+    X, _ = blobs(500)
+    m = AnchorMap(device='cpu', n_jobs=2).fit(X)
+    assert m.embedding_.shape == (500, 2) and m.device_ == 'cpu'
+    assert {'intrinsic_dim', 'seconds', 'late_exaggeration'} <= set(m.info_)
+
+
+@pytest.mark.skipif(not _cuda_available(), reason='no CUDA')
+@pytest.mark.parametrize('preset', ['default', 'global', 'local'])
+def test_gpu_presets_run(preset):
+    X, lab = blobs(3000)
+    m = AnchorMap(preset=preset, device='cuda')
+    Y = m.fit_transform(X)
+    assert Y.shape == (len(X), 2) and np.isfinite(Y).all() and m.device_ == 'cuda'
+    from scipy.spatial import cKDTree
+    nb = cKDTree(Y).query(Y, 11)[1][:, 1:]
+    assert (lab[nb] == lab[:, None]).mean() > 0.95
+
+
+@pytest.mark.skipif(not _cuda_available(), reason='no CUDA')
+@pytest.mark.parametrize('n', [16, 50, 200])
+def test_gpu_small_inputs(n):
+    X, _ = blobs(n)
+    Y = embed(X, device='cuda')
+    assert Y.shape == (n, 2) and np.isfinite(Y).all()
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+def test_three_components(device):
+    if device == 'cuda' and not _cuda_available():
+        pytest.skip('no CUDA')
+    X, lab = blobs(800)
+    Y = AnchorMap(device=device, n_components=3, n_jobs=2).fit_transform(X)
+    assert Y.shape == (800, 3) and np.isfinite(Y).all()
+    # clusters stay separated in 3-D: each point's nearest map neighbour has its label
+    d = ((Y[:, None] - Y[None]) ** 2).sum(-1); np.fill_diagonal(d, np.inf)
+    assert (lab[d.argmin(1)] == lab).mean() > 0.95
+    with pytest.raises(ValueError):
+        AnchorMap(device=device, n_components=4).fit_transform(X)
+
+
+def test_cpu_three_components_deterministic():
+    X, _ = blobs(500)
+    a = AnchorMap(device='cpu', n_components=3, n_jobs=2).fit_transform(X)
+    b = AnchorMap(device='cpu', n_components=3, n_jobs=2).fit_transform(X)
+    assert np.array_equal(a, b)

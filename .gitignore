@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+build/
+dist/
+wheelhouse/
+*.egg-info/
+anchormap/_native/_build/
+*.so
+*.pyd
+*.dylib

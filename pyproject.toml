@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anchormap"
+dynamic = ["version"]
+description = "Fast dimensionality reduction that preserves the global layout (GPU and CPU, 2-D and 3-D)"
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE", "anchormap/_native/POCKETFFT_LICENSE.md"]
+authors = [{name = "Jacob Gildenblat"}, {name = "Jens Pahnke"}]
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.22",
+    "scipy>=1.8",
+    "faiss-cpu>=1.7.4",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C++",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
+keywords = ["dimensionality reduction", "embedding", "t-SNE", "UMAP", "visualization", "GPU", "global structure"]
+
+[project.urls]
+Homepage = "https://github.com/jacobgil/anchormap"
+Source = "https://github.com/jacobgil/anchormap"
+Paper = "https://doi.org/10.1007/s10044-025-01585-9"
+
+[project.optional-dependencies]
+gpu = ["torch>=2.1"]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["anchormap", "anchormap._native"]
+
+[tool.setuptools.dynamic]
+version = {attr = "anchormap.__version__"}
+
+[tool.setuptools.package-data]
+"anchormap._native" = ["*.cpp", "*.hpp", "*.h", "*.inc", "*.md"]
+
+[tool.cibuildwheel]
+build = "cp39-* cp310-* cp311-* cp312-* cp313-*"
+skip = "*-musllinux_* *-win32 *-manylinux_i686"
+# GCC 12+ (x86-64-v3 / v2 target flags); glibc 2.28+ covers current Linux distributions
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
+test-requires = ["pytest"]
+test-command = "pytest -q {project}/tests_pkg/test_anchormap.py"
+
+[tool.cibuildwheel.macos]
+before-all = "brew install libomp"
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }
+
+[tool.cibuildwheel.windows]
+before-build = "pip install delvewheel"
+repair-wheel-command = "delvewheel repair -w {dest_dir} {wheel}"

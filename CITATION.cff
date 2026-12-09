@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use AnchorMap, please cite the paper below."
+title: "AnchorMap"
+authors:
+  - family-names: Gildenblat
+    given-names: Jacob
+  - family-names: Pahnke
+    given-names: Jens
+license: BSD-3-Clause
+repository-code: "https://github.com/jacobgil/anchormap"
+preferred-citation:
+  type: article
+  title: "Dimensionality reduction with strong global structure preservation"
+  authors:
+    - family-names: Gildenblat
+      given-names: Jacob
+    - family-names: Pahnke
+      given-names: Jens
+  journal: "Pattern Analysis and Applications"
+  volume: 29
+  issue: 1
+  start: 38
+  year: 2026
+  doi: "10.1007/s10044-025-01585-9"

@@ -1,0 +1,159 @@
+"""CPU engine setup pieces (NumPy / FAISS / native kernels): PCA, kNN, affinities, centres-first start layout."""
+import math
+
+import numpy as np
+
+from anchormap import _cpu_kernels as CK
+
+
+def pca_eigh(x, dim):
+    """Exact top-dim PCA scores through the covariance matrix (float64 accumulation)."""
+    x = np.asarray(x, np.float32)
+    mu = x.mean(0, dtype=np.float64).astype(np.float32)
+    xc = x - mu
+    if xc.shape[1] <= dim:
+        return xc
+    C = np.zeros((xc.shape[1], xc.shape[1]), np.float64)
+    for s in range(0, len(xc), 16384):           # float32 GEMM per block, float64 accumulation across blocks
+        b = xc[s:s + 16384]
+        C += (b.T @ b).astype(np.float64)
+    val, vec = np.linalg.eigh(C)
+    V = vec[:, ::-1][:, :dim].astype(np.float32)
+    # sign convention: largest-magnitude loading positive (deterministic)
+    sgn = np.sign(V[np.abs(V).argmax(0), np.arange(dim)]); V *= sgn
+    return np.ascontiguousarray(xc @ V)
+
+
+def pca_adaptive(x, dmin, dmax, var=0.9):
+    """PCA scores with as many components as reach `var` of the variance, clipped to [dmin, dmax] (covariance
+    eigh, float64). Returns (scores, n_components)."""
+    x = np.asarray(x, np.float32)
+    mu = x.mean(0, dtype=np.float64).astype(np.float32)
+    xc = x - mu
+    C = np.zeros((xc.shape[1], xc.shape[1]), np.float64)
+    for s0 in range(0, len(xc), 16384):
+        b = xc[s0:s0 + 16384]
+        C += (b.T @ b).astype(np.float64)
+    val, vec = np.linalg.eigh(C)
+    val, vec = val[::-1], vec[:, ::-1]
+    cum = np.cumsum(np.maximum(val, 0)) / max(float(np.maximum(val, 0).sum()), 1e-30)
+    dim = int(min(dmax, max(dmin, np.searchsorted(cum, var) + 1)))
+    V = vec[:, :dim].astype(np.float32)
+    V *= np.sign(V[np.abs(V).argmax(0), np.arange(dim)])
+    return np.ascontiguousarray(xc @ V), dim
+
+
+def emeans(x, k, epochs=3, batch=4096, seed=0, threads=1):
+    """Mini-batch k-means with EMA statistics (native)."""
+    return CK.emeans(x, k, epochs, batch, seed, threads)
+
+
+def _pca(x, dim, seed=0):
+    """Exact PCA scores: D x D covariance + eigh when n >= D, n x n Gram + eigh otherwise (both BLAS; the
+    randomized SVD this replaces was 4x slower on MNIST and captured 99.97% of the variance)."""
+    x = np.asarray(x, np.float32)
+    if x.shape[1] <= dim:
+        return (x - x.mean(0, keepdims=True)).astype(np.float32)
+    if x.shape[0] >= x.shape[1]:
+        return pca_eigh(x, dim)
+    xc = (x - x.mean(0, keepdims=True)).astype(np.float32)
+    K = (xc @ xc.T).astype(np.float64)
+    val, vec = np.linalg.eigh(K)
+    val, vec = val[::-1][:dim], vec[:, ::-1][:, :dim]
+    sgn = np.sign(vec[np.abs(vec).argmax(0), np.arange(vec.shape[1])])
+    return np.ascontiguousarray(vec * sgn * np.sqrt(np.maximum(val, 0)), dtype=np.float32)
+
+
+def knn(x, k, seed=0, exact_max=60000, M=32, efc=100, efs=None, threads=1):
+    """kNN (excluding self): exact FAISS flat search up to exact_max points, HNSW above."""
+    import faiss
+    faiss.omp_set_num_threads(int(threads))
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    n, d = x.shape
+    if n <= exact_max:
+        index = faiss.IndexFlatL2(d)
+    else:
+        index = faiss.IndexHNSWFlat(d, M)
+        index.hnsw.efConstruction = efc
+        index.hnsw.efSearch = efs or max(2 * k, 128)
+    index.add(x)
+    D, I = index.search(x, k + 1)
+    # drop self (normally column 0; duplicates may put another point first)
+    self_mask = I == np.arange(n)[:, None]
+    has = self_mask.any(1)
+    keep = ~self_mask
+    keep[~has, -1] = False
+    I = I[keep].reshape(n, k); D = D[keep].reshape(n, k)
+    return I.astype(np.int64), np.sqrt(np.maximum(D, 0)).astype(np.float32)
+
+
+def cdist(a, b):
+    d = (a * a).sum(1)[:, None] + (b * b).sum(1)[None, :] - 2 * a @ b.T
+    return np.sqrt(np.maximum(d, 0))
+
+
+def classical_mds(d, dim):
+    n = d.shape[0]
+    d2 = d.astype(np.float64) ** 2
+    # double centring without the n x n centring matrix products
+    b = -0.5 * (d2 - d2.mean(0, keepdims=True) - d2.mean(1, keepdims=True) + d2.mean())
+    from scipy.linalg import eigh
+    val, vec = eigh(b, subset_by_index=[n - dim, n - 1])          # only the leading eigenpairs
+    val, vec = val[::-1], vec[:, ::-1]
+    return (vec * np.sqrt(np.maximum(val, 0))).astype(np.float32)
+
+
+def smacof(d, y, weights=None, iters=300, _W=None, threads=1):
+    """Stress majorisation (as anchor.core.smacof), Guttman transform native. Pair weights = products of the
+    point weights, normalised to mean 1 over all pairs (_W: weights already normalised on a larger set)."""
+    start = y
+    d = np.ascontiguousarray(d, dtype=np.float64); y = np.ascontiguousarray(y, dtype=np.float64)
+    if _W is not None:
+        W = np.ascontiguousarray(_W)
+    else:
+        W = np.ones_like(d) if weights is None else np.outer(weights, weights).astype(np.float64)
+        W = W / W.mean(); np.fill_diagonal(W, 0)
+    floor = 1e-6 * float(d.mean())
+    live = W.sum(1) > 0
+    if not live.all() and live.sum() > 2:
+        # zero-weight points (empty centres) do not interact: solve on the others, the empty ones end at 0 (as the
+        # GPU engine; a pseudo-inverse of the full matrix costs ~0.4 s at 1024 centres)
+        idx = np.flatnonzero(live)
+        out = np.zeros_like(y)
+        out[idx] = smacof(d[np.ix_(idx, idx)], y[idx], np.asarray(weights, np.float64)[idx], iters, _W=W[np.ix_(idx, idx)], threads=threads)
+        return out.astype(np.float32) if np.isfinite(out).all() else start
+    V = -W.copy(); np.fill_diagonal(V, W.sum(1))
+    J = np.full_like(V, 1.0 / len(V))
+    Vp = (np.linalg.inv(V + J) if live.all() else np.linalg.pinv(V + J)) - J
+    y = CK.smacof_loop(W, d, y, Vp, floor, iters, threads)     # = iters x (Guttman; y = Vp @ by)
+    y = y.astype(np.float32)
+    return y if np.isfinite(y).all() else start
+
+
+def local_offsets(x, c, cy, assign, m, ridge=1e-2):
+    k = c.shape[0]
+    nb = np.argsort(cdist(c, c), 1)[:, :min(m, k)]
+    dx = c[nb] - c[:, None]; dy = cy[nb] - cy[:, None]
+    dxt = dx.transpose(0, 2, 1)
+    gram = dxt @ dx                                                  # batched GEMMs (einsum was 10x slower)
+    lam = ridge * np.trace(gram, axis1=1, axis2=2)[:, None, None] / x.shape[1] + 1e-6
+    A = np.linalg.solve(gram + lam * np.eye(x.shape[1])[None], dxt @ dy)
+    return ((x - c[assign])[:, :, None] * A[assign]).sum(1).astype(np.float32)
+
+
+def centre_geodesic(c, geo_k=10):
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import shortest_path
+    dcc = cdist(c, c).astype(np.float64)
+    kg = min(geo_k, len(c) - 1)
+    nbr = np.argsort(dcc, 1)[:, 1:kg + 1]
+    r_ = np.repeat(np.arange(len(c)), kg)
+    A = csr_matrix((dcc[r_, nbr.reshape(-1)], (r_, nbr.reshape(-1))), shape=dcc.shape)
+    Gn = shortest_path(A, directed=False)
+    bad = ~np.isfinite(Gn); off = ~bad & (dcc > 0)
+    Gn[bad] = dcc[bad] * (np.median(Gn[off] / dcc[off]) if off.any() else 1.0)
+    return Gn.astype(np.float32)
+
+
+def _scatter2(idx, v, n):
+    return np.stack([np.bincount(idx, weights=v[:, d], minlength=n) for d in range(v.shape[1])], 1)
