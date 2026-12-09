@@ -212,7 +212,7 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
 
 <section class="band sea" id="why"><div class="wrap">
  <div class="sec-head">
-  <h2>Read the space between groups: AnchorMap orders them as reliably as PCA. t-SNE gets the order wrong one time in four.</h2>
+  <h2>AnchorMap preserves distance relations between triplets</h2>
   <p>t-SNE keeps each point's neighbours well, and PCA keeps the large-scale layout well. Each fails at the other. People read both from a map: which points belong together, and which cell types, topics or classes sit next to each other.</p>
  </div>
  <div class="two">
