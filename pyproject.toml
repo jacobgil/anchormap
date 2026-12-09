@@ -59,8 +59,8 @@ test-command = "pytest -q -p no:cacheprovider --import-mode=importlib {project}/
 environment = { ANCHORMAP_NO_BUILD = "1" }   # wheel tests must use the prebuilt library
 
 [tool.cibuildwheel.macos]
-before-all = "brew install libomp"
-environment = { MACOSX_DEPLOYMENT_TARGET = "11.0", ANCHORMAP_NO_BUILD = "1" }
+before-all = "bash .github/ci/build_libomp_macos.sh"
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0", LIBOMP_PREFIX = "$HOME/libomp", ANCHORMAP_NO_BUILD = "1" }
 
 [tool.cibuildwheel.windows]
 before-build = "pip install delvewheel"
