@@ -102,9 +102,13 @@ engine works everywhere. The GPU engine needs PyTorch with CUDA and Triton (test
 ## Standing on the shoulders of giants
 
 - **t-SNE**: L. van der Maaten and G. Hinton, *Visualizing data using t-SNE*, JMLR 2008.
-- **FIt-SNE and openTSNE**: G. Linderman et al., *Nature Methods* 2019; P. Poličar, M. Stražar and B. Zupan,
-  *Journal of Statistical Software* 2024.
+- **FIt-SNE**: G. Linderman et al., *Nature Methods* 2019.
+- **openTSNE**, whose optimiser and FFT repulsion we follow: P. Poličar, M. Stražar and B. Zupan, *Journal of
+  Statistical Software* 2024.
 - **UMAP**: L. McInnes, J. Healy and J. Melville, 2018.
+
+Our earlier work:
+
 - **LMC and MiCS**: J. Gildenblat and J. Pahnke,
   [*Dimensionality reduction with strong global structure preservation*](https://doi.org/10.1007/s10044-025-01585-9),
   Pattern Analysis and Applications 29, 38 (2026).
