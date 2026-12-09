@@ -1515,7 +1515,7 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 1.775
+     "s": 1.605
     }
    }
   },
@@ -1568,7 +1568,7 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 1.78
+     "s": 1.673
     }
    }
   },
@@ -1621,7 +1621,7 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 1.51
+     "s": 1.456
     }
    }
   },
@@ -1674,7 +1674,7 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 2.063
+     "s": 1.921
     }
    }
   },
@@ -1727,7 +1727,7 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 1.289
+     "s": 0.891
     }
    }
   },
@@ -1780,7 +1780,7 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 1.257
+     "s": 0.915
     }
    }
   },
@@ -1833,7 +1833,7 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 1.293
+     "s": 0.919
     }
    }
   },
@@ -1886,7 +1886,7 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 0.771
+     "s": 0.531
     }
    }
   },
@@ -1939,7 +1939,7 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 1.174
+     "s": 0.786
     }
    }
   },
@@ -1992,7 +1992,7 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 1.443
+     "s": 1.035
     }
    }
   }

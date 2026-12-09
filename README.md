@@ -56,7 +56,7 @@ library at its defaults, all maps scored by the same code (`bench/score_final.py
 | PaCMAP | 0.303 | 0.932 | 0.955 | 0.519 | 0.593 | 0.732 |
 | PCA | 0.122 | 0.824 | 0.937 | 0.695 | 0.628 | 0.812 |
 
-Speed, MNIST (70,000 points), warm: AnchorMap 1.8 s on a GPU (RTX 5070 Ti) and 14 s on 6 CPU cores; openTSNE 58 s,
+Speed, MNIST (70,000 points), warm: AnchorMap 1.6 s on a GPU (RTX 5070 Ti) and 14 s on 6 CPU cores; openTSNE 58 s,
 UMAP 26 s, PaCMAP 24 s, cuML t-SNE 1.2 s and cuML UMAP 1.4 s (GPU).
 
 The [project page](docs/index.html) has the full tables, an 18-dataset gallery and the ablations.

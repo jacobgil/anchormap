@@ -134,6 +134,24 @@ def _pool(x, c, assign, n, p, seed):
     return pool
 
 
+_SNAP_CHUNK = 1 << 24      # edges per chunk: bounds the temporaries at ~16M x 2 floats for million-point maps
+
+
+def _snap_stats(y, ei, ej, P, pw):
+    """Neighbour mean (P-weighted) of every point and the weighted spread around it, edge chunk by edge chunk."""
+    mu = torch.zeros_like(y)
+    for a in range(0, ei.numel(), _SNAP_CHUNK):
+        b = a + _SNAP_CHUNK
+        mu.index_add_(0, ei[a:b], P[a:b, None] * y[ej[a:b]])
+    mu /= pw[:, None]
+    sp = torch.zeros(y.shape[0], device=y.device, dtype=y.dtype)
+    for a in range(0, ei.numel(), _SNAP_CHUNK):
+        b = a + _SNAP_CHUNK
+        e = ei[a:b]
+        sp.index_add_(0, e, P[a:b] * ((y[ej[a:b]] - mu[e]) ** 2).sum(1))
+    return mu, sp / pw
+
+
 def _rigid_step(y, item, ei, ej, P, rigid, seam_thr):
     """Rigid cluster moves: SMACOF of one clustering's map means toward the data's distances between the cluster
     means (scaled to the map), Procrustes-aligned to the current means; each cluster moves a fraction `rigid` of
@@ -339,8 +357,7 @@ def _loop(x, ei, ej, ew, y0, n, assign, Ggeo, geo_w, pool, late, knn_idx, p, inf
             cl_ = (ct.lab, ct.table(y, gmics * gsched))
         tick('cluster_lmc')
         if snap_every and not early and it % snap_every == 0:
-            mu = torch.zeros_like(y).index_add_(0, ei, P[:, None] * y[ej]) / pw[:, None]
-            sp = torch.zeros(n, device=dev).index_add_(0, ei, P * ((y[ej] - mu[ei]) ** 2).sum(1)) / pw
+            mu, sp = _snap_stats(y, ei, ej, P, pw)
             far = (((y - mu) ** 2).sum(1) > (p['snap_threshold'] ** 2) * sp.clamp_min(1e-8))[:, None]
             y = torch.where(far, mu, y); upd = torch.where(far, torch.zeros_like(upd), upd)
             gains = torch.where(far, torch.ones_like(gains), gains)
