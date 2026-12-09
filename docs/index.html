@@ -247,7 +247,6 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
   <p>71 public datasets, every library at its defaults, seed 0, all maps scored by the same code. Means over datasets; the best value in each column is marked. Rank is the mean position among the methods on each dataset.</p>
  </div>
  <div class="rows" id="wins" style="align-content:start;max-width:760px;margin-bottom:28px"></div>
- <div class="seg" id="split" style="margin-bottom:12px"></div>
  <div class="scroll"><table id="qtab"></table></div>
  <p class="note" id="qnote"></p>
  <details style="margin-top:22px"><summary style="cursor:pointer;font-weight:600">What the columns measure</summary><div class="kv" id="defs" style="margin-top:12px"></div></details>
@@ -577,8 +576,7 @@ Promise.all([getJ('why/shepard.json'), getJ('why/index.json')]).then(([sh, ix]) 
 getJ('results.json').then(R => {
   $('#heroFigs').innerHTML = R.headline.map(h => `<div class="fig1"><b>${esc(h.v)}${esc(h.u || '')}</b><span>${h.c}</span></div>`).join('');
   const COLS = [['lcmc_raw', 'LCMC'], ['trust', 'Trust'], ['cont', 'Contin.'], ['spearman', 'Dist. Spearman'], ['demap', 'DEMaP'], ['centroid_spearman', 'Class-centre ρ']];
-  const splits = Object.keys(R.quality); let sp = splits[splits.length - 1];
-  $('#split').innerHTML = splits.map(s => `<button aria-pressed="${s === sp}" data-s="${esc(s)}">${esc(s[0].toUpperCase() + s.slice(1))}</button>`).join('');
+  const splits = Object.keys(R.quality), sp = splits[splits.length - 1];
   function tab() {
     const Q = R.quality[sp], ms = Object.keys(Q).sort((a, b) => Q[b].lcmc_raw - Q[a].lcmc_raw);
     const cols = COLS.filter(([k]) => ms.some(m => Q[m][k] != null));
@@ -587,8 +585,6 @@ getJ('results.json').then(R => {
       ms.map(m => `<tr${m.startsWith('AnchorMap') ? ' class="me"' : ''}><td>${esc(NAMES[m] || m)}</td>${cols.map(([k]) => { const v = Q[m][k];
         return `<td${v != null && Math.abs(v - best[k]) < 5e-4 ? ' class="best"' : ''}>${v == null ? '–' : v.toFixed(3)}</td>`; }).join('')}<td>${Q[m].lcmc_raw_rank.toFixed(1)}</td></tr>`).join('') + '</tbody>';
   }
-  $('#split').onclick = ev => { const b = ev.target.closest('button'); if (!b) return; sp = b.dataset.s;
-    $('#split').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b)); tab(); };
   tab();
   $('#qnote').textContent = R.footnote || '';
   { const Q = R.quality[splits[splits.length - 1]], ms = Object.keys(Q).filter(m => m !== 'AnchorMap CPU');
