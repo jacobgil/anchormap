@@ -1,8 +1,9 @@
 # AnchorMap
 
-**Dimensionality reduction that preserves the global layout.**\
-Maps you can reason about: when clusters look close, they are close.\
-Fast on GPU or CPU, 2-D or 3-D.
+**Keep local neighbourhoods. Preserve more of the global layout.** [Project page and interactive demo](https://jacobgil.github.io/anchormap/)
+
+Across 71 datasets at default settings, AnchorMap scored 0.71 on distance rank correlation, against 0.50 for t-SNE and
+0.45 for UMAP. Dimensionality reduction for 2-D and 3-D maps, fast on GPU or CPU.
 
 By Jacob Gildenblat and Jens Pahnke.
 
@@ -59,7 +60,7 @@ library at its defaults, all maps scored by the same code (`bench/score_final.py
 Speed, MNIST (70,000 points), warm: AnchorMap 1.6 s on a GPU (RTX 5070 Ti) and 14 s on 6 CPU cores; openTSNE 58 s,
 UMAP 26 s, PaCMAP 24 s, cuML t-SNE 1.2 s and cuML UMAP 1.4 s (GPU).
 
-The [project page](docs/index.html) has the full tables, an 18-dataset gallery and the ablations.
+The [project page](https://jacobgil.github.io/anchormap/) has the full tables, an 18-dataset gallery and the ablations.
 
 ## How it works
 

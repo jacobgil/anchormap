@@ -1,5 +1,12 @@
 <meta charset="utf-8">
 <title>AnchorMap</title>
+<meta name="description" content="Dimensionality reduction that keeps local neighbourhoods and preserves more of the global layout. Fast on GPU and CPU.">
+<meta property="og:title" content="AnchorMap">
+<meta property="og:description" content="Keep local neighbourhoods. Preserve more of the global layout. Fast dimensionality reduction on GPU and CPU.">
+<meta property="og:image" content="https://jacobgil.github.io/anchormap/images/social.png">
+<meta property="og:url" content="https://jacobgil.github.io/anchormap/">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://jacobgil.github.io/anchormap/images/social.png">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;600;800&family=Overpass+Mono:wght@400;600&display=swap" rel="stylesheet">
@@ -37,16 +44,20 @@ nav a:hover{color:var(--route)}
 .hband{background:#0b1820;color:#eef3ef;padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px));padding-bottom:clamp(28px,4vw,56px)}
 .hband nav{border-bottom-color:#22394a}.hband nav a{color:#c9d6d2}.hband nav b{visibility:hidden}
 .herox{padding-top:clamp(18px,3vw,40px)}
-.mark{font-size:clamp(64px,15vw,210px);line-height:.9;letter-spacing:-.045em;font-weight:800;margin:0 0 clamp(14px,2vw,22px);background:linear-gradient(90deg,#ff5cad,#f39a4c 45%,#7fd0a8 75%,#62a8ff);-webkit-background-clip:text;background-clip:text;color:transparent}
+.mark{display:inline-block;font-size:clamp(52px,7.4vw,100px);line-height:.95;letter-spacing:-.045em;font-weight:800;margin:0 0 clamp(8px,1.2vw,14px);background:linear-gradient(90deg,#ff5cad,#f39a4c 45%,#7fd0a8 75%,#62a8ff);-webkit-background-clip:text;background-clip:text;color:transparent}
 .tagrow{display:flex;flex-wrap:wrap;gap:14px 28px;align-items:center;justify-content:space-between}
 .tag{font-size:clamp(22px,2.8vw,36px);font-weight:800;letter-spacing:-.02em;line-height:1.12;margin:0;max-width:22em}
-.sub{color:#9fb2b8;font-size:18px;line-height:1.5;margin:10px 0 clamp(20px,3vw,34px)}
+.sub{color:#9fb2b8;font-size:17px;line-height:1.5;margin:8px 0 clamp(14px,1.6vw,20px);max-width:64em}
+.sub b{color:#eef3ef}
+.hlinks{display:flex;gap:18px;margin-top:10px;font-size:15px;font-weight:600}
+.hlinks a{color:#eef3ef}
+.instcol{display:flex;flex-direction:column;align-items:flex-end}
 .sub .by{font-size:15px;color:#7f959c}
 .inst{display:flex;align-items:stretch;border:1px solid #2c4757;border-radius:4px;overflow:hidden;background:#102530}
 .inst code{padding:11px 14px;font-size:16px;color:#eef3ef;white-space:nowrap}
 .inst button{font:600 14px Overpass,sans-serif;background:#eef3ef;color:#0b1820;border:0;padding:0 16px;cursor:pointer}
 .bigfig{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.1fr) minmax(0,1.1fr);gap:clamp(8px,1.4vw,18px)}
-.bf{position:relative;aspect-ratio:1/1;background:#0f212b;border:1px solid #1d3441;border-radius:4px}
+.bf{position:relative;aspect-ratio:1.14/1;background:#0f212b;border:1px solid #1d3441;border-radius:4px}
 .bf.me{border-color:#ff5cad}
 .bf canvas{position:absolute;inset:0;width:100%;height:100%}
 .bfl{position:absolute;left:12px;top:9px;font-size:15px;color:#c9d6d2}
@@ -141,21 +152,22 @@ svg text{paint-order:stroke;stroke:var(--land);stroke-width:4px;fill:var(--ink);
 #v3{position:relative;height:min(60vh,520px);background:var(--panel);border:1px solid var(--rule)}
 #v3 canvas{position:absolute;inset:0;width:100%;height:100%;cursor:grab;touch-action:none}
 @media(max-width:900px){.pitch{grid-template-columns:minmax(0,1fr)}.hero{grid-template-columns:minmax(0,1fr);grid-template-areas:'t' 'm' 'r'}.mapbox{min-height:min(62vh,500px)}.kv{grid-template-columns:minmax(0,1fr);gap:2px 0}.kv>span{margin-bottom:8px}.kv code{white-space:normal}.sec-head{grid-template-columns:minmax(0,1fr)}.step{grid-template-columns:minmax(0,1fr)}.step svg{max-width:340px}}
-@media(max-width:720px){.bigfig{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.bigfig .bf:first-child{grid-column:1/-1;width:60%;justify-self:center}.pairs{grid-template-columns:minmax(0,1fr);max-width:440px;margin:0 auto}.grid3,.grid6{grid-template-columns:repeat(2,minmax(0,1fr))}.two{grid-template-columns:minmax(0,1fr)}.shep{grid-template-columns:repeat(2,minmax(0,1fr))}.row{grid-template-columns:7em minmax(0,1fr) 3.8em;font-size:14px}}
+@media(max-width:720px){.bf{aspect-ratio:1/1}.instcol{align-items:flex-start}.bigfig{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.bigfig .bf:first-child{grid-column:1/-1;width:60%;justify-self:center}.pairs{grid-template-columns:minmax(0,1fr);max-width:440px;margin:0 auto}.grid3,.grid6{grid-template-columns:repeat(2,minmax(0,1fr))}.two{grid-template-columns:minmax(0,1fr)}.shep{grid-template-columns:repeat(2,minmax(0,1fr))}.row{grid-template-columns:7em minmax(0,1fr) 3.8em;font-size:14px}}
 @media(max-width:600px){.pitch .figs{display:none}table{font-size:13px}th,td{padding:6px 5px}.pitch h1{font-size:34px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 
 <div class="hband"><div class="wrap">
-<nav><b>AnchorMap</b><a href="#problem">Why</a><a href="#install">Install</a><a href="#gallery">Gallery</a><a href="#bench">Benchmark</a><a href="#speed">Speed</a><a href="#how">How it works</a><a href="https://github.com/jacobgil/anchormap">GitHub</a></nav>
+<nav><b>AnchorMap</b><a href="#problem">Why</a><a href="#proof">Demo</a><a href="#install">Install</a><a href="#gallery">Gallery</a><a href="#bench">Benchmark</a><a href="#speed">Speed</a><a href="#how">How it works</a><a href="https://github.com/jacobgil/anchormap">GitHub</a></nav>
 </div>
 <header class="wrap herox">
  <h1 class="mark">AnchorMap</h1>
  <div class="tagrow">
-  <p class="tag">Dimensionality reduction that preserves the global layout.</p>
-  <div class="inst"><code id="pipcmd">pip install anchormap</code><button id="copy" type="button">Copy</button></div>
+  <p class="tag">Keep local neighbourhoods.<br>Preserve more of the global layout.</p>
+  <div class="instcol"><div class="inst"><code id="pipcmd">pip install anchormap</code><button id="copy" type="button">Copy</button></div>
+   <div class="hlinks"><a href="#proof">Try the interactive demo ↓</a><a href="https://github.com/jacobgil/anchormap">GitHub</a></div></div>
  </div>
- <p class="sub">Maps you can reason about: when clusters look close, they are close.<br>Fast on GPU or CPU, 2-D or 3-D.<br><span class="by">By Jacob Gildenblat and Jens Pahnke</span></p>
+ <p class="sub">Across 71 datasets at default settings, AnchorMap scored <b>0.71</b> on distance rank correlation, against 0.50 for t-SNE and 0.45 for UMAP. Dimensionality reduction for 2-D and 3-D maps, fast on GPU or CPU. <span class="by">By Jacob Gildenblat and Jens Pahnke.</span></p>
  <div class="bigfig">
   <div class="bf"><canvas id="bf0" aria-label="Original data in 3-D"></canvas><span class="bfl">The data, in 3-D</span></div>
   <div class="bf me"><canvas id="bf1" aria-label="AnchorMap"></canvas><span class="bfl"><b>AnchorMap</b></span></div>
@@ -178,7 +190,21 @@ svg text{paint-order:stroke;stroke:var(--land);stroke-width:4px;fill:var(--ink);
  </div>
 </div></section>
 
-<section class="band sea" id="install"><div class="wrap two">
+<section class="band sea" id="proof"><div class="wrap">
+ <div class="sec-head">
+  <h2>Can you trust which groups look close?</h2>
+  <p>Lines from one group to every other, coloured by real distance in the data. On a faithful map, longer lines are bluer.</p>
+ </div>
+ <div class="pairbar">
+  <p class="pairq">From <b id="hubName">one group</b> to every other. <span class="ramp" id="lineRamp"></span></p>
+  <select id="heroData" aria-label="Dataset"></select>
+ </div>
+ <div class="pairs" id="pairGrid"></div>
+ <div class="hubrow"><span class="note">Start the lines from:</span><div class="chips" id="hubChips" style="margin:0"></div></div>
+ <p class="note" id="pairNote" style="max-width:none"></p>
+</div></section>
+
+<section class="band" id="install"><div class="wrap two">
  <div>
   <h2 style="margin-bottom:16px">Install</h2>
 <pre>pip install anchormap          # or: uv add anchormap
@@ -194,20 +220,6 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
   <h3 style="margin-bottom:12px">Presets and main settings</h3>
   <div class="kv" id="flags"></div>
  </div>
-</div></section>
-
-<section class="band" id="proof"><div class="wrap">
- <div class="sec-head">
-  <h2>Can you trust which groups look close?</h2>
-  <p>Lines from one group to every other, coloured by real distance in the data. On a faithful map, longer lines are bluer.</p>
- </div>
- <div class="pairbar">
-  <p class="pairq">From <b id="hubName">one group</b> to every other. <span class="ramp" id="lineRamp"></span></p>
-  <select id="heroData" aria-label="Dataset"></select>
- </div>
- <div class="pairs" id="pairGrid"></div>
- <div class="hubrow"><span class="note">Start the lines from:</span><div class="chips" id="hubChips" style="margin:0"></div></div>
- <p class="note" id="pairNote" style="max-width:none"></p>
 </div></section>
 
 
@@ -233,7 +245,7 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
 
 <section class="band sea" id="bench"><div class="wrap">
  <div class="sec-head">
-  <h2>Best global structure of any method, and level with t-SNE on local structure</h2>
+  <h2>Highest mean scores on three global metrics in our benchmark, level with t-SNE locally</h2>
   <p>71 public datasets, every library at its defaults, seed 0, all maps scored by the same code. Means over datasets; the best value in each column is marked. Rank is the mean position among the methods on each dataset.</p>
  </div>
  <div class="rows" id="wins" style="align-content:start;max-width:760px;margin-bottom:28px"></div>
@@ -269,7 +281,7 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
 <section class="band" id="how"><div class="wrap">
  <div class="sec-head">
   <h2>t-SNE at the core, with forces that hold the large-scale layout</h2>
-  <p>Every step is linear in the number of points. Both engines run the same algorithm: fused Triton kernels on the GPU, C++ with OpenMP on the CPU.</p>
+  <p>Each optimisation step is linear in the number of points (the one-off neighbour search is not; see below). Both engines run the same algorithm: fused Triton kernels on the GPU, C++ with OpenMP on the CPU.</p>
  </div>
  <div class="steps" id="steps"></div>
  <div id="abl" style="margin-top:44px">
@@ -647,7 +659,7 @@ getJ('why/ablation.json').then(A => {
 
 /* ---------- how it works ---------- */
 const STEPS = [
- ['Neighbour graph', '90 nearest neighbours per point: exact on the GPU; on the CPU exact for small data and HNSW (FAISS) on a PCA projection for large. Affinities mix t-SNE perplexity weights over all 90 with UMAP-style weights over the closest 15, so tight local structure is not diluted.',
+ ['Neighbour graph', '90 nearest neighbours per point. GPU: exact search over all pairs up to 200,000 points (quadratic, but fast on a GPU at that size); above that an inverted-file index refined through neighbours of neighbours. CPU: exact for small data, HNSW (FAISS) on a PCA projection for large. Affinities mix t-SNE perplexity weights over all 90 with UMAP-style weights over the closest 15, so tight local structure is not diluted.',
   `<svg viewBox="0 0 260 150"><g stroke="var(--rule)" stroke-width="1.5">${[[130,75,70,40],[130,75,190,30],[130,75,200,100],[130,75,80,120],[130,75,150,130],[130,75,60,78]].map(([a,b,c,d])=>`<line x1="${a}" y1="${b}" x2="${c}" y2="${d}"/>`).join('')}</g><g stroke="var(--route)" stroke-width="3">${[[130,75,105,58],[130,75,155,62],[130,75,140,98]].map(([a,b,c,d])=>`<line x1="${a}" y1="${b}" x2="${c}" y2="${d}"/>`).join('')}</g>${[[70,40],[190,30],[200,100],[80,120],[150,130],[60,78],[105,58],[155,62],[140,98]].map(([x,y])=>`<circle cx="${x}" cy="${y}" r="6" fill="var(--muted)"/>`).join('')}<circle cx="130" cy="75" r="9" fill="var(--ink)"/></svg>`],
  ['t-SNE forces on an FFT grid', 'Attraction along the graph edges; repulsion between all pairs through a fast convolution on a regular grid with quadratic interpolation (about 9 times fewer grid cells than bilinear at the same accuracy). Each step costs time proportional to the number of points.',
   `<svg viewBox="0 0 260 150">${Array.from({length:9},(_,i)=>`<line x1="${30+i*25}" y1="10" x2="${30+i*25}" y2="140" stroke="var(--rule)"/><line x1="30" y1="${15+i*15.6}" x2="230" y2="${15+i*15.6}" stroke="var(--rule)"/>`).join('')}${[[62,40],[70,52],[58,60],[160,90],[172,100],[168,84],[120,120],[200,40]].map(([x,y])=>`<circle cx="${x}" cy="${y}" r="5" fill="var(--route)"/>`).join('')}<rect x="80" y="62" width="75" height="47" fill="none" stroke="var(--contour)" stroke-width="2.5"/></svg>`],
