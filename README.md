@@ -100,7 +100,7 @@ The GPU engine is PyTorch with Triton kernels; the CPU engine is C++ with OpenMP
 Wheels for Linux (x86-64, ARM64), macOS (Apple silicon, Intel) and Windows (x86-64), Python 3.9 to 3.13. The CPU
 engine works everywhere. The GPU engine needs PyTorch with CUDA and Triton (tested on Linux).
 
-## Standing on the shoulders of giants
+## Synthesises ideas from earlier work
 
 - **t-SNE**: L. van der Maaten and G. Hinton, *Visualizing data using t-SNE*, JMLR 2008.
 - **FIt-SNE**: G. Linderman et al., *Nature Methods* 2019.
