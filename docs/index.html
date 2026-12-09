@@ -271,7 +271,6 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
 <section class="band sea" id="three"><div class="wrap">
  <div class="sec-head">
   <h2>Also in 3-D</h2>
-  <p>The same objective with a 3-D FFT grid. Drag to turn the map. <span id="v3note"></span></p>
  </div>
  <div class="chips" id="v3Data"></div>
  <div id="v3"><canvas id="v3cv" aria-label="3-D map"></canvas></div>
@@ -629,7 +628,6 @@ getJ('results.json').then(R => {
 getJ('why/three.json').then(T3 => {
   const cv = $('#v3cv'), ctx = cv.getContext('2d'); let ent = T3.datasets[0], ry = 0.6, rx = -0.35, drag = null, spin = true;
   $('#v3Data').innerHTML = T3.datasets.map((d, i) => `<button class="chip" aria-pressed="${i === 0}" data-i="${i}">${esc(d.title)}</button>`).join('');
-  $('#v3note').textContent = T3.note || '';
   function prep3(d) { if (!d._p) { const Z = dec(d.xyz, Uint16Array); d._p = Float32Array.from(Z, v => v / 4095 - 0.5); d._l = dec(d.labels, Uint8Array); } return d; }
   function draw() {
     const r = cv.getBoundingClientRect(), dpr = Math.min(2, devicePixelRatio || 1); cv.width = r.width * dpr; cv.height = r.height * dpr;
