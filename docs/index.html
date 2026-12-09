@@ -108,6 +108,7 @@ select{font:600 15px Overpass,sans-serif;background:var(--panel);color:var(--ink
 .row.me .bar i{background:var(--route)}
 .row.me{font-weight:800}
 .row .v{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.dr{color:var(--muted);font-size:13px}
 .row .bar .rng{position:absolute;top:8px;height:2px;background:var(--ink);opacity:.55}
 .row .bar .chance{position:absolute;top:-4px;bottom:-4px;width:0;border-left:2px dashed var(--contour)}
 .two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(20px,4vw,56px)}
@@ -635,12 +636,13 @@ getJ('why/three.json').then(T3 => {
 getJ('why/ablation.json').then(A => {
   const C = [['knn', '10-NN recall', 0.05], ['trust', 'Trust', 0.02], ['cont', 'Continuity', 0.02], ['sp', 'Dist. Spearman', 0.15], ['triplet', 'Group order', 0.1]];
   const full = A.rows.find(r => r.key === 'full');
-  $('#ablNote').textContent = `Change against the full method, GPU, mean over ${A.datasets.length} datasets × 2 seeds; group order: for random triples of classes A, B, C, whether A is closer to B than to C both in the data and on the map. Magenta bars: worse; blue: better. The point-level global term carries most of the layout; the start layout does not matter. The Swiss roll is left out: unrolling it is the goal, and straight-line measures penalise that, which is also why the straight-line-only target scores a little higher here (the geodesic option shows its gain on geodesic measures such as DEMaP).`;
-  const cell = (r, k, sc) => { if (r.key === 'full') return `<td><b>${r[k].toFixed(3)}</b></td>`;
-    const d = r['d_' + k], w = Math.min(50, Math.abs(d) / sc * 50);
-    return `<td>${d >= 0 ? '+' : '−'}${Math.abs(d).toFixed(3)}<span class="db"><i style="${d < 0 ? `right:50%;width:${w}%;background:var(--route)` : `left:50%;width:${w}%;background:#3a8fbf`}"></i><b></b></span></td>`; };
+  const NM = A.methods || 9;
+  $('#ablNote').textContent = `Average rank among ${NM} methods (AnchorMap with one part removed, against t-SNE, UMAP, PaCMAP, DREAMS, PCA, TriMap, PHATE and LocalMAP; 1 is best) over ${A.datasets.length} datasets, GPU, 2 seeds. In brackets: the change from the full method; magenta is worse. Group order: for random triples of classes A, B, C, whether A is closer to B than to C both in the data and on the map. The Swiss roll is left out: unrolling it is the goal, and straight-line measures penalise that.`;
+  const cell = (r, k) => { const rk = r['rank_' + k]; if (r.key === 'full') return `<td><b>${rk.toFixed(1)}</b></td>`;
+    const d = r['d_rank_' + k], w = Math.min(50, Math.abs(d) / 2 * 50), z = Math.abs(d) < 0.05;
+    return `<td>${rk.toFixed(1)} <span class="dr">(${z ? '±0' : (d > 0 ? '+' : '−') + Math.abs(d).toFixed(1)})</span><span class="db"><i style="${d > 0 ? `left:50%;width:${w}%;background:var(--route)` : `right:50%;width:${w}%;background:#3a8fbf`}"></i><b></b></span></td>`; };
   $('#ablTab').innerHTML = `<thead><tr><th></th>${C.map(([, l]) => `<th>${l}</th>`).join('')}</tr></thead><tbody>` +
-    A.rows.map(r => `<tr class="${r.key === 'full' ? 'me' : ['tsne', 'umap'].includes(r.key) ? 'ref' : ''}"><td>${esc(r.label)}</td>${C.map(([k, , sc]) => cell(r, k, sc)).join('')}</tr>`).join('') + '</tbody>';
+    A.rows.map(r => `<tr class="${r.key === 'full' ? 'me' : ''}"><td>${esc(r.label)}</td>${C.map(([k]) => cell(r, k)).join('')}</tr>`).join('') + '</tbody>';
 }).catch(() => { $('#abl').hidden = true; });
 
 /* ---------- how it works ---------- */
