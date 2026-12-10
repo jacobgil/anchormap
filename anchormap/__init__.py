@@ -14,7 +14,7 @@ if _sys.platform == 'darwin':
 from anchormap._api import AnchorMap
 from anchormap._params import PRESETS
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = ['AnchorMap', 'PRESETS', 'embed']
 
 
