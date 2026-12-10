@@ -93,6 +93,8 @@ class _CPURun:
         wb = CK.perplexity_rows(dist, p['perplexity'], self.threads)
         w = p['local_mix'] * ws / ws.sum(1, keepdims=True) + (1 - p['local_mix']) * wb / wb.sum(1, keepdims=True)
         # (1 - b) (w_ij + w_ji) / 2 + b sqrt(w_ij w_ji): one-sided (hub) edges lose weight (b = 0: t-SNE's mean)
+        if idx.min() < 0 or idx.max() >= n:       # the native kernels index with these: fail loudly, never corrupt memory
+            raise RuntimeError('kNN graph has out-of-range neighbour ids')
         rowptr, col, ew, ei = CK.symmetric_edges_blend(idx, w, n, float(p['aff_geo']), self.threads)
         ej = None                 # (the native path uses the CSR arrays; no int64 copy of the columns)
         P = (ew / ew.sum()).astype(np.float32)

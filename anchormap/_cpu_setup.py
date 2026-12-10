@@ -78,6 +78,16 @@ def knn(x, k, seed=0, exact_max=60000, M=32, efc=100, efs=None, threads=1):
         index.hnsw.efSearch = efs or max(2 * k, 128)
     index.add(x)
     D, I = index.search(x, k + 1)
+    # HNSW can return fewer than k + 1 hits (many duplicates, small efSearch); faiss pads with id -1. Search those
+    # rows exactly. Rows HNSW filled are unchanged.
+    bad = np.flatnonzero((I < 0).any(1))
+    if len(bad):
+        flat = faiss.IndexFlatL2(d)
+        flat.add(x)
+        D[bad], I[bad] = flat.search(x[bad], k + 1)
+        del flat
+    if (I < 0).any():
+        raise ValueError(f'kNN: fewer than {k + 1} neighbours found (n = {n})')
     # drop self (normally column 0; duplicates may put another point first)
     self_mask = I == np.arange(n)[:, None]
     has = self_mask.any(1)

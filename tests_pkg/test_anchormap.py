@@ -117,3 +117,22 @@ def test_cpu_three_components_deterministic():
     a = AnchorMap(device='cpu', n_components=3, n_jobs=2).fit_transform(X)
     b = AnchorMap(device='cpu', n_components=3, n_jobs=2).fit_transform(X)
     assert np.array_equal(a, b)
+
+
+def test_knn_hnsw_duplicates_no_missing_ids():
+    # Issue #1: with many exact duplicates HNSW returns fewer than k + 1 hits and faiss pads with id -1; the native
+    # kernels index with these ids. knn must repair those rows with an exact search.
+    import faiss
+    from anchormap._cpu_setup import knn
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal((200, 32)).astype(np.float32)[rng.integers(0, 200, 10000)]    # ~50 copies of each point
+    k = 90
+    h = faiss.IndexHNSWFlat(32, 16); h.hnsw.efConstruction = 64; h.hnsw.efSearch = 128; h.add(x)
+    assert (h.search(x, k + 1)[1] < 0).any()          # the data does trigger the padding
+    I, D = knn(x, k, exact_max=0, M=16, efc=64, efs=128)
+    assert I.shape == (10000, k) and I.min() >= 0 and I.max() < 10000
+    assert not (I == np.arange(10000)[:, None]).any()   # self removed
+    assert np.isfinite(D).all() and D.max() < 1e10
+    d_true = np.sqrt(((x[:, None, :] - x[I]) ** 2).sum(-1))
+    assert np.allclose(D, d_true, atol=1e-2)       # faiss L2 via norms: duplicates get ~4e-3
+
