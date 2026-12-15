@@ -145,10 +145,18 @@ def local_offsets(x, c, cy, assign, m, ridge=1e-2):
     nb = np.argsort(cdist(c, c), 1)[:, :min(m, k)]
     dx = c[nb] - c[:, None]; dy = cy[nb] - cy[:, None]
     dxt = dx.transpose(0, 2, 1)
-    gram = dxt @ dx                                                  # batched GEMMs (einsum was 10x slower)
-    lam = ridge * np.trace(gram, axis1=1, axis2=2)[:, None, None] / x.shape[1] + 1e-6
-    A = np.linalg.solve(gram + lam * np.eye(x.shape[1])[None], dxt @ dy)
-    return ((x - c[assign])[:, :, None] * A[assign]).sum(1).astype(np.float32)
+    # ridge solve (dx^T dx + lam I_d)^-1 dx^T dy in its m x m form dx^T (dx dx^T + lam I_m)^-1 dy (identical; m
+    # neighbours instead of d dimensions per centre)
+    K = dx @ dxt
+    lam = ridge * np.trace(K, axis1=1, axis2=2)[:, None, None] / x.shape[1] + 1e-6
+    A = dxt @ np.linalg.solve(K + lam * np.eye(K.shape[1])[None], dy)
+    # per centre (x - c_j) @ A_j over its members: no [n, d, 2] temporaries (several GB at 512k x 256)
+    out = np.empty((len(x), A.shape[2]), np.float32)
+    order = np.argsort(assign, kind='stable'); cnt = np.bincount(assign, minlength=k); st = np.concatenate([[0], np.cumsum(cnt)])
+    for j in np.flatnonzero(cnt):
+        r = order[st[j]:st[j + 1]]
+        out[r] = (x[r] - c[j]) @ A[j]
+    return out
 
 
 def centre_geodesic(c, geo_k=10):

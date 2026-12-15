@@ -78,7 +78,8 @@ struct Ctx {
     std::vector<float> attr, rep, extra, Bbuf, Abuf, gq, XT, GL, ylm;
     std::vector<double> gl;      // [n][2] LMC gradient (double, as numba g_l_buf)
     std::vector<int64_t> pts; std::vector<int32_t> lm;
-    std::vector<float> tgrid;    // per-thread spreading grids
+    std::vector<float> tgrid;    // per-thread spreading grids (3-D path)
+    std::vector<int32_t> prow, pord; std::vector<int64_t> rcnt;   // 2-D banded spreading
     std::vector<float> interp;   // [n][5]
     std::vector<float> xsq; int tiled = 1; int robust = 1; int64_t last_nout = 0;
     std::vector<int32_t> outl; std::vector<uint8_t> isout; std::vector<KernCache> kcache;
@@ -156,6 +157,7 @@ FFTPlan& plan_for(Ctx& c, int N) {
     p.grid = fftwf_alloc_real(3 * N * N); p.F = fftwf_alloc_complex(3 * N * NC);
     p.kgrid = fftwf_alloc_real(2 * N * N); p.KF = fftwf_alloc_complex(2 * N * NC);
     p.phi = fftwf_alloc_real(4 * N * N); p.T = fftwf_alloc_complex(4 * N * NC);
+    std::memset(p.grid, 0, sizeof(float) * 3 * (size_t)N * N);   // padding stays zero: only the G x G block is written
     p.fft = std::make_shared<FFT2>(N);
     return c.plans.emplace(N, p).first->second;
 }
@@ -242,55 +244,96 @@ double repulsion(Ctx& c, const float* y, float* rep) {
     const int NC = N / 2 + 1; const int64_t NN = (int64_t)N * N;
     const double a = c.alpha;
     const fftwf_complex* KF = kernels_for(c, p, N, rung, h);
-    // spread (per-thread grids over the used G x G block, then a parallel sum)
+    // spread straight into the FFT grid: points bucketed by stencil centre row, rows split into 2T bands of about
+    // equal point counts (>= 2 rows each); even bands, then odd bands, so concurrent bands never touch a row
     const int T = c.nthreads;
-    const int64_t GG = (int64_t)G * G;
-    if ((int64_t)c.tgrid.size() < (int64_t)T * 3 * GG) c.tgrid.resize((size_t)T * 3 * GG);
-    float* tg = c.tgrid.data();
-#pragma omp parallel num_threads(T)
+    if ((int64_t)c.prow.size() < n) { c.prow.resize(n); c.pord.resize(n); }
+    int32_t* prow = c.prow.data(); int32_t* pord = c.pord.data();
+    c.rcnt.assign((size_t)G + 1, 0);
     {
-        const int t = omp_get_thread_num();
-        float* g = tg + (int64_t)t * 3 * GG;
-        std::memset(g, 0, sizeof(float) * 3 * GG);
-        const int64_t chunk = (n + T - 1) / T, s0 = t * chunk, s1 = std::min(n, s0 + chunk);
-        float wx[3], wy[3];
-        for (int64_t i = s0; i < s1; ++i) {
-            if (any_out && isout[i]) continue;
-            const double g0 = (y[2 * i] - L0) * inv_h, g1 = (y[2 * i + 1] - L1) * inv_h;
-            const double c0 = std::min(std::max(std::floor(g0 + 0.5), 1.0), G - 2.0), c1 = std::min(std::max(std::floor(g1 + 0.5), 1.0), G - 2.0);
-            lag3((float)(g0 - c0), wx); lag3((float)(g1 - c1), wy);
-            const int64_t b = ((int64_t)c0 - 1) * G + (int64_t)c1 - 1;
-            const float v0 = y[2 * i], v1 = y[2 * i + 1];
-            for (int aa = 0; aa < 3; ++aa)
-                for (int cc = 0; cc < 3; ++cc) {
-                    const float w = wx[aa] * wy[cc]; const int64_t k = b + aa * G + cc;
-                    g[k] += w; g[GG + k] += w * v0; g[2 * GG + k] += w * v1;
-                }
+        std::vector<int64_t> tcnt((size_t)T * G, 0);
+#pragma omp parallel num_threads(T)
+        {
+            const int t = omp_get_thread_num(); int64_t* tc = tcnt.data() + (int64_t)t * G;
+#pragma omp for schedule(static)
+            for (int64_t i = 0; i < n; ++i) {
+                if (any_out && isout[i]) { prow[i] = -1; continue; }
+                const double g0 = (y[2 * i] - L0) * inv_h;
+                const int r = (int)std::min(std::max(std::floor(g0 + 0.5), 1.0), G - 2.0);
+                prow[i] = r; tc[r]++;
+            }
+        }
+        // per-(row, thread) offsets keep the bucket order deterministic (thread t's static chunk is fixed)
+        int64_t off = 0;
+        std::vector<int64_t> toff((size_t)T * G);
+        for (int r = 0; r < G; ++r) { c.rcnt[r] = off; for (int t = 0; t < T; ++t) { toff[(int64_t)t * G + r] = off; off += tcnt[(int64_t)t * G + r]; } }
+        c.rcnt[G] = off;
+#pragma omp parallel num_threads(T)
+        {
+            const int t = omp_get_thread_num(); int64_t* to = toff.data() + (int64_t)t * G;
+#pragma omp for schedule(static)
+            for (int64_t i = 0; i < n; ++i) if (prow[i] >= 0) pord[to[prow[i]]++] = (int32_t)i;
         }
     }
-    std::memset(p.grid, 0, sizeof(float) * 3 * NN);
+    const int64_t* rc = c.rcnt.data();
+    const int64_t used = rc[G];
+    const int NB = 2 * T;
+    std::vector<int> bs((size_t)NB + 1, G);
+    bs[0] = 0;
+    {
+        int r = 0;
+        for (int b = 1; b < NB; ++b) {
+            const int64_t target = used * b / NB;
+            int r2 = std::max(r + 2, bs[b - 1] + 2);
+            while (r2 < G && rc[r2] < target) ++r2;
+            bs[b] = std::min(r2, G); r = bs[b];
+        }
+        for (int b = 1; b <= NB; ++b) bs[b] = std::max(bs[b], bs[b - 1]);
+        bs[NB] = G;
+    }
 #pragma omp parallel for collapse(2)
     for (int ch = 0; ch < 3; ++ch)
-        for (int r = 0; r < G; ++r)
-            for (int s_ = 0; s_ < G; ++s_) {
-                float v = 0.f; const int64_t k = (int64_t)ch * GG + (int64_t)r * G + s_;
-                for (int t = 0; t < T; ++t) v += tg[(int64_t)t * 3 * GG + k];
-                p.grid[(int64_t)ch * NN + (int64_t)r * N + s_] = v;
+        for (int r = 0; r < G; ++r) std::memset(p.grid + (int64_t)ch * NN + (int64_t)r * N, 0, sizeof(float) * G);
+    for (int phase = 0; phase < 2; ++phase) {
+#pragma omp parallel for schedule(dynamic, 1) num_threads(T)
+        for (int b = phase; b < NB; b += 2) {
+            float wx[3], wy[3];
+            float* g0p = p.grid; float* g1p = p.grid + NN; float* g2p = p.grid + 2 * NN;
+            for (int64_t q = rc[bs[b]]; q < rc[bs[b + 1]]; ++q) {
+                const int64_t i = pord[q];
+                const double g0 = (y[2 * i] - L0) * inv_h, g1 = (y[2 * i + 1] - L1) * inv_h;
+                const double c0 = std::min(std::max(std::floor(g0 + 0.5), 1.0), G - 2.0), c1 = std::min(std::max(std::floor(g1 + 0.5), 1.0), G - 2.0);
+                lag3((float)(g0 - c0), wx); lag3((float)(g1 - c1), wy);
+                const int64_t bb = ((int64_t)c0 - 1) * N + (int64_t)c1 - 1;
+                const float v0 = y[2 * i], v1 = y[2 * i + 1];
+                for (int aa = 0; aa < 3; ++aa)
+                    for (int cc = 0; cc < 3; ++cc) {
+                        const float w = wx[aa] * wy[cc]; const int64_t k = bb + aa * N + cc;
+                        g0p[k] += w; g1p[k] += w * v0; g2p[k] += w * v1;
+                    }
             }
+        }
+    }
     p.fft->forward(p.grid, (std::complex<float>*)p.F, 3, G);         // rows >= G are zero padding
     const int64_t NNC = (int64_t)N * NC;
     const float scale = 1.f / (float)NN;
-#pragma omp parallel for
+    // Z's grid part sum_i (K1 * rho)(y_i) = sum_q rho_q (K1 * rho)_q (read-back weights = spreading weights) is taken
+    // from the spectrum (Parseval, K1 real and even): no inverse FFT for the K1 channel.
+    double zgrid = 0.0;
+#pragma omp parallel for reduction(+ : zgrid)
     for (int64_t k = 0; k < NNC; ++k) {
-        const float k1r = KF[k][0], k1i = KF[k][1], k2r = KF[NNC + k][0], k2i = KF[NNC + k][1];
+        const float k2r = KF[NNC + k][0], k2i = KF[NNC + k][1];
         const float f0r = p.F[k][0], f0i = p.F[k][1];
-        p.T[k][0] = (f0r * k1r - f0i * k1i) * scale; p.T[k][1] = (f0r * k1i + f0i * k1r) * scale;
+        const int col = (int)(k % NC);
+        const double wc = (col == 0 || (N % 2 == 0 && col == NC - 1)) ? 1.0 : 2.0;
+        zgrid += wc * ((double)f0r * f0r + (double)f0i * f0i) * (double)KF[k][0];
         for (int ch = 0; ch < 3; ++ch) {
             const float fr = p.F[ch * NNC + k][0], fi = p.F[ch * NNC + k][1];
-            p.T[(ch + 1) * NNC + k][0] = (fr * k2r - fi * k2i) * scale; p.T[(ch + 1) * NNC + k][1] = (fr * k2i + fi * k2r) * scale;
+            p.T[ch * NNC + k][0] = (fr * k2r - fi * k2i) * scale; p.T[ch * NNC + k][1] = (fr * k2i + fi * k2r) * scale;
         }
     }
-    p.fft->inverse((std::complex<float>*)p.T, p.phi, 4, G);          // only rows < G are read back
+    zgrid /= (double)NN;
+    p.fft->inverse((std::complex<float>*)p.T, p.phi, 3, G);          // only rows < G are read back
     float kself[3][3];
     for (int aa = 0; aa < 3; ++aa) for (int cc = 0; cc < 3; ++cc) kself[aa][cc] = (float)std::pow(1.0 + (aa * aa + cc * cc) * h * h / a, -a);
     double zs = 0.0;
@@ -308,14 +351,13 @@ double repulsion(Ctx& c, const float* y, float* rep) {
         for (int aa = 0; aa < 3; ++aa)
             for (int cc = 0; cc < 3; ++cc) {
                 const float w = wx[aa] * wy[cc]; const int64_t k = b + aa * N + cc;
-                acc[0] += w * p.phi[k]; acc[1] += w * p.phi[NN + k]; acc[2] += w * p.phi[2 * NN + k]; acc[3] += w * p.phi[3 * NN + k];
+                acc[1] += w * p.phi[k]; acc[2] += w * p.phi[NN + k]; acc[3] += w * p.phi[2 * NN + k];
             }
+        // self term sum_{aa,cc,a2,c2} wx wy wx' wy' kself[|aa-a2|][|cc-c2|], grouped by offset (9 terms, not 81)
         float s = 0.f;
-        for (int aa = 0; aa < 3; ++aa) for (int cc = 0; cc < 3; ++cc) {
-            const float w = wx[aa] * wy[cc];
-            for (int a2 = 0; a2 < 3; ++a2) for (int c2 = 0; c2 < 3; ++c2)
-                s += w * wx[a2] * wy[c2] * kself[std::abs(aa - a2)][std::abs(cc - c2)];
-        }
+        const float ua[3] = {wx[0] * wx[0] + wx[1] * wx[1] + wx[2] * wx[2], 2.f * (wx[0] * wx[1] + wx[1] * wx[2]), 2.f * wx[0] * wx[2]};
+        const float va[3] = {wy[0] * wy[0] + wy[1] * wy[1] + wy[2] * wy[2], 2.f * (wy[0] * wy[1] + wy[1] * wy[2]), 2.f * wy[0] * wy[2]};
+        for (int d1 = 0; d1 < 3; ++d1) for (int d2 = 0; d2 < 3; ++d2) s += ua[d1] * va[d2] * kself[d1][d2];
         // exact interaction with the outliers (grid holds the inliers only)
         float zo = 0.f, fo0 = 0.f, fo1 = 0.f;
         for (int64_t u = 0; u < no; ++u) {
@@ -324,7 +366,7 @@ double repulsion(Ctx& c, const float* y, float* rep) {
             zo += k_; fo0 += kk_ * d0; fo1 += kk_ * d1;
         }
         io[5 * i] = acc[0]; io[5 * i + 1] = acc[1]; io[5 * i + 2] = acc[2] - fo0; io[5 * i + 3] = acc[3] - fo1; io[5 * i + 4] = s;
-        zs += (double)acc[0] - (double)s + zo;
+        zs += -(double)s + zo;
     }
     // outlier rows: exact sums over every other point
     std::vector<float> ofo((size_t)2 * no);
@@ -340,7 +382,7 @@ double repulsion(Ctx& c, const float* y, float* rep) {
         }
         ofo[2 * u] = (float)f0; ofo[2 * u + 1] = (float)f1; zo_rows += z;
     }
-    const double Z = std::max(zs + zo_rows, 1e-12);
+    const double Z = std::max(zs + zgrid + zo_rows, 1e-12);
     const float iz = (float)(1.0 / Z);
 #pragma omp parallel for
     for (int64_t i = 0; i < n; ++i) {
