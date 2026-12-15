@@ -10,14 +10,14 @@ Per dataset the data side is computed once and shared by every method (identical
   - centroid_spearman  class-mean distances (data vs map); only datasets with real classes
 Labels of scurve / swissroll / mammoth / torus are position bands, not classes: no cluster metrics there.
 
-    ./run.sh python bench/score_final.py [--data core|ext|all|names...] [--methods glob ...]
+    python bench/score_final.py [--data 71|core|ext|all|names...] [--methods glob ...]
 """
 import argparse, fnmatch, glob, os, sys
 import numpy as np, pandas as pd, torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from data import load
 import tables
-RUNS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'runs')
+RUNS = os.environ.get('BENCH_RUNS') or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'runs')
 OUT = os.path.join(RUNS, 'final_scores.csv')
 COLS = ['data', 'method', 'seed', 'mtime', 'lcmc_raw', 'trust', 'knn10', 'spearman', 'demap', 'ari', 'centroid_spearman']
 BANDS = {'scurve', 'swissroll', 'mammoth', 'torus'}
@@ -101,6 +101,7 @@ def main():
     a = ap.parse_args()
     groups = {'core': list(tables.CORE), 'ext': list(tables.EXT)}
     groups['all'] = groups['core'] + groups['ext']
+    groups['71'] = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'datasets71.txt')).read().split()   # the published table
     data = groups.get(a.data[0], a.data) if len(a.data) == 1 else a.data
     done = set()
     if os.path.exists(OUT):

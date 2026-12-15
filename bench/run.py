@@ -11,7 +11,7 @@ import time
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # after PYTHONPATH: an installed or pinned anchormap wins
 import torch  # noqa: E402
 if torch.cuda.is_available():  # GPU memory cap per process (see run.sh)
     torch.cuda.set_per_process_memory_fraction(float(os.environ.get('GPU_FRAC', '0.6')))
@@ -36,7 +36,7 @@ def append_row(path, row):
         fields, new = FIELDS, True
     with open(path, 'a', newline='') as f:
         w = csv.DictWriter(f, fieldnames=fields, extrasaction='ignore'); new and w.writeheader(); w.writerow(row)
-RUNS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'runs')
+RUNS = os.environ.get('BENCH_RUNS') or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'runs')
 
 
 def run_method(name, X, opts, seed):
@@ -51,6 +51,13 @@ def run_method(name, X, opts, seed):
         import umap
         return umap.UMAP(n_neighbors=15, min_dist=0.0, negative_sample_rate=10, n_jobs=int(os.environ.get('OMP_NUM_THREADS', 8))).fit_transform(X)
     threads = int(os.environ.get('OMP_NUM_THREADS', 8))
+    if name == 'ncvisplus':   # NCVis+ (github.com/SeanPedersen/ncvis-plus @ e2d6af1), its defaults (RINND kNN)
+        from ncvis_plus import NCVisPlus
+        return NCVisPlus(random_state=seed, n_jobs=threads).fit_transform(np.ascontiguousarray(X, dtype=np.float32))
+    if name in ('meridian', 'meridiancpu'):   # MERIDIAN 0.4.0 (pip install meridian-embed==0.4.0), its defaults
+        os.environ.setdefault('NUMBA_NUM_THREADS', str(threads))
+        from meridian import MERIDIAN
+        return np.asarray(MERIDIAN(device='cuda' if name == 'meridian' else 'cpu', seed=seed).fit_transform(np.ascontiguousarray(X, dtype=np.float32)))
     if name == 'pacmap':
         import pacmap
         return pacmap.PaCMAP(n_components=2, random_state=seed).fit_transform(X)
