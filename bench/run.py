@@ -83,34 +83,13 @@ def run_method(name, X, opts, seed):
     if name == 'phate':
         import phate
         return phate.PHATE(n_jobs=threads, random_state=seed, verbose=0).fit_transform(X)
-    if name == 'mics':  # the owner's parametric MiCS-LMC with the platform's default 'pmics' preset, 2 outputs
-        sys.path.insert(0, '/ext')
-        from msi_visual.parametric_mics_lmc import MSIParametricMiCSLMC
-        preset = dict(clusters=[8, 32, 128], cluster=True, num_epochs=30, number_of_points=256, sampling='random',
-                      pixel_sampling='random', num_samples=3000, beta=20.0, num_layers=3, k_epoch=10, temperature=100.0,
-                      lr=1.0, batch_size=512, warmup_epochs=10, verbose=False)   # = workers/visualize.py PMICS
-        m = MSIParametricMiCSLMC(**preset, number_of_components=2, lab_to_rgb=False, random_state=seed)
-        img = np.ascontiguousarray(X, dtype=np.float32).reshape(len(X), 1, -1)
-        if img.min() < 0:  # MiCS treats all-nonpositive rows as background: shift standardised data to >= 0
-            img = img - img.min()
-        m.fit(img)
-        return m.predict_embedding(img).reshape(len(X), -1)
     if name in ('anchormap', 'anchormapcpu'):     # the product package (anchormap), GPU / CPU engine
         from anchormap import AnchorMap
         return AnchorMap(device='cuda' if name == 'anchormap' else 'cpu', random_state=seed,
                          n_jobs=threads if name == 'anchormapcpu' else None, **opts).fit_transform(X)
-    if name == 'anchorcpu':   # CPU engine (anchor.cpu): X_GEO-family without MiCS heads
-        from anchor.cpu import AnchorCPU
-        return AnchorCPU(random_state=seed, threads=threads, **{k: v for k, v in opts.items() if k != 'config'}).fit_transform(X)
     if name == 'pca':
         from sklearn.decomposition import PCA
         return PCA(2, random_state=seed).fit_transform(X)
-    if name == 'anchor':
-        from anchor import Anchor
-        if 'config' in opts:
-            from bench import configs
-            opts = dict(getattr(configs, opts['config']), **{k: v for k, v in opts.items() if k != 'config'})
-        return Anchor(random_state=seed, **opts).fit_transform(X)
     raise ValueError(name)
 
 
@@ -140,11 +119,10 @@ def parse_opts(items):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--data', nargs='+', default=['fmnist'])
-    ap.add_argument('--methods', nargs='+', default=['anchor'])
+    ap.add_argument('--methods', nargs='+', default=['anchormap'])
     ap.add_argument('--tag', default='')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--opt', nargs='*')
-    ap.add_argument('--configs', nargs='*', help='anchor configs, one run each (method name anchor-TAG-CONFIG)')
     ap.add_argument('--seeds', nargs='*', type=int, help='several seeds in one process (overrides --seed)')
     ap.add_argument('--skip-done', action='store_true', help='skip (data, method, seed) rows already in RESULTS')
     args = ap.parse_args()
@@ -156,12 +134,9 @@ def main():
             done = {(r['data'], r['method'], int(r['seed'])) for r in csv.DictReader(f)}
     jobs = []   # (method, display name, opts)
     for method in args.methods:
-        if method == 'anchor' and args.configs:
-            jobs += [('anchor', f'anchor-{args.tag}-{c}' if args.tag else f'anchor-{c}', dict(opts, config=c)) for c in args.configs]
-        else:
-            if method.startswith('pre:'):      # precomputed embedding (bench/gpu_baselines.py): score only
-                jobs.append((method, method[4:], {})); continue
-            jobs.append((method, method + (f'-{args.tag}' if args.tag and method in ('anchor', 'anchorcpu', 'anchormap', 'anchormapcpu') else ''), opts if method in ('anchor', 'anchorcpu', 'anchormap', 'anchormapcpu') else {}))
+        if method.startswith('pre:'):      # precomputed embedding (bench/gpu_baselines.py): score only
+            jobs.append((method, method[4:], {})); continue
+        jobs.append((method, method + (f'-{args.tag}' if args.tag and method in ('anchormap', 'anchormapcpu') else ''), opts if method in ('anchormap', 'anchormapcpu') else {}))
     for data in args.data:
         X = None
         for seed in (args.seeds if args.seeds else [args.seed]):
