@@ -56,7 +56,7 @@ class _CPURun:
                 # as many components as reach 90 % of the variance, in [knn_approx_dim, knn_approx_max]: 100 keeps
                 # image pixels denoised (MNIST), text / image-model embeddings need more (LLM features: 256)
                 from anchormap._cpu_setup import pca_adaptive
-                X, dk = pca_adaptive(X, dk, p['knn_approx_max'])
+                X, dk = pca_adaptive(X, dk, p['knn_approx_max'], rows=p['pca_rows'], seed=seed)
                 self.info['knn_dims'] = dk
             else:
                 X = _pca(X, dk, seed) if X.shape[1] > dk else X - X.mean(0)
@@ -65,7 +65,17 @@ class _CPURun:
         # Micro-centres first; points are then reordered by centre so that kNN neighbours (mostly in the same or
         # nearby centres) are close in memory.
         k = max(2, min(p['n_centers'], n // 4))
-        c, assign, cnt = emeans(x, k, seed=seed, threads=self.threads)
+        if n <= p['centres_small_n']:            # small inputs: fewer micro-centres
+            k = max(2, min(k, p['centres_small_k']))
+        cd_ = p['centres_dim']
+        if cd_ and cd_ < x.shape[1]:
+            # micro-centres from the leading cd_ components; their means are then taken in the full x
+            _, assign, cnt = emeans(np.ascontiguousarray(x[:, :cd_]), k, seed=seed, threads=self.threads)
+            o_ = np.argsort(assign, kind='stable'); nz_ = np.flatnonzero(cnt); st_ = np.concatenate([[0], np.cumsum(cnt)])[nz_]
+            c = np.zeros((k, x.shape[1]), np.float32)
+            c[nz_] = np.add.reduceat(x[o_], st_, axis=0, dtype=np.float64) / cnt[nz_][:, None]
+        else:
+            c, assign, cnt = emeans(x, k, epochs=p['em_epochs'], seed=seed, threads=self.threads)
         perm = np.argsort(assign, kind='stable'); inv = np.empty_like(perm); inv[perm] = np.arange(n)
         X = X[perm]; x = np.ascontiguousarray(x[perm]); assign = assign[perm]
         if exact:
@@ -92,6 +102,10 @@ class _CPURun:
         ws = CK.fuzzy_rows(dist, ms, self.threads)
         wb = CK.perplexity_rows(dist, p['perplexity'], self.threads)
         w = p['local_mix'] * ws / ws.sum(1, keepdims=True) + (1 - p['local_mix']) * wb / wb.sum(1, keepdims=True)
+        if p['aff_top'] and p['aff_top'] < idx.shape[1]:
+            # each row keeps its aff_top strongest (nearest) neighbour weights, renormalised
+            t_ = int(p['aff_top']); idx = np.ascontiguousarray(idx[:, :t_]); w = np.ascontiguousarray(w[:, :t_])
+            w /= w.sum(1, keepdims=True)
         # (1 - b) (w_ij + w_ji) / 2 + b sqrt(w_ij w_ji): one-sided (hub) edges lose weight (b = 0: t-SNE's mean)
         if idx.min() < 0 or idx.max() >= n:       # the native kernels index with these: fail loudly, never corrupt memory
             raise RuntimeError('kNN graph has out-of-range neighbour ids')
@@ -102,7 +116,7 @@ class _CPURun:
         self._log('affinities', len(col), 'edges; ID', round(idim, 2))
         dc = cdist(c, c)
         dim = int(p.get('dim', 2))
-        cy = smacof(dc, classical_mds(dc, dim), cnt.astype(np.float64), threads=self.threads)
+        cy = smacof(dc, classical_mds(dc, dim), cnt.astype(np.float64), iters=p['smacof_iters'], threads=self.threads)
         cy = cy / cy.std() * p['init_scale'] / 3
         y0 = cy[assign] + local_offsets(x, c, cy, assign, p['init_neighbours'])
         y = np.ascontiguousarray(y0 / y0[:, 0].std() * 1e-2, dtype=np.float32)
@@ -144,7 +158,7 @@ class _CPURun:
         total = p['early_iters'] + p['n_iter']
         cntc = np.maximum(np.bincount(assign, minlength=k), 1).astype(np.float64)
         pw = np.maximum(np.bincount(ei, weights=P, minlength=n), 1e-12).astype(np.float32)
-        m = min(p['lmc_points'], n); L = p['lmc_landmarks']
+        m = min(n, max(p['lmc_points'], n // 2)); L = p['lmc_landmarks']     # global-term sample: half the points, >= lmc_points
         y = self._loop(y, upd, gains, x, rowptr, col, P, assign, k, Ggeo, geo_w, cntc, pw, pool, ei, ej, late,
                        total, n, m, L, knn10)
         self._log('done')
@@ -160,6 +174,12 @@ class _CPURun:
         nl = NativeLoop(x, rowptr, col, P, assign, k, Ggeo, geo_w, cntc, L, m, True, p['coherent_mix'],
                         p['global_weight'], p['cluster_weight'] if pool else 0.0, p['fft_cell'], 2048, 1.0,
                         threads, int(p['random_state']) + 7)
+        if y.shape[1] == 2:
+            nl.set(11, int(p['exact_n2']))  # exact pairwise repulsion for small maps when cheaper than the grid
+            r0_, r1_, c_ = p['p3m']         # near (exact, d < r1) / far (coarse grid, cell c_) split when cheaper
+            nl.set(15, r0_); nl.set(16, r1_); nl.set(17, c_)
+            nl.set(19, int(min(p['lmc_bank'], max(L, int(p['lmc_bank_mem'] // n)))))   # landmark bank (data distances once)
+        nl.set(23, 1)                       # AVX2 reciprocal + one Newton step in the pair loops
         if y.shape[1] == 3:
             nl.set(6, 3); nl.set(7, p.get('fft_cell3', 0.75)); nl.set(8, p.get('fft_max_n3', 128)); nl.set(9, p.get('exact_n3', 5000))
         nl.set(0, 1); nl.set(1, 1)          # tiled LMC pass, robust FFT box
@@ -175,6 +195,7 @@ class _CPURun:
         snap_every = p['snap_every'] if p['snap_threshold'] else 0
         rigid_every = p['rigid_every']
         seg = max(1, min(rigid_every, snap_every or rigid_every))
+        csched = list(p['cell_sched']) if y.shape[1] == 2 else []; ccell = [p['fft_cell']]   # 2-D grid cell schedule
         it = 0
         # global_target='test': after the early phase run test_iters iterations with the Euclidean target, rewind,
         # run them with the ID-gated geodesic blend, keep the geodesic branch only when its sampled 10-NN overlap
@@ -223,7 +244,14 @@ class _CPURun:
                 nxt = early_iters
             if gtest and gphase < 2 and it < early_iters + gT < nxt:
                 nxt = early_iters + gT
-            nl.run(y, upd, gains, it, nxt, early_iters, total, p['early_exaggeration'], late, late_end, p['lr_div'])
+            if csched:
+                cur = p['fft_cell']
+                for f_, c_ in csched:
+                    b_ = int(f_ * total)
+                    if it >= b_: cur = c_
+                    elif b_ < nxt: nxt = b_
+                if cur != ccell[0]: nl.set(20, float(cur)); ccell[0] = cur
+            nl.run(y, upd, gains, it, nxt, early_iters, total, p['early_exaggeration'], late, late_end, float(p['lr_div']))
             it = nxt
             if it == early_iters:
                 self._log('early phase')

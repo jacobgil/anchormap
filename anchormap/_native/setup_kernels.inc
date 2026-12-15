@@ -140,31 +140,38 @@ void an_smacof3(int k, const double* W, const double* d, double* y, const double
     }
 }
 
+// Guttman updates of the 2-D start layout in float32 (for speed); the positions are read and written as float64.
 void an_smacof(int k, const double* W, const double* d, double* y, const double* Vp, double floor, int iters, int nthreads) {
-    std::vector<double> wd((size_t)k * k), by((size_t)2 * k), y0((size_t)k), y1((size_t)k);
+    std::vector<float> wd((size_t)k * k), vp((size_t)k * k), by((size_t)2 * k), y0((size_t)k), y1((size_t)k);
 #pragma omp parallel for schedule(static) num_threads(nthreads)
-    for (int i = 0; i < k; ++i) for (int j = 0; j < k; ++j) wd[(size_t)i * k + j] = j == i ? 0.0 : W[(size_t)i * k + j] * d[(size_t)i * k + j];
+    for (int i = 0; i < k; ++i) for (int j = 0; j < k; ++j) {
+        wd[(size_t)i * k + j] = j == i ? 0.f : (float)(W[(size_t)i * k + j] * d[(size_t)i * k + j]);
+        vp[(size_t)i * k + j] = (float)Vp[(size_t)i * k + j];
+    }
+    const float fl = (float)floor;
+    for (int j = 0; j < k; ++j) { y0[j] = (float)y[2 * j]; y1[j] = (float)y[2 * j + 1]; }
+#pragma omp parallel num_threads(nthreads)
     for (int it = 0; it < iters; ++it) {
-        for (int j = 0; j < k; ++j) { y0[j] = y[2 * j]; y1[j] = y[2 * j + 1]; }
-#pragma omp parallel for schedule(static) num_threads(nthreads)
+#pragma omp for schedule(static)
         for (int i = 0; i < k; ++i) {
-            double s0 = 0, s1 = 0; const double a0 = y0[i], a1 = y1[i]; const double* wr = wd.data() + (size_t)i * k;
+            float s0 = 0, s1 = 0; const float a0 = y0[i], a1 = y1[i]; const float* wr = wd.data() + (size_t)i * k;
 #pragma omp simd reduction(+ : s0, s1)
             for (int j = 0; j < k; ++j) {
-                const double e0 = a0 - y0[j], e1 = a1 - y1[j];
-                const double ww = wr[j] / std::max(std::sqrt(e0 * e0 + e1 * e1), floor);
+                const float e0 = a0 - y0[j], e1 = a1 - y1[j];
+                const float ww = wr[j] / std::max(std::sqrt(e0 * e0 + e1 * e1), fl);
                 s0 += ww * e0; s1 += ww * e1;
             }
             by[2 * i] = s0; by[2 * i + 1] = s1;
         }
-#pragma omp parallel for schedule(static) num_threads(nthreads)
+#pragma omp for schedule(static)
         for (int i = 0; i < k; ++i) {
-            double s0 = 0, s1 = 0; const double* vr = Vp + (size_t)i * k;
+            float s0 = 0, s1 = 0; const float* vr = vp.data() + (size_t)i * k;
 #pragma omp simd reduction(+ : s0, s1)
             for (int j = 0; j < k; ++j) { s0 += vr[j] * by[2 * j]; s1 += vr[j] * by[2 * j + 1]; }
-            y[2 * i] = s0; y[2 * i + 1] = s1;
+            y0[i] = s0; y1[i] = s1;
         }
     }
+    for (int j = 0; j < k; ++j) { y[2 * j] = y0[j]; y[2 * j + 1] = y1[j]; }
 }
 
 // ---- e-means (mini-batch k-means with EMA statistics) ------------------------------------------------------------

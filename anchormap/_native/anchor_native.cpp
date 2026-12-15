@@ -54,7 +54,7 @@ struct FFTPlan {
     std::shared_ptr<FFT2> fft;
 };
 
-struct KernCache { int N; int64_t rung; fftwf_complex* KF; };
+struct KernCache { int N; int64_t rung; int mode; fftwf_complex* KF; };
 
 struct Rng {                  // xoshiro128+ style splitmix64 stream
     uint64_t s;
@@ -80,6 +80,10 @@ struct Ctx {
     std::vector<int64_t> pts; std::vector<int32_t> lm;
     std::vector<float> tgrid;    // per-thread spreading grids (3-D path)
     std::vector<int32_t> prow, pord; std::vector<int64_t> rcnt;   // 2-D banded spreading
+    // 2-D near/far split: far field on a coarse grid, near field (d < p3m_r1) exact over a cell list, when cheaper
+    float p3m_r0 = 0.f, p3m_r1 = 0.f, p3m_cell = 3.f; int p3m_on = 0; int p3m_skip = 0;
+    double p3m_pair_ms = 2.7e-7;   // cost per near pair (measured 2.3e-7 ms on MNIST, 6 threads; margin toward the grid)
+    std::vector<int32_t> nb_ord; std::vector<int64_t> nb_st; std::vector<float> nb_f;   // cell order, cell starts, near sums
     std::vector<float> interp;   // [n][5]
     std::vector<float> xsq; int tiled = 1; int robust = 1; int64_t last_nout = 0;
     std::vector<int32_t> outl; std::vector<uint8_t> isout; std::vector<KernCache> kcache;
@@ -87,13 +91,16 @@ struct Ctx {
     std::vector<float> sched;    // per-iteration factor on point + cluster LMC (lmc_sched), empty = 1 after early
     float gscale = 1.f;          // current factor
     int reuse = 1; int64_t lmc_calls = 0; double sb_c = 0, sbb_c = 0;   // lmc sample reuse (data side fixed for `reuse` steps)
+    int fast_rcp = 0;              // AVX2 rcp + one Newton step in the pair loops
+    // point-LMC landmark bank: squared data distances of every point to bank_L fixed random landmarks, built once
+    int bank_L = 0; int bank_ranked = 0; std::vector<float> bank; std::vector<int32_t> bank_lm;
     int rank_global = 0;         // lmc_rank 'global': data side -> its global rank (empirical CDF, quantile table)
     std::vector<float> lut; float lut_lo = 0.f, lut_inv = 0.f;   // CDF on 16384 uniform bins of the data side
     double tl[4] = {0, 0, 0, 0};   // point LMC stages: setup, pass 1, pass 2, scatter
     int sym_attr = 1;              // attraction over the upper triangle (P is symmetric): half the edge traffic
     std::vector<int64_t> urp; std::vector<int32_t> ucol; std::vector<float> uP, tbuf;
     int dim = 2;                   // 3: n_components=3 (native3d.inc)
-    float cell3 = 0.75f; int max_n3 = 128; int n3_grow = 0; int64_t exact3 = 0; std::shared_ptr<Plan3> p3;
+    float cell3 = 0.75f; int max_n3 = 128; int n3_grow = 0; int64_t exact3 = 0; int64_t exact2 = 0; std::shared_ptr<Plan3> p3;
     Ctx(uint64_t seed) : rng(seed) {}
 };
 
@@ -164,23 +171,37 @@ FFTPlan& plan_for(Ctx& c, int N) {
 
 inline void lag3(float t, float* w) { w[0] = 0.5f * t * (t - 1.f); w[1] = 1.f - t * t; w[2] = 0.5f * t * (t + 1.f); }
 
-// Kernel spectra for grid size N and spacing h (rounded up to a 5% geometric ladder: cached per rung)
+// near/far split weight: 0 below r0, 1 above r1, quintic smoothstep between (far kernel = K S, near = K (1 - S))
+inline double p3m_S(double d, double r0, double r1) {   // smoothstep in d^2 (no square root in the near loop)
+    const double d2 = d * d;
+    if (d2 <= r0 * r0) return 0.0;
+    if (d2 >= r1 * r1) return 1.0;
+    const double t = (d2 - r0 * r0) / (r1 * r1 - r0 * r0);
+    return t * t * t * (t * (6.0 * t - 15.0) + 10.0);
+}
+
+// Kernel spectra for grid size N and spacing h (rounded up to a 5% geometric ladder: cached per rung); with the
+// near/far split on, the far-field kernels (K S)
 const fftwf_complex* kernels_for(Ctx& c, FFTPlan& p, int N, int64_t rung, double h) {
-    for (auto& k : c.kcache) if (k.N == N && k.rung == rung) return k.KF;
+    const int mode = c.p3m_on ? 2 : 0;
+    for (auto& k : c.kcache) if (k.N == N && k.rung == rung && k.mode == mode) return k.KF;
+    const double pr0 = std::fabs(c.p3m_r0), pr1 = c.p3m_r1;
     const int NC = N / 2 + 1; const int64_t NN = (int64_t)N * N; const double a = c.alpha;
 #pragma omp parallel for
     for (int r = 0; r < N; ++r) {
         const double o0 = (r <= N / 2 ? r : r - N) * h;
         for (int s = 0; s < N; ++s) {
             const double o1 = (s <= N / 2 ? s : s - N) * h;
-            const double w1 = std::pow(1.0 + (o0 * o0 + o1 * o1) / a, -a);
+            double w1 = a == 1.0 ? 1.0 / (1.0 + (o0 * o0 + o1 * o1)) : std::pow(1.0 + (o0 * o0 + o1 * o1) / a, -a);   // Cauchy: no pow
+            double w2 = a == 1.0 ? w1 * w1 : std::pow(w1, 1.0 + 1.0 / a);
+            if (mode == 2) { const double S_ = p3m_S(std::sqrt(o0 * o0 + o1 * o1), pr0, pr1); w1 *= S_; w2 *= S_; }
             p.kgrid[(int64_t)r * N + s] = (float)w1;
-            p.kgrid[NN + (int64_t)r * N + s] = (float)(a == 1.0 ? w1 * w1 : std::pow(w1, 1.0 + 1.0 / a));
+            p.kgrid[NN + (int64_t)r * N + s] = (float)w2;
         }
     }
     p.fft->forward(p.kgrid, (std::complex<float>*)p.KF, 2, N);
     if (c.kcache.size() >= 8) { fftwf_free(c.kcache.front().KF); c.kcache.erase(c.kcache.begin()); }
-    KernCache k{N, rung, fftwf_alloc_complex(2 * (int64_t)N * NC)};
+    KernCache k{N, rung, mode, fftwf_alloc_complex(2 * (int64_t)N * NC)};
     std::memcpy(k.KF, p.KF, sizeof(fftwf_complex) * 2 * (int64_t)N * NC);
     c.kcache.push_back(k);
     return c.kcache.back().KF;
@@ -189,6 +210,97 @@ const fftwf_complex* kernels_for(Ctx& c, FFTPlan& p, int N, int64_t rung, double
 inline void kern_pair(double d2, double a, float& k, float& kk) {
     if (a == 1.0) { k = (float)(1.0 / (1.0 + d2)); kk = k * k; }
     else { const double w = std::pow(1.0 + d2 / a, -a); k = (float)w; kk = (float)std::pow(w, 1.0 + 1.0 / a); }
+}
+
+// exact pairwise repulsion for small maps (n <= exact2): no grid, so the cost does not depend on the map's extent
+#if defined(__AVX2__) && defined(__FMA__)
+static inline __m256 rcp_nr(__m256 q) {          // 1/q: rcp (12 bit) + one Newton step (~23 bit)
+    const __m256 r = _mm256_rcp_ps(q);
+    return _mm256_mul_ps(r, _mm256_fnmadd_ps(q, r, _mm256_set1_ps(2.f)));
+}
+static inline float hsum8(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v), hi = _mm256_extractf128_ps(v, 1); lo = _mm_add_ps(lo, hi);
+    lo = _mm_hadd_ps(lo, lo); lo = _mm_hadd_ps(lo, lo); return _mm_cvtss_f32(lo);
+}
+static inline __m256 sqrt_nr(__m256 x) {        // sqrt(x) = x rsqrt(x), one Newton step; x >= 1e-30
+    x = _mm256_max_ps(x, _mm256_set1_ps(1e-30f));
+    __m256 r = _mm256_rsqrt_ps(x);
+    r = _mm256_mul_ps(r, _mm256_fnmadd_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x), _mm256_mul_ps(r, r), _mm256_set1_ps(1.5f)));
+    return _mm256_mul_ps(x, r);
+}
+// point LMC map side for one sample row: A = sqrt(sqrt(|y_i - y_l|) + 1e-6) over L landmarks (L % 8 == 0), stores A,
+// returns sum A, sum A^2, sum A B
+static inline void lmc_row_fast(float yi0, float yi1, const float* lx, const float* ly, const float* Bq, float* Aq, int L,
+                                float& ta, float& taa, float& tab) {
+    const __m256 Y0 = _mm256_set1_ps(yi0), Y1 = _mm256_set1_ps(yi1), eps = _mm256_set1_ps(1e-6f);
+    __m256 sa = _mm256_setzero_ps(), saa = sa, sab = sa;
+    for (int l = 0; l < L; l += 8) {
+        const __m256 d0 = _mm256_sub_ps(Y0, _mm256_loadu_ps(lx + l)), d1 = _mm256_sub_ps(Y1, _mm256_loadu_ps(ly + l));
+        const __m256 av = sqrt_nr(_mm256_add_ps(sqrt_nr(_mm256_fmadd_ps(d0, d0, _mm256_mul_ps(d1, d1))), eps));
+        _mm256_storeu_ps(Aq + l, av);
+        sa = _mm256_add_ps(sa, av); saa = _mm256_fmadd_ps(av, av, saa); sab = _mm256_fmadd_ps(av, _mm256_loadu_ps(Bq + l), sab);
+    }
+    ta = hsum8(sa); taa = hsum8(saa); tab = hsum8(sab);
+}
+// Cauchy sums over j in [j0, j1) of k = 1/(1 + d^2): z += k, f += k^2 d (self pair included: k = 1, d = 0)
+static inline void cauchy_run(const float* Y0, const float* Y1, int64_t j0, int64_t j1, float a0, float a1,
+                              float& z, float& f0, float& f1) {
+    __m256 vz = _mm256_setzero_ps(), v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
+    const __m256 A0 = _mm256_set1_ps(a0), A1 = _mm256_set1_ps(a1), one = _mm256_set1_ps(1.f);
+    int64_t j = j0;
+    for (; j + 8 <= j1; j += 8) {
+        const __m256 d0 = _mm256_sub_ps(A0, _mm256_loadu_ps(Y0 + j)), d1 = _mm256_sub_ps(A1, _mm256_loadu_ps(Y1 + j));
+        const __m256 k = rcp_nr(_mm256_fmadd_ps(d0, d0, _mm256_fmadd_ps(d1, d1, one)));
+        const __m256 k2 = _mm256_mul_ps(k, k);
+        vz = _mm256_add_ps(vz, k); v0 = _mm256_fmadd_ps(k2, d0, v0); v1 = _mm256_fmadd_ps(k2, d1, v1);
+    }
+    float zz = hsum8(vz), g0 = hsum8(v0), g1 = hsum8(v1);
+    for (; j < j1; ++j) {
+        const float d0 = a0 - Y0[j], d1 = a1 - Y1[j]; const float k = 1.f / (1.f + d0 * d0 + d1 * d1), k2 = k * k;
+        zz += k; g0 += k2 * d0; g1 += k2 * d1;
+    }
+    z += zz; f0 += g0; f1 += g1;
+}
+#endif
+double repulsion2_exact(Ctx& c, const float* y, float* rep) {
+    const int64_t n = c.n; const double a = c.alpha;
+    std::vector<float> y0((size_t)n), y1((size_t)n);
+    for (int64_t i = 0; i < n; ++i) { y0[i] = y[2 * i]; y1[i] = y[2 * i + 1]; }
+    std::vector<float> f((size_t)2 * n);
+    double zs = 0.0;
+    const bool cauchy = a == 1.0;
+#pragma omp parallel for reduction(+ : zs) schedule(dynamic, 64)
+    for (int64_t i = 0; i < n; ++i) {
+        const float a0 = y0[i], a1 = y1[i];
+        float z = 0.f, f0 = 0.f, f1 = 0.f;
+#if defined(__AVX2__) && defined(__FMA__)
+        if (cauchy && c.fast_rcp) {
+            cauchy_run(y0.data(), y1.data(), 0, n, a0, a1, z, f0, f1);
+            z -= 1.f;                        // the self pair (k = 1, no force)
+        } else
+#endif
+        if (cauchy) {
+#pragma omp simd reduction(+ : z, f0, f1)
+            for (int64_t j = 0; j < n; ++j) {
+                const float d0 = a0 - y0[j], d1 = a1 - y1[j];
+                const float k = j == i ? 0.f : 1.f / (1.f + d0 * d0 + d1 * d1), k2 = k * k;
+                z += k; f0 += k2 * d0; f1 += k2 * d1;
+            }
+        } else {
+            for (int64_t j = 0; j < n; ++j) {
+                if (j == i) continue;
+                const float d0 = a0 - y0[j], d1 = a1 - y1[j];
+                float k_, kk_; kern_pair((double)d0 * d0 + (double)d1 * d1, a, k_, kk_);
+                z += k_; f0 += kk_ * d0; f1 += kk_ * d1;
+            }
+        }
+        f[2 * i] = f0; f[2 * i + 1] = f1; zs += z;
+    }
+    const double Z = std::max(zs, 1e-12); const float iz = (float)(1.0 / Z);
+#pragma omp parallel for
+    for (int64_t i = 0; i < 2 * n; ++i) rep[i] = f[i] * iz;
+    c.last_nout = 0;
+    return Z;
 }
 
 double repulsion(Ctx& c, const float* y, float* rep) {
@@ -235,6 +347,130 @@ double repulsion(Ctx& c, const float* y, float* rep) {
     int N = c.fastN.back();
     for (int v : c.fastN) if (v >= need) { N = v; break; }
     N = std::min(N, c.max_n);
+    c.p3m_on = 0;
+    // the split's cost model (a serial pass over the points and cells) re-evaluated every 8th call while it says
+    // 'no split' (the map's occupancy changes slowly); a 'split' decision rebuilds its cell lists every call
+    const bool p3m_eval = c.p3m_skip <= 0;
+    if (!p3m_eval) c.p3m_skip--;
+    if (c.p3m_r1 > 0.f && c.alpha == 1.0 && p3m_eval) {
+        // near/far split: far field (K S) on a coarse grid, near field (K (1 - S), d < r1) exact over a cell list.
+        // Chosen per call when cheaper (near pairs counted from the cell occupancy).
+        const double r1 = c.p3m_r1, cs = 0.5 * r1;       // cells of r1/2, 5 x 5 neighbourhood
+        const int nx = (int)((e0 - b0) / cs) + 1, ny = (int)((e1 - b1) / cs) + 1;
+        if ((int64_t)nx * ny <= 16 * n + 4096) {
+            std::vector<int64_t>& st = c.nb_st; st.assign((size_t)nx * ny + 1, 0);
+            if ((int64_t)c.nb_ord.size() < n) c.nb_ord.resize(n);
+            std::vector<int32_t> cid((size_t)n);
+            for (int64_t i = 0; i < n; ++i) {
+                if (any_out && isout[i]) { cid[i] = -1; continue; }
+                const int cx = std::min(nx - 1, std::max(0, (int)((y[2 * i] - b0) / cs))), cy = std::min(ny - 1, std::max(0, (int)((y[2 * i + 1] - b1) / cs)));
+                cid[i] = cx * ny + cy; st[cid[i] + 1]++;
+            }
+            double pairs = 0.0;
+            for (int cx = 0; cx < nx; ++cx) for (int cy = 0; cy < ny; ++cy) {
+                const int64_t cc = st[(int64_t)cx * ny + cy + 1]; if (!cc) continue;
+                int64_t nbc = 0;
+                for (int dx = -2; dx <= 2; ++dx) for (int dy = -2; dy <= 2; ++dy) {
+                    const int ax = cx + dx, ay = cy + dy;
+                    if (ax >= 0 && ax < nx && ay >= 0 && ay < ny) nbc += st[(int64_t)ax * ny + ay + 1];
+                }
+                pairs += (double)cc * nbc;
+            }
+            const int need_f = 2 * (std::min(c.max_n / 2 - 3, std::max(30, (int)(extent / c.p3m_cell) + 2)) + 3);
+            int Nf = c.fastN.back();
+            for (int v : c.fastN) if (v >= need_f) { Nf = v; break; }
+            Nf = std::min(Nf, c.max_n);
+            const double std_ms = 0.15 + 1.3e-6 * (double)N * N * std::log2((double)N) + 1.5e-5 * n;
+            const double p3m_ms = 0.15 + 1.3e-6 * (double)Nf * Nf * std::log2((double)Nf) + 1.5e-5 * n + c.p3m_pair_ms * pairs;   // near pairs (measured ~3e-7 ms each, 6 threads)
+            // exact pairs (n <= exact2) when cheaper than both grids: small maps
+            const bool exact_cheaper = n <= c.exact2 && 1.5e-7 * (double)n * n < std::min(p3m_ms, std_ms);
+            if (!((p3m_ms < std_ms || c.p3m_r0 < 0.f) && !exact_cheaper)) c.p3m_skip = 7;
+            if ((p3m_ms < std_ms || c.p3m_r0 < 0.f) && !exact_cheaper) {
+                for (int64_t k = 1; k <= (int64_t)nx * ny; ++k) st[k] += st[k - 1];
+                std::vector<int64_t> fill(st.begin(), st.end() - 1);
+                for (int64_t i = 0; i < n; ++i) if (cid[i] >= 0) c.nb_ord[fill[cid[i]]++] = (int32_t)i;
+                c.p3m_on = 1; N = Nf; c.p3m_skip = 0;
+                c.nb_f.assign((size_t)3 * n, 0.f);
+                const int32_t* ord = c.nb_ord.data(); const int64_t* stp = st.data(); float* nf = c.nb_f.data();
+                const int64_t used = stp[(int64_t)nx * ny];
+                // points copied in cell order: the 3 cells (ax, cy-1..cy+1) are one contiguous run -> SIMD inner loop
+                std::vector<float> s0((size_t)used), s1((size_t)used);
+                for (int64_t q = 0; q < used; ++q) { s0[q] = y[2 * (int64_t)ord[q]]; s1[q] = y[2 * (int64_t)ord[q] + 1]; }
+                const float r0 = std::fabs(c.p3m_r0), r1f = (float)r1, r0sq = r0 * r0, r1sq = r1f * r1f, idr = 1.f / (r1sq - r0sq);
+                const float* S0 = s0.data(); const float* S1 = s1.data();
+#pragma omp parallel for schedule(dynamic, 16)
+                for (int64_t cc = 0; cc < (int64_t)nx * ny; ++cc) {
+                    if (stp[cc] == stp[cc + 1]) continue;
+                    const int cx = (int)(cc / ny), cy = (int)(cc % ny);
+                    int64_t rs[5], re[5]; int nr = 0;
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        const int ax = cx + dx; if (ax < 0 || ax >= nx) continue;
+                        const int lo = std::max(0, cy - 2), hi = std::min(ny - 1, cy + 2);
+                        rs[nr] = stp[(int64_t)ax * ny + lo]; re[nr] = stp[(int64_t)ax * ny + hi + 1]; ++nr;
+                    }
+                    for (int64_t qi = stp[cc]; qi < stp[cc + 1]; ++qi) {
+                        const float yi0 = S0[qi], yi1 = S1[qi];
+                        float z = 0.f, f0 = 0.f, f1 = 0.f;
+#if defined(__AVX2__) && defined(__FMA__)
+                        if (c.fast_rcp) {
+                            const __m256 A0 = _mm256_set1_ps(yi0), A1 = _mm256_set1_ps(yi1), one = _mm256_set1_ps(1.f);
+                            const __m256 R0 = _mm256_set1_ps(r0sq), IDR = _mm256_set1_ps(idr), R1 = _mm256_set1_ps(r1sq);
+                            const __m256 zero = _mm256_setzero_ps(), c6 = _mm256_set1_ps(6.f), c15 = _mm256_set1_ps(15.f), c10 = _mm256_set1_ps(10.f);
+                            __m256 vz = zero, v0 = zero, v1 = zero;
+                            for (int t = 0; t < nr; ++t) {
+                                int64_t q = rs[t];
+                                for (; q + 8 <= re[t]; q += 8) {
+                                    const __m256 d0 = _mm256_sub_ps(A0, _mm256_loadu_ps(S0 + q)), d1 = _mm256_sub_ps(A1, _mm256_loadu_ps(S1 + q));
+                                    const __m256 d2 = _mm256_fmadd_ps(d0, d0, _mm256_mul_ps(d1, d1));
+                                    const __m256 k = rcp_nr(_mm256_add_ps(one, d2));
+                                    const __m256 u = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_sub_ps(d2, R0), IDR), zero), one);
+                                    const __m256 poly = _mm256_fmadd_ps(u, _mm256_fmsub_ps(c6, u, c15), c10);       // u (6u - 15) + 10
+                                    const __m256 ss = _mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(u, u), u), poly);
+                                    __m256 kw = _mm256_mul_ps(k, _mm256_sub_ps(one, ss));
+                                    kw = _mm256_and_ps(kw, _mm256_cmp_ps(d2, R1, _CMP_LT_OQ));
+                                    vz = _mm256_add_ps(vz, kw);
+                                    const __m256 kk = _mm256_mul_ps(kw, k);
+                                    v0 = _mm256_fmadd_ps(kk, d0, v0); v1 = _mm256_fmadd_ps(kk, d1, v1);
+                                }
+                                for (; q < re[t]; ++q) {
+                                    const float d0 = yi0 - S0[q], d1 = yi1 - S1[q];
+                                    const float d2 = d0 * d0 + d1 * d1;
+                                    const float k = 1.f / (1.f + d2);
+                                    const float u = std::min(std::max((d2 - r0sq) * idr, 0.f), 1.f);
+                                    const float wn = 1.f - u * u * u * (u * (6.f * u - 15.f) + 10.f);
+                                    const float kw = d2 < r1sq ? k * wn : 0.f;
+                                    z += kw; f0 += kw * k * d0; f1 += kw * k * d1;
+                                }
+                            }
+                            z += hsum8(vz); f0 += hsum8(v0); f1 += hsum8(v1);
+                        } else
+#endif
+                        for (int t = 0; t < nr; ++t) {
+#pragma omp simd reduction(+ : z, f0, f1)
+                            for (int64_t q = rs[t]; q < re[t]; ++q) {
+                                const float d0 = yi0 - S0[q], d1 = yi1 - S1[q];
+                                const float d2 = d0 * d0 + d1 * d1;
+                                const float k = 1.f / (1.f + d2);
+                                const float u = std::min(std::max((d2 - r0sq) * idr, 0.f), 1.f);
+                                const float wn = 1.f - u * u * u * (u * (6.f * u - 15.f) + 10.f);   // 1 - smoothstep
+                                const float kw = d2 < r1sq ? k * wn : 0.f;
+                                z += kw; f0 += kw * k * d0; f1 += kw * k * d1;
+                            }
+                        }
+                        const int64_t i = ord[qi];
+                        nf[3 * i] = f0; nf[3 * i + 1] = f1; nf[3 * i + 2] = z - 1.f;     // minus the self pair (d = 0)
+                    }
+                }
+            }
+        }
+    }
+    if (n <= c.exact2 && !c.p3m_on) {
+        // exact pairs when cheaper than this grid (cost model fitted on 6 threads: exact ~1.27e-7 n^2 ms,
+        // grid ~0.15 + 1.3e-6 N^2 log2 N + 1.5e-5 n ms); deterministic, depends only on n and the map's extent
+        const double ex_ms = 1.5e-7 * (double)n * n;      // measured 1.27e-7, margin toward the grid
+        const double ff_ms = 0.15 + 1.3e-6 * (double)N * N * std::log2((double)N) + 1.5e-5 * n;
+        if (ex_ms < ff_ms) return repulsion2_exact(c, y, rep);
+    }
     const int G = N / 2 - 2;
     const double h_need = extent / (G - 3);
     const int64_t rung = (int64_t)std::ceil(std::log(h_need / 1e-4) / std::log(1.05));
@@ -317,9 +553,9 @@ double repulsion(Ctx& c, const float* y, float* rep) {
     p.fft->forward(p.grid, (std::complex<float>*)p.F, 3, G);         // rows >= G are zero padding
     const int64_t NNC = (int64_t)N * NC;
     const float scale = 1.f / (float)NN;
+    double zgrid = 0.0;
     // Z's grid part sum_i (K1 * rho)(y_i) = sum_q rho_q (K1 * rho)_q (read-back weights = spreading weights) is taken
     // from the spectrum (Parseval, K1 real and even): no inverse FFT for the K1 channel.
-    double zgrid = 0.0;
 #pragma omp parallel for reduction(+ : zgrid)
     for (int64_t k = 0; k < NNC; ++k) {
         const float k2r = KF[NNC + k][0], k2i = KF[NNC + k][1];
@@ -335,7 +571,7 @@ double repulsion(Ctx& c, const float* y, float* rep) {
     zgrid /= (double)NN;
     p.fft->inverse((std::complex<float>*)p.T, p.phi, 3, G);          // only rows < G are read back
     float kself[3][3];
-    for (int aa = 0; aa < 3; ++aa) for (int cc = 0; cc < 3; ++cc) kself[aa][cc] = (float)std::pow(1.0 + (aa * aa + cc * cc) * h * h / a, -a);
+    for (int aa = 0; aa < 3; ++aa) for (int cc = 0; cc < 3; ++cc) kself[aa][cc] = (float)(std::pow(1.0 + (aa * aa + cc * cc) * h * h / a, -a) * (c.p3m_on ? p3m_S(std::sqrt((double)(aa * aa + cc * cc)) * h, std::fabs(c.p3m_r0), c.p3m_r1) : 1.0));
     double zs = 0.0;
     float* io = c.interp.data();
     const int64_t no = (int64_t)outl.size(); const int32_t* ol = outl.data();
@@ -348,13 +584,13 @@ double repulsion(Ctx& c, const float* y, float* rep) {
         lag3((float)(g0 - c0), wx); lag3((float)(g1 - c1), wy);
         const int64_t b = ((int64_t)c0 - 1) * N + (int64_t)c1 - 1;
         float acc[4] = {0, 0, 0, 0};
+        float s = 0.f;
         for (int aa = 0; aa < 3; ++aa)
             for (int cc = 0; cc < 3; ++cc) {
                 const float w = wx[aa] * wy[cc]; const int64_t k = b + aa * N + cc;
                 acc[1] += w * p.phi[k]; acc[2] += w * p.phi[NN + k]; acc[3] += w * p.phi[2 * NN + k];
             }
         // self term sum_{aa,cc,a2,c2} wx wy wx' wy' kself[|aa-a2|][|cc-c2|], grouped by offset (9 terms, not 81)
-        float s = 0.f;
         const float ua[3] = {wx[0] * wx[0] + wx[1] * wx[1] + wx[2] * wx[2], 2.f * (wx[0] * wx[1] + wx[1] * wx[2]), 2.f * wx[0] * wx[2]};
         const float va[3] = {wy[0] * wy[0] + wy[1] * wy[1] + wy[2] * wy[2], 2.f * (wy[0] * wy[1] + wy[1] * wy[2]), 2.f * wy[0] * wy[2]};
         for (int d1 = 0; d1 < 3; ++d1) for (int d2 = 0; d2 < 3; ++d2) s += ua[d1] * va[d2] * kself[d1][d2];
@@ -382,13 +618,20 @@ double repulsion(Ctx& c, const float* y, float* rep) {
         }
         ofo[2 * u] = (float)f0; ofo[2 * u + 1] = (float)f1; zo_rows += z;
     }
-    const double Z = std::max(zs + zgrid + zo_rows, 1e-12);
+    double znear = 0.0;
+    if (c.p3m_on) {
+        const float* nf = c.nb_f.data();
+#pragma omp parallel for reduction(+ : znear)
+        for (int64_t i = 0; i < n; ++i) znear += nf[3 * i + 2];
+    }
+    const double Z = std::max(zs + zgrid + zo_rows + znear, 1e-12);
     const float iz = (float)(1.0 / Z);
+    const float* nfp = c.p3m_on ? c.nb_f.data() : nullptr;
 #pragma omp parallel for
     for (int64_t i = 0; i < n; ++i) {
         if (any_out && isout[i]) continue;
-        rep[2 * i] = (y[2 * i] * io[5 * i + 1] - io[5 * i + 2]) * iz;
-        rep[2 * i + 1] = (y[2 * i + 1] * io[5 * i + 1] - io[5 * i + 3]) * iz;
+        rep[2 * i] = (y[2 * i] * io[5 * i + 1] - io[5 * i + 2] + (nfp ? nfp[3 * i] : 0.f)) * iz;
+        rep[2 * i + 1] = (y[2 * i + 1] * io[5 * i + 1] - io[5 * i + 3] + (nfp ? nfp[3 * i + 1] : 0.f)) * iz;
     }
     for (int64_t u = 0; u < no; ++u) { rep[2 * (int64_t)ol[u]] = ofo[2 * u] * iz; rep[2 * (int64_t)ol[u] + 1] = ofo[2 * u + 1] * iz; }
     c.last_nout = no;
@@ -399,6 +642,84 @@ double repulsion(Ctx& c, const float* y, float* rep) {
 // Fused: data distances (landmarks as the vector dimension), A/B and the correlation sums, then the gradient per
 // sample and its scatter (+ centre coherence) into c.gl (double [n][2]).
 void lmc_finish(Ctx& c, const float* y, double sa, double sb, double saa, double sbb, double sab, double tp1);
+// Landmark bank: squared data distances of all n points to bank_L random landmarks, once (n x bank_L x D FMAs).
+static void build_bank(Ctx& c) {
+    const int64_t n = c.n; const int D = c.D, BL = c.bank_L;
+    c.bank_lm.resize(BL);
+    for (int b = 0; b < BL; ++b) c.bank_lm[b] = (int32_t)c.rng.below(n);
+    std::vector<float> LT((size_t)D * BL), lsq(BL);
+    for (int b = 0; b < BL; ++b) {
+        const float* xl = c.x + (int64_t)c.bank_lm[b] * D; float s_ = 0.f;
+        for (int t = 0; t < D; ++t) { LT[(size_t)t * BL + b] = xl[t]; s_ += xl[t] * xl[t]; }
+        lsq[b] = s_;
+    }
+    c.bank.resize((size_t)n * BL);
+    const float* lt = LT.data(); const float* xsq = c.xsq.data();
+#pragma omp parallel
+    {
+        std::vector<float> acc(BL);
+#pragma omp for schedule(static)
+        for (int64_t i = 0; i < n; ++i) {
+            std::fill(acc.begin(), acc.end(), 0.f);
+            const float* xi = c.x + i * D; float* a = acc.data();
+            for (int t = 0; t < D; ++t) {
+                const float xv = xi[t]; const float* r = lt + (size_t)t * BL;
+#pragma omp simd
+                for (int b = 0; b < BL; ++b) a[b] += xv * r[b];
+            }
+            float* out = c.bank.data() + (size_t)i * BL;
+            for (int b = 0; b < BL; ++b) {
+                const float ss = xsq[i] + lsq[b];
+                float d2 = ss - 2.f * a[b];
+                if (d2 < 1e-3f * ss) {
+                    float e2 = 0.f; const float* xl = c.x + (int64_t)c.bank_lm[b] * D;
+                    for (int t = 0; t < D; ++t) { const float e = xi[t] - xl[t]; e2 += e * e; }
+                    d2 = e2;
+                }
+                out[b] = std::max(d2, 0.f);
+            }
+        }
+    }
+    c.bank_ranked = 0;
+    if (c.rank_global && c.geo_w <= 0.f) {
+        // store the data side as its global rank (the same transform as the point-LMC pass: v = sqrt(sqrt(d2) + 1e-6),
+        // rank = empirical CDF over point / landmark pairs, here from the whole bank, so every step is a fresh sample
+        // at the cost of a reused one)
+        const int NL = 16385; const size_t NB = c.bank.size();
+        float* bk = c.bank.data();
+#pragma omp parallel for schedule(static)
+        for (int64_t e = 0; e < (int64_t)NB; ++e) bk[e] = std::sqrt(std::sqrt(bk[e]) + 1e-6f);
+        // empirical CDF from a fine histogram (linear time; the sort of the bank cost ~0.3 s)
+        float lo = bk[0], hmax = bk[0];
+#pragma omp parallel for reduction(min : lo) reduction(max : hmax)
+        for (int64_t e = 0; e < (int64_t)NB; ++e) { lo = std::min(lo, bk[e]); hmax = std::max(hmax, bk[e]); }
+        const int H = 1 << 18; std::vector<double> cum(H + 1, 0.0);
+        const double hs = hmax > lo ? (double)H / ((double)hmax - lo) : 0.0;
+        {
+            std::vector<uint32_t> hist(H, 0);
+            for (size_t e = 0; e < NB; ++e) hist[std::min(H - 1, (int)(((double)bk[e] - lo) * hs))]++;
+            for (int h = 0; h < H; ++h) cum[h + 1] = cum[h] + hist[h];
+            for (double& v : cum) v /= (double)NB;
+        }
+        auto cdf = [&](double v) {      // fraction of bank values <= v (linear within a histogram bin)
+            const double u = std::min(std::max((v - lo) * hs, 0.0), (double)H);
+            const int h = std::min(H - 1, (int)u);
+            return cum[h] + (u - h) * (cum[h + 1] - cum[h]);
+        };
+        int hq = 0; while (hq < H && cum[hq + 1] < 0.9999) ++hq;
+        const float hi = (float)(lo + (hq + 1) / hs);
+        c.lut.resize(NL); c.lut_lo = lo; c.lut_inv = hi > lo ? (float)(NL - 1) / (hi - lo) : 0.f;
+        for (int j = 0; j < NL; ++j) c.lut[j] = (float)cdf(lo + ((double)hi - lo) * j / (NL - 1));
+        const float* lt = c.lut.data(); const float inv = c.lut_inv;
+#pragma omp parallel for schedule(static)
+        for (int64_t e = 0; e < (int64_t)NB; ++e) {
+            const float u = std::min(std::max((bk[e] - lo) * inv, 0.f), (float)(NL - 1) - 1e-3f);
+            const int j = (int)u; const float f = u - (float)j;
+            bk[e] = lt[j] + f * (lt[j + 1] - lt[j]);
+        }
+        c.bank_ranked = 1;
+    }
+}
 void point_lmc(Ctx& c, const float* y) {
     const double tps = omp_get_wtime();
     const int64_t m = c.m; const int L = c.L, D = c.D;
@@ -409,6 +730,22 @@ void point_lmc(Ctx& c, const float* y) {
         const float* B = c.Bbuf.data(); float* Ab = c.Abuf.data(); const float* yl = c.ylm.data();
         double sa = 0, saa = 0, sab = 0;
         const double tq0 = omp_get_wtime(); c.tl[0] += tq0 - tps;
+#if defined(__AVX2__) && defined(__FMA__)
+        if (c.fast_rcp && L % 8 == 0 && L <= 256) {
+            alignas(32) float lx[256], ly[256];
+            for (int l = 0; l < L; ++l) { lx[l] = yl[2 * l]; ly[l] = yl[2 * l + 1]; }
+#pragma omp parallel for reduction(+ : sa, saa, sab) schedule(static)
+            for (int64_t q = 0; q < m; ++q) {
+                const int64_t i = c.pts[q];
+                float ta, taa, tab;
+                lmc_row_fast(y[2 * i], y[2 * i + 1], lx, ly, B + q * L, Ab + q * L, L, ta, taa, tab);
+                sa += ta; saa += taa; sab += tab;
+            }
+            const double tq1 = omp_get_wtime(); c.tl[1] += tq1 - tq0;
+            lmc_finish(c, y, sa, c.sb_c, saa, c.sbb_c, sab, tq1);
+            return;
+        }
+#endif
 #pragma omp parallel for reduction(+ : sa, saa, sab) schedule(static)
         for (int64_t q = 0; q < m; ++q) {
             const int64_t i = c.pts[q]; const float yi0 = y[2 * i], yi1 = y[2 * i + 1];
@@ -427,7 +764,18 @@ void point_lmc(Ctx& c, const float* y) {
         return;
     }
     for (int64_t q = 0; q < m; ++q) c.pts[q] = c.rng.below(c.n);
-    for (int l = 0; l < L; ++l) c.lm[l] = (int32_t)c.rng.below(c.n);
+    const bool bk = c.bank_L >= L && L <= 256;
+    int selv[256];
+    if (bk) {
+        if (c.bank.empty()) build_bank(c);
+        // a random window of L consecutive bank columns (bank landmarks are random, so any window is a random
+        // landmark set; rows are then read contiguously instead of L scattered loads)
+        const int s0 = (int)c.rng.below(c.bank_L);
+        for (int l = 0; l < L; ++l) { selv[l] = (s0 + l) % c.bank_L; c.lm[l] = c.bank_lm[selv[l]]; }
+    } else
+        for (int l = 0; l < L; ++l) c.lm[l] = (int32_t)c.rng.below(c.n);
+    const float* bank = c.bank.data(); const int BLk = c.bank_L;
+    const bool bkr = bk && c.bank_ranked;
     for (int t = 0; t < D; ++t) for (int l = 0; l < L; ++l) c.XT[(int64_t)t * L + l] = c.x[(int64_t)c.lm[l] * D + t];
     if (c.geo_w > 0) {
 #pragma omp parallel for
@@ -452,7 +800,14 @@ void point_lmc(Ctx& c, const float* y) {
         alignas(32) float dd[4][256];
         const float* xr[4];
         for (int p = 0; p < 4; ++p) xr[p] = c.x + c.pts[q0 + std::min(p, np - 1)] * D;
-        if (tiled) {
+        if (bk) {
+            for (int p = 0; p < np; ++p) {
+                const float* br = bank + (size_t)c.pts[q0 + p] * BLk;
+                const int s0 = selv[0], k1 = std::min(L, BLk - s0);
+                std::memcpy(dd[p], br + s0, sizeof(float) * k1);
+                if (k1 < L) std::memcpy(dd[p] + k1, br, sizeof(float) * (L - k1));
+            }
+        } else if (tiled) {
             // 4 points x 16 landmarks of dot products in 8 AVX2 accumulators: per data dimension 2 loads, 4 broadcasts, 8 FMAs
 #if defined(__AVX2__) && defined(__FMA__)
             for (int lb = 0; lb < L; lb += 16) {
@@ -520,13 +875,17 @@ void point_lmc(Ctx& c, const float* y) {
                 const float d0 = yi0 - yl[2 * l], d1 = yi1 - yl[2 * l + 1];
                 const float av = std::sqrt(std::sqrt(d0 * d0 + d1 * d1) + 1e-6f);
                 Aq[l] = av;
+                float bv;
+                if (bkr) bv = acc[l];
+                else {
                 float dh = std::sqrt(acc[l]) + 1e-6f;
                 if (gw > 0) dh = (1.f - gw) * dh + gw * std::max(dh, gl[l]);
-                float bv = std::sqrt(dh);
+                bv = std::sqrt(dh);
                 if (rk) {        // global rank = empirical CDF (lookup table, linear within a bin)
                     const float u = std::min(std::max((bv - lo_) * inv_, 0.f), (float)(NL - 1) - 1e-3f);
                     const int j = (int)u; const float f = u - (float)j;
                     bv = lt[j] + f * (lt[j + 1] - lt[j]);
+                }
                 }
                 Bq[l] = bv;
                 ta += av; tb += bv; taa += av * av; tbb += bv * bv; tab += av * bv;
@@ -572,6 +931,31 @@ void lmc_finish(Ctx& c, const float* y, double sa, double sb, double saa, double
     c.last_r = r;
     const float fma_ = (float)ma, fmb = (float)mb, fna = (float)na, fnb = (float)nb, fr = (float)r;
     float* gq = c.gq.data();
+#if defined(__AVX2__) && defined(__FMA__)
+    if (c.fast_rcp && L % 8 == 0 && L <= 256) {
+        alignas(32) float lx[256], ly[256];
+        for (int l = 0; l < L; ++l) { lx[l] = yl[2 * l]; ly[l] = yl[2 * l + 1]; }
+        const __m256 C1 = _mm256_set1_ps(1.f / fnb), C2 = _mm256_set1_ps(fr / fna), C3 = _mm256_set1_ps(-0.5f / fna);
+        const __m256 MB = _mm256_set1_ps(fmb), MA = _mm256_set1_ps(fma_), EPS = _mm256_set1_ps(1e-6f), TINY = _mm256_set1_ps(1e-9f);
+#pragma omp parallel for schedule(static)
+        for (int64_t q = 0; q < m; ++q) {
+            const int64_t i = c.pts[q];
+            const __m256 Y0 = _mm256_set1_ps(y[2 * i]), Y1 = _mm256_set1_ps(y[2 * i + 1]);
+            const float* Bq = B + q * L; const float* Aq = Ab + q * L;
+            __m256 g0 = _mm256_setzero_ps(), g1 = g0;
+            for (int l = 0; l < L; l += 8) {
+                const __m256 d0 = _mm256_sub_ps(Y0, _mm256_load_ps(lx + l)), d1 = _mm256_sub_ps(Y1, _mm256_load_ps(ly + l));
+                const __m256 av = _mm256_loadu_ps(Aq + l);
+                const __m256 rr = _mm256_fmsub_ps(av, av, EPS);
+                const __m256 ga = _mm256_mul_ps(C3, _mm256_fnmadd_ps(C2, _mm256_sub_ps(av, MA), _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(Bq + l), MB), C1)));
+                __m256 cf = _mm256_mul_ps(ga, rcp_nr(_mm256_max_ps(_mm256_mul_ps(av, rr), _mm256_set1_ps(1e-30f))));
+                cf = _mm256_and_ps(cf, _mm256_cmp_ps(rr, TINY, _CMP_GE_OQ));
+                g0 = _mm256_fmadd_ps(cf, d0, g0); g1 = _mm256_fmadd_ps(cf, d1, g1);
+            }
+            gq[2 * q] = hsum8(g0); gq[2 * q + 1] = hsum8(g1);
+        }
+    } else
+#endif
 #pragma omp parallel for schedule(static)
     for (int64_t q = 0; q < m; ++q) {
         const int64_t i = c.pts[q]; const float yi0 = y[2 * i], yi1 = y[2 * i + 1];
@@ -684,6 +1068,8 @@ void step(Ctx& c, float* y, float* upd, float* gains, const float* attr, const f
     for (int64_t i = 0; i < n; ++i) { y[2 * i] -= m0; y[2 * i + 1] -= m1; }
 }
 
+
+
 #include "native3d.inc"
 
 }  // namespace
@@ -782,6 +1168,13 @@ void an_set(void* h, int what, double v) {
     else if (what == 7) c->cell3 = (float)v;
     else if (what == 8) c->max_n3 = (int)v;
     else if (what == 9) c->exact3 = (int64_t)v;
+    else if (what == 11) c->exact2 = (int64_t)v;     // 2-D: exact pairs up to this many points (when cheaper)
+    else if (what == 15) c->p3m_r0 = (float)v;       // 2-D near/far split: smoothstep from r0 to r1 (map units),
+    else if (what == 16) c->p3m_r1 = (float)v;       // far-field grid cell
+    else if (what == 17) c->p3m_cell = (float)v;
+    else if (what == 19) { c->bank_L = (int)v; c->bank.clear(); }   // point-LMC landmark bank size
+    else if (what == 20) c->cell = (float)v;         // 2-D grid cell (coarse-to-fine schedule)
+    else if (what == 23) c->fast_rcp = (int)v;       // AVX2 reciprocal in the pair loops
 }
 
 // lmc_geo='test' rewinds: op 0 saves (rng, lmc_calls) into buf, op 1 restores them; the rank CDF and any reused

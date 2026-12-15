@@ -370,7 +370,7 @@ def smacof(d, y, weights=None, iters=300, fast=False):
     if fast and y.is_cuda and y.shape[1] == 2 and os.environ.get('ANCHOR_SMACOF_TRITON', '1') == '1':
         from anchormap._gpu_kernels import HAVE_TRITON
         if HAVE_TRITON:
-            # fused fp64 Triton iterations (torch's fp64 GEMMs with 2 columns dominate: ~0.65 -> ~0.05 ms / iter)
+            # fused Triton iterations (torch's fp64 GEMMs with 2 columns dominate: ~0.65 -> ~0.05 ms / iter)
             from anchormap._gpu_kernels import smacof_loop_gpu
             y = smacof_loop_gpu(W * d, Vp, y, floor, iters).float()
             return y if torch.isfinite(y).all() else start

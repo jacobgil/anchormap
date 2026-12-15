@@ -24,15 +24,18 @@ def pca_eigh(x, dim):
     return np.ascontiguousarray(xc @ V)
 
 
-def pca_adaptive(x, dmin, dmax, var=0.9):
+def pca_adaptive(x, dmin, dmax, var=0.9, rows=0, seed=0):
     """PCA scores with as many components as reach `var` of the variance, clipped to [dmin, dmax] (covariance
-    eigh, float64). Returns (scores, n_components)."""
+    eigh, float64). Returns (scores, n_components). rows > 0: covariance from that many random rows (large inputs)."""
     x = np.asarray(x, np.float32)
     mu = x.mean(0, dtype=np.float64).astype(np.float32)
     xc = x - mu
     C = np.zeros((xc.shape[1], xc.shape[1]), np.float64)
-    for s0 in range(0, len(xc), 16384):
-        b = xc[s0:s0 + 16384]
+    src = xc
+    if rows and len(xc) > rows:
+        src = xc[np.sort(np.random.default_rng(seed + 5).choice(len(xc), rows, replace=False))]
+    for s0 in range(0, len(src), 16384):
+        b = src[s0:s0 + 16384]
         C += (b.T @ b).astype(np.float64)
     val, vec = np.linalg.eigh(C)
     val, vec = val[::-1], vec[:, ::-1]
@@ -107,8 +110,14 @@ def classical_mds(d, dim):
     d2 = d.astype(np.float64) ** 2
     # double centring without the n x n centring matrix products
     b = -0.5 * (d2 - d2.mean(0, keepdims=True) - d2.mean(1, keepdims=True) + d2.mean())
-    from scipy.linalg import eigh
-    val, vec = eigh(b, subset_by_index=[n - dim, n - 1])          # only the leading eigenpairs
+    if n > 64:
+        # Lanczos for the leading eigenpairs (same values; ~10x faster than a dense solver at 1024 centres)
+        from scipy.sparse.linalg import eigsh
+        val, vec = eigsh(b, k=dim, which='LA', tol=1e-10, v0=np.ones(n))
+        o = np.argsort(val); val, vec = val[o], vec[:, o]
+    else:
+        from scipy.linalg import eigh
+        val, vec = eigh(b, subset_by_index=[n - dim, n - 1])          # only the leading eigenpairs
     val, vec = val[::-1], vec[:, ::-1]
     return (vec * np.sqrt(np.maximum(val, 0))).astype(np.float32)
 
@@ -134,7 +143,17 @@ def smacof(d, y, weights=None, iters=300, _W=None, threads=1):
         return out.astype(np.float32) if np.isfinite(out).all() else start
     V = -W.copy(); np.fill_diagonal(V, W.sum(1))
     J = np.full_like(V, 1.0 / len(V))
-    Vp = (np.linalg.inv(V + J) if live.all() else np.linalg.pinv(V + J)) - J
+    Vp = None
+    if live.all():
+        # inverse of the SPD V + J from its Cholesky factor (~2x faster than LU)
+        from scipy.linalg import lapack
+        L_, inf_ = lapack.dpotrf(V + J, lower=1)
+        if inf_ == 0:
+            Vi_, inf_ = lapack.dpotri(L_, lower=1)
+            if inf_ == 0:
+                Vp = np.tril(Vi_) + np.tril(Vi_, -1).T - J
+    if Vp is None:
+        Vp = (np.linalg.inv(V + J) if live.all() else np.linalg.pinv(V + J)) - J
     y = CK.smacof_loop(W, d, y, Vp, floor, iters, threads)     # = iters x (Guttman; y = Vp @ by)
     y = y.astype(np.float32)
     return y if np.isfinite(y).all() else start
@@ -145,8 +164,8 @@ def local_offsets(x, c, cy, assign, m, ridge=1e-2):
     nb = np.argsort(cdist(c, c), 1)[:, :min(m, k)]
     dx = c[nb] - c[:, None]; dy = cy[nb] - cy[:, None]
     dxt = dx.transpose(0, 2, 1)
-    # ridge solve (dx^T dx + lam I_d)^-1 dx^T dy in its m x m form dx^T (dx dx^T + lam I_m)^-1 dy (identical; m
-    # neighbours instead of d dimensions per centre)
+    # ridge solve (dx^T dx + lam I_d)^-1 dx^T dy in its m x m form dx^T (dx dx^T + lam I_m)^-1 dy (identical; m = 16
+    # neighbours instead of d = 256 dimensions per centre)
     K = dx @ dxt
     lam = ridge * np.trace(K, axis1=1, axis2=2)[:, None, None] / x.shape[1] + 1e-6
     A = dxt @ np.linalg.solve(K + lam * np.eye(K.shape[1])[None], dy)
@@ -175,3 +194,4 @@ def centre_geodesic(c, geo_k=10):
 
 def _scatter2(idx, v, n):
     return np.stack([np.bincount(idx, weights=v[:, d], minlength=n) for d in range(v.shape[1])], 1)
+
