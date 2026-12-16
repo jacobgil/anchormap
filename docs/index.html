@@ -317,7 +317,7 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
   <div class="fcv"><canvas id="formCv" aria-label="AnchorMap forming the map, iteration by iteration"></canvas><span class="fit" id="formIt"></span></div>
   <div class="ftxt">
    <h3>Watch it form</h3>
-   <p>The same run, iteration by iteration. For 50 iterations only the neighbours act, with exaggerated attraction: pieces of the surface form wherever they start. Then the anchors ramp in and pull the pieces into the layout of the data, and the map settles while they hold it there.</p>
+   <p>The same run, iteration by iteration. For 50 iterations only the neighbours act, with exaggerated attraction: pieces of the surface form wherever they start. Then the anchors ramp in, point landmarks and cluster centres together, and pull the pieces into the layout of the data; the map settles while they hold it there. The start layout, built from the micro-centres, already puts the pieces roughly in place.</p>
    <div class="ftrack" id="formTrack" role="slider" tabindex="0" aria-label="Iteration" aria-valuemin="0" aria-valuemax="800"><i class="p0"></i><i class="p1"></i><i class="p2"></i><b id="formHead"></b></div>
    <div class="flab"><span>neighbours</span><span>anchors ramp in</span><span>settles</span></div>
    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px"><button class="chip" id="formPlay" type="button">Play</button><div class="seg" id="formData"></div></div>
