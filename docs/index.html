@@ -317,9 +317,9 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
   <div class="fcv"><canvas id="formCv" aria-label="AnchorMap forming the map, iteration by iteration"></canvas><span class="fit" id="formIt"></span></div>
   <div class="ftxt">
    <h3>Watch it form</h3>
-   <p>The same run, iteration by iteration. For 50 iterations only the neighbours act, with exaggerated attraction: pieces of the surface form wherever they start. Then the anchors ramp in and pull the pieces into the layout of the data, and the map settles while they hold it there.</p>
+   <p>The same run, iteration by iteration. For 50 iterations only the neighbours act, with exaggerated attraction: pieces of the surface form wherever they start. Then the anchors ramp in, point landmarks and cluster centres together, and pull the pieces into the layout of the data; the map settles while they hold it there. The start layout, built from the micro-centres, already puts the pieces roughly in place.</p>
    <div class="ftrack" id="formTrack" role="slider" tabindex="0" aria-label="Iteration" aria-valuemin="0" aria-valuemax="800"><i class="p0"></i><i class="p1"></i><i class="p2"></i><b id="formHead"></b></div>
-   <div class="flab"><span>neighbours</span><span>anchors ramp in</span><span>settles</span></div>
+   <div class="flab"><span>micro-centre start, neighbours</span><span>anchors + cluster centres ramp in</span><span>both hold, map settles</span></div>
    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px"><button class="chip" id="formPlay" type="button">Play</button><div class="seg" id="formData"></div></div>
   </div>
  </div>
@@ -328,7 +328,7 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
   <h3 style="font-size:24px;margin-bottom:6px" id="ablTitle">Ablations</h3>
   <p class="note" id="ablNote"></p>
   <div class="scroll"><table id="ablTab"></table></div>
-  <p class="note" style="margin-top:10px">Without anchors the map is a strong local method and a poor global one. The cluster-centre term is what puts whole classes in order; the UMAP-style weights add neighbour recall; a global weight of 10 trades some local quality for distance correlation, which is why it is a preset and not the default.</p>
+  <p class="note" style="margin-top:10px">Without anchors the map is a strong local method and a poor global one. The cluster-centre term is what puts whole classes in order; keeping half of the weights from t-SNE holds neighbour recall up (UMAP-style weights alone lose it); a global weight of 10 trades some local quality for distance correlation, which is why it is a preset and not the default.</p>
  </div>
 </div></section>
 
@@ -718,7 +718,8 @@ getJ('results.json').then(R => {
 
 /* ---------- watch it form (why/hero_anim_<d>.json on the hero's points and colours) ---------- */
 getJ('why/hero.json').then(async H => {
-  const keys = Object.keys(H).sort((a, b) => (b === 'swissroll') - (a === 'swissroll')), A = {};
+  // the hero's datasets (coloured by position, as in the hero) plus labelled ones coloured by class (why/hero_anim_<k>.json carries labels and names)
+  const keys = Object.keys(H).sort((a, b) => (b === 'swissroll') - (a === 'swissroll')).concat(['clip_cifar10']), A = {};
   for (const k of keys) { try { A[k] = await getJ(`why/hero_anim_${k}.json`); } catch (e) {} }
   const ks = keys.filter(k => A[k]); if (!ks.length) { $('#formBox').hidden = true; return; }
   let dk = ks[0], t = 1, playing = false, last = 0, seen = false;
@@ -730,7 +731,9 @@ getJ('why/hero.json').then(async H => {
     const q = (v, p) => v[Math.min(v.length - 1, Math.floor(p * v.length))], cx = (q(xs, .01) + q(xs, .99)) / 2, cy = (q(ys, .01) + q(ys, .99)) / 2;
     return [cx, cy, Math.max(60, q(xs, .99) - q(xs, .01), q(ys, .99) - q(ys, .01))]; });
   const pal = Array.from({length: 256}, (_, i) => `hsl(${330 - i / 255 * 280} 85% 50%)`), cidx = {};
-  const colOf = k => cidx[k] ||= dec(H[k].c1, Uint8Array);
+  const CAT = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b', '#e377c2', '#7f7f7f', '#bcbd22', '#17becf'];
+  const colOf = k => cidx[k] ||= (A[k].labels ? dec(A[k].labels, Uint8Array) : dec(H[k].c1, Uint8Array));
+  const palOf = k => A[k].labels ? CAT : pal, titleOf = k => (H[k] && H[k].title) || A[k].title || k;
   let buf = null;
   function draw() {
     const r = cv.getBoundingClientRect(), dpr = Math.min(2, devicePixelRatio || 1), W = Math.round(r.width * dpr), Hh = Math.round(r.height * dpr);
@@ -739,14 +742,23 @@ getJ('why/hero.json').then(async H => {
     const fr = frames(dk), a = A[dk], f = Math.max(0, Math.min(1, t)) * (fr.length - 1), i0 = Math.floor(f), i1 = Math.min(fr.length - 1, i0 + 1), w = f - i0;
     if (!buf || buf.length !== fr[0].length) buf = new Float32Array(fr[0].length);
     for (let k = 0; k < buf.length; k++) buf[k] = fr[i0][k] + (fr[i1][k] - fr[i0][k]) * w;
-    const n = buf.length / 2, C = colOf(dk), pad = 26 * dpr, S = Math.min(W, Hh) - 2 * pad, ox = (W - S) / 2, oy = (Hh - S) / 2 + 8 * dpr, rr = Math.max(1, S / (n > 15000 ? 520 : 400));
+    const n = buf.length / 2, C = colOf(dk), P = palOf(dk), pad = 26 * dpr, S = Math.min(W, Hh) - 2 * pad, ox = (W - S) / 2, oy = (Hh - S) / 2 + 8 * dpr, rr = Math.max(1, S / (n > 15000 ? 520 : 400));
     const ex = extents(dk), eL = ex[ex.length - 1], e = [0, 1, 2].map(j => ex[i0][j] + (ex[i1][j] - ex[i0][j]) * w);
     const z = Math.max(1, eL[2] / e[2] * 0.85), mx = eL[0] + (e[0] - eL[0]) * Math.min(1, z - 1), my = eL[1] + (e[1] - eL[1]) * Math.min(1, z - 1);
     const X = v => ox + ((v - mx) * z + 2047.5) / 4095 * S, Y = v => oy + (1 - ((v - my) * z + 2047.5) / 4095) * S;
     ctx.globalAlpha = 0.85;
-    for (let i = 0; i < n; i++) { ctx.fillStyle = pal[C[i]]; ctx.fillRect(X(buf[2*i]) - rr, Y(buf[2*i+1]) - rr, 2 * rr, 2 * rr); }
+    for (let i = 0; i < n; i++) { ctx.fillStyle = P[C[i]]; ctx.fillRect(X(buf[2*i]) - rr, Y(buf[2*i+1]) - rr, 2 * rr, 2 * rr); }
     ctx.globalAlpha = 1;
     const it = a.its[i0] + (a.its[i1] - a.its[i0]) * w;
+    if (a.names && it >= 15) {   // class names at each class's median, once the classes have separated
+      const xs = a.names.map(() => []), ys = a.names.map(() => []);
+      for (let i = 0; i < n; i += 2) { xs[C[i]].push(buf[2*i]); ys[C[i]].push(buf[2*i+1]); }
+      const med = v => { v.sort((p, q) => p - q); return v[v.length >> 1]; };
+      const ink = getComputedStyle($('#formBox h3')).color, bg = getComputedStyle(cv.parentNode).backgroundColor;   // resolved light/dark colours
+      ctx.font = `700 ${13 * dpr}px Overpass, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
+      ctx.lineWidth = 4 * dpr; ctx.strokeStyle = bg; ctx.fillStyle = ink;
+      a.names.forEach((nm, c) => { if (!xs[c].length) return; const px = X(med(xs[c])), py = Y(med(ys[c])); ctx.strokeText(nm, px, py); ctx.fillText(nm, px, py); });
+    }
     $('#formIt').textContent = `iteration ${Math.round(it)} of ${a.total}` + (z > 1.05 ? `  ·  zoom ×${z < 10 ? z.toFixed(1) : Math.round(z)}` : '');
     $('#formHead').style.left = `calc(${t * 100}% - 1px)`; $('#formTrack').setAttribute('aria-valuenow', Math.round(it));
   }
@@ -767,7 +779,7 @@ getJ('why/hero.json').then(async H => {
   const tr = $('#formTrack'), seek = ev => { const r = tr.getBoundingClientRect(); userPaused = true; pause(); t = Math.max(0, Math.min(1, posToT((ev.clientX - r.left) / r.width * 100))); draw(); };
   tr.addEventListener('pointerdown', ev => { tr.setPointerCapture(ev.pointerId); seek(ev); tr.onpointermove = seek; });
   tr.addEventListener('pointerup', () => tr.onpointermove = null);
-  $('#formData').innerHTML = ks.map(k => `<button type="button" aria-pressed="${k === dk}" data-k="${k}">${esc(H[k].title)}</button>`).join('');
+  $('#formData').innerHTML = ks.map(k => `<button type="button" aria-pressed="${k === dk}" data-k="${k}">${esc(titleOf(k))}</button>`).join('');
   $('#formData').onclick = ev => { const b = ev.target.closest('button'); if (!b) return; dk = b.dataset.k; buf = null; userPaused = false;
     $('#formData').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b)); phases(); if (still) { t = 1; draw(); } else play(true); };
   phases(); new ResizeObserver(draw).observe(cv); draw();
