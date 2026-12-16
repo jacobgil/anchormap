@@ -155,7 +155,7 @@ footer{border-top:1px solid var(--rule);font-size:14px;color:var(--muted)}
 #scat{position:relative;height:380px}
 .lg{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:14px;color:var(--muted);margin-bottom:6px}
 .lg span{display:inline-flex;align-items:center;gap:6px}.lg i{width:11px;height:11px;border-radius:50%;display:inline-block}
-#rankPlot svg{width:100%;height:auto;display:block}
+#rankPlot{overflow-x:auto}#rankPlot svg{width:100%;min-width:500px;height:auto;display:block}
 .wt td,.wt th{padding:6px 8px}
 .wt .wc{display:inline-flex;align-items:center;gap:6px;justify-content:flex-end}
 .wt .wc i{display:inline-block;width:40px;height:8px;background:var(--grat);position:relative}
@@ -278,7 +278,7 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
   <div><h3 style="margin-bottom:6px">Average rank, lower is better</h3><div class="lg"><span><i style="background:var(--route)"></i>overall</span><span><i style="background:var(--contour)"></i>local</span><span><i style="background:transparent;border:2px solid var(--ink)"></i>global</span></div><div id="rankPlot"></div></div>
   <div><h3 style="margin-bottom:6px">Datasets won, of 71</h3><p class="note" style="margin:0 0 8px">How often AnchorMap scores higher than each method. Weak spots stay visible: continuity is where MERIDIAN and UMAP-style maps lead, and NCVis+ edges ahead on straight-line distance correlation by about 0.01 on most datasets.</p><div class="scroll"><table id="winTab" class="wt"></table></div></div>
  </div>
- <div class="rows" id="wins" style="align-content:start;max-width:760px;margin-bottom:28px"></div>
+ <div class="rows" id="wins" style="display:none;align-content:start;max-width:760px;margin-bottom:28px"></div>
  <div class="scroll"><table id="qtab"></table></div>
  <p class="note" id="qnote"></p>
  <details open style="margin-top:22px"><summary style="cursor:pointer;font-weight:600">What the columns measure</summary><div class="kv" id="defs" style="margin-top:12px"></div></details>
@@ -647,12 +647,13 @@ getJ('results.json').then(R => {
   const COLS = [['lcmc_raw', 'LCMC'], ['knn10', '10-NN recall'], ['trust', 'Trust'], ['cont', 'Contin.'], ['spearman', 'Dist. Spearman'], ['demap', 'DEMaP'], ['centroid_spearman', 'Class-centre order']];
   const splits = Object.keys(R.quality), sp = splits[splits.length - 1];
   function tab() {
-    const Q = R.quality[sp], ms = Object.keys(Q).filter(m => m !== 'AnchorMap CPU').sort((a, b) => Q[b].lcmc_raw - Q[a].lcmc_raw);
+    const RR = (R.ranks && R.ranks.rows) || {}, rk = m => RR[m] ? RR[m].all : null;   // overall average rank (all 7 scores)
+    const Q = R.quality[sp], ms = Object.keys(Q).filter(m => m !== 'AnchorMap CPU').sort((a, b) => (rk(a) ?? 99) - (rk(b) ?? 99) || Q[b].lcmc_raw - Q[a].lcmc_raw);
     const cols = COLS.filter(([k]) => ms.some(m => Q[m][k] != null));
     const best = {}; cols.forEach(([k]) => best[k] = Math.max(...ms.map(m => Q[m][k] ?? -1)));
-    $('#qtab').innerHTML = `<thead><tr><th>Method</th>${cols.map(([, l]) => `<th>${l}</th>`).join('')}<th>LCMC rank</th></tr></thead><tbody>` +
+    $('#qtab').innerHTML = `<thead><tr><th>Method</th>${cols.map(([, l]) => `<th>${l}</th>`).join('')}<th>Average rank</th></tr></thead><tbody>` +
       ms.map(m => `<tr${m.startsWith('AnchorMap') ? ' class="me"' : ''}><td>${esc(NAMES[m] || m)}</td>${cols.map(([k]) => { const v = Q[m][k];
-        return `<td${v != null && Math.abs(v - best[k]) < 5e-4 ? ' class="best"' : ''}>${v == null ? '–' : v.toFixed(3)}</td>`; }).join('')}<td>${Q[m].lcmc_raw_rank.toFixed(1)}</td></tr>`).join('') + '</tbody>';
+        return `<td${v != null && Math.abs(v - best[k]) < 5e-4 ? ' class="best"' : ''}>${v == null ? '–' : v.toFixed(3)}</td>`; }).join('')}<td>${rk(m) == null ? '–' : rk(m).toFixed(2)}</td></tr>`).join('') + '</tbody>';
   }
   tab();
   $('#qnote').textContent = R.footnote || '';
@@ -682,7 +683,7 @@ getJ('results.json').then(R => {
     $('#winTab').innerHTML = `<thead><tr><th></th>${comp.map(k => `<th>vs ${esc(NAMES[k] || k)}</th>`).join('')}</tr></thead><tbody>` + grp.map(([gname, ks]) => `<tr><td class="gl" colspan="${comp.length + 1}">${gname}</td></tr>` + ks.map(k => `<tr><td>${LB[k]}</td>${comp.map(c => { const w = R.wins[c][k]; if (w == null) return '<td>–</td>'; const f = w / n;
       return `<td><span class="wc${f >= 0.6 ? ' hi' : f < 0.5 ? ' lo' : ''}">${Math.round(w)}<i><s style="width:${Math.round(f * 100)}%"></s></i></span></td>`; }).join('')}</tr>`).join('')).join('') + '</tbody>';
   } } catch (e) { console.error(e); }
-  $('#defs').innerHTML = (R.defs || []).map(([k, v]) => `<b>${esc(k)}</b><span>${esc(v)}</span>`).join('');
+  $('#defs').innerHTML = (R.defs || []).filter(([k]) => k !== 'ARI').map(([k, v]) => `<b>${esc(k)}</b><span>${esc(v)}</span>`).join('');
   /* scatter */
   const A = R.quality[splits[splits.length - 1]], box = $('#scat');
   const sdraw = () => {
