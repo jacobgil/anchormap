@@ -328,6 +328,7 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
   <h3 style="font-size:24px;margin-bottom:6px" id="ablTitle">Ablations</h3>
   <p class="note" id="ablNote"></p>
   <div class="scroll"><table id="ablTab"></table></div>
+  <p class="note" style="margin-top:10px">Without anchors the map is a strong local method and a poor global one. The cluster-centre term is what puts whole classes in order; the UMAP-style weights add neighbour recall; a global weight of 10 trades some local quality for distance correlation, which is why it is a preset and not the default.</p>
  </div>
 </div></section>
 
