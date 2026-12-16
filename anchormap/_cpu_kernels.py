@@ -47,7 +47,7 @@ def symmetric_edges_blend(idx, w, n, b, threads):
 
 
 def smacof_loop(W, d, y, Vp, floor, iters, threads):
-    """iters Guttman updates y <- Vp B(y) y (float64)."""
+    """iters Guttman updates y <- Vp B(y) y (float32 iterations for 2-D, float64 for 3-D; y is float64)."""
     W = _c(W, np.float64); d = _c(d, np.float64); Vp = _c(Vp, np.float64); y = np.array(y, dtype=np.float64, order='C')
     (lib().an_smacof3 if y.shape[1] == 3 else lib().an_smacof)(len(y), ptr(W), ptr(d), ptr(y), ptr(Vp), float(floor),
                                                                   int(iters), int(threads))

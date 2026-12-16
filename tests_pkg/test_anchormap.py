@@ -15,17 +15,20 @@ def blobs(n=600, d=20, k=4, seed=0):
 
 
 def test_default_schedule_matches_benchmark():
-    assert schedule(250, 500, 0.2) == ((0.0, 0.0), (0.332, 0.0), (0.333, 2.0), (0.667, 1.0), (0.8, 1.0), (1.0, 0.0))
-    assert schedule(250, 500, 0.0) == ((0.0, 0.0), (0.332, 0.0), (0.333, 2.0), (0.667, 1.0), (1.0, 1.0))
+    # off during early exaggeration, linear ramp over the first 50 main iterations, then constant
+    assert schedule(50, 750) == ((0.0, 0.0), (0.0615, 0.0), (0.125, 1.0), (1.0, 1.0))
+    assert schedule(50, 750, 0.2) == ((0.0, 0.0), (0.0615, 0.0), (0.125, 1.0), (0.8, 1.0), (1.0, 0.0))
+    p = internal(AnchorMap().resolved_params(), 'gpu')
+    assert p['schedule'] == schedule(50, 750) and p['global_weight'] == 6.0 and p['late_exaggeration'] == 1.0
     with pytest.raises(ValueError):
-        schedule(250, 500, 0.5)
+        schedule(50, 750, 0.9)
 
 
 def test_presets_and_overrides():
     m = AnchorMap(preset='global', global_weight=3.0)
     r = m.resolved_params()
     assert r['global_weight'] == 3.0 and r['global_fade'] == PRESETS['global']['global_fade']
-    assert AnchorMap().resolved_params()['global_target'] == 'test'
+    assert AnchorMap().resolved_params()['global_target'] == 'euclidean'
     with pytest.raises(ValueError):
         AnchorMap(preset='nope').resolved_params()
     with pytest.raises(ValueError):

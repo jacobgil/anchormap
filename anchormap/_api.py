@@ -27,9 +27,9 @@ class AnchorMap:
     Parameters (None = the preset's value)
     ----------
     preset : 'default' | 'global' | 'local'
-        'default': best local structure with the global layout kept (global terms fade out at the end, global
-        target measured per dataset). 'global': strongest global structure (global terms to the end).
-        'local': plain t-SNE objective from the centres-first start layout (global terms off).
+        'default': local neighbourhoods and the global layout together (global weight 6). 'global': stronger
+        global structure for some local detail (global weight 10). 'local': plain t-SNE objective from the
+        centres-first start layout (global terms off).
     device : 'auto' | 'cuda' | 'cpu'
         'auto' uses the GPU engine when CUDA (PyTorch + Triton) is available, else the CPU engine.
     perplexity : float, default 30
@@ -38,17 +38,18 @@ class AnchorMap:
         Neighbours per point in the affinity graph.
     local_neighbors : int, default 15
         Close neighbourhood (UMAP-style weights) mixed into the affinities.
-    local_mix : float, default 0.15
+    local_mix : float, default 0.5
         Share of the close-neighbourhood weights in the affinities.
-    early_iters, n_iter : int, default 250, 500
+    early_iters, n_iter : int, default 50, 750
         Early exaggeration iterations and main iterations.
     early_exaggeration : float, default 12
-    late_exaggeration : 'auto' or float
+    late_exaggeration : 'auto' or float, default 1
         Attraction factor in the first half of the main phase ('auto': from the intrinsic dimension, 1 to 3).
     global_weight : float
-        Weight of the point-level global term (correlation of map and data distances to random landmarks).
+        Weight of the point-level global term (correlation of map and data distances to random landmarks). The
+        global terms ramp in over the first 50 main iterations, then stay at full weight.
     global_fade : float
-        Fraction of the run at the end over which the global terms fade to zero (local recovery).
+        Fraction of the run at the end over which the global terms fade to zero (0 = off).
     global_target : 'test' | 'auto' | 'euclidean' | 'geodesic'
         Data distances the global term follows. 'test': straight-line distances unless a short measured test shows
         geodesic (kNN-graph) distances give better local quality; 'auto': blend by intrinsic dimension.
@@ -62,7 +63,7 @@ class AnchorMap:
         Points farther than this many neighbourhood spreads from their neighbours' mean jump back (0 = off).
     n_centers : int, default 1024
         Micro-centres for the start layout and the cluster terms.
-    pca_dim : int, default 50
+    pca_dim : int, default 256
         PCA dimensions for the global terms and centres.
     n_jobs : int or None
         CPU threads (None = all available).

@@ -321,6 +321,97 @@ def _step_kernel(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum, 
         tl.atomic_add(ysum + 2, tl.sum(tl.where(mk, y2, 0.0), 0).to(tl.float64))
 
 
+@fast
+@triton.jit
+def _step_kernel_d(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum, n,
+                 row, cl_lab, cl_tab,
+                 HAS_LMC: tl.constexpr, COH: tl.constexpr, HAS_EXTRA: tl.constexpr, HAS_CL: tl.constexpr,
+                 BLOCK: tl.constexpr, DIM: tl.constexpr = 2):
+    pid = tl.program_id(0)
+    i = pid * BLOCK + tl.arange(0, BLOCK)
+    mk = i < n
+    Z = tl.load(Zp)
+    exag = tl.load(row); lam = tl.load(row + 1); mix = tl.load(row + 2); lr = tl.load(row + 3); mom = tl.load(row + 4)
+    y0 = tl.load(y + DIM * i, mask=mk, other=0.0); y1 = tl.load(y + DIM * i + 1, mask=mk, other=0.0)
+    w2 = tl.load(out + n + i, mask=mk, other=0.0)
+    r0 = (y0 * w2 - tl.load(out + 2 * n + i, mask=mk, other=0.0)) / Z
+    r1 = (y1 * w2 - tl.load(out + 3 * n + i, mask=mk, other=0.0)) / Z
+    g0 = 4.0 * (exag * tl.load(att + DIM * i, mask=mk, other=0.0) - r0)
+    g1 = 4.0 * (exag * tl.load(att + DIM * i + 1, mask=mk, other=0.0) - r1)
+    if DIM == 3:
+        y2 = tl.load(y + DIM * i + 2, mask=mk, other=0.0)
+        r2 = (y2 * w2 - tl.load(out + 4 * n + i, mask=mk, other=0.0)) / Z
+        g2 = 4.0 * (exag * tl.load(att + DIM * i + 2, mask=mk, other=0.0) - r2)
+    if HAS_LMC:
+        l0 = tl.load(gl + DIM * i, mask=mk, other=0.0); l1 = tl.load(gl + DIM * i + 1, mask=mk, other=0.0)
+        if DIM == 3:
+            l2 = tl.load(gl + DIM * i + 2, mask=mk, other=0.0)
+        if COH:
+            a = tl.load(assign + i, mask=mk, other=0)
+            c = tl.load(cnt + a, mask=mk, other=1.0)
+            l0 = (1.0 - mix) * l0 + mix * tl.load(gc + DIM * a, mask=mk, other=0.0) / c
+            l1 = (1.0 - mix) * l1 + mix * tl.load(gc + DIM * a + 1, mask=mk, other=0.0) / c
+            if DIM == 3:
+                l2 = (1.0 - mix) * l2 + mix * tl.load(gc + DIM * a + 2, mask=mk, other=0.0) / c
+        g0 += lam * l0; g1 += lam * l1
+        if DIM == 3:
+            g2 += lam * l2
+    if HAS_EXTRA:
+        g0 += tl.load(extra + DIM * i, mask=mk, other=0.0); g1 += tl.load(extra + DIM * i + 1, mask=mk, other=0.0)
+        if DIM == 3:
+            g2 += tl.load(extra + DIM * i + 2, mask=mk, other=0.0)
+    if HAS_CL:      # cluster-level term: per-cluster table, gathered by the point's label
+        cb = tl.load(cl_lab + i, mask=mk, other=0)
+        g0 += tl.load(cl_tab + DIM * cb, mask=mk, other=0.0); g1 += tl.load(cl_tab + DIM * cb + 1, mask=mk, other=0.0)
+        if DIM == 3:
+            g2 += tl.load(cl_tab + DIM * cb + 2, mask=mk, other=0.0)
+    u0 = tl.load(upd + DIM * i, mask=mk, other=0.0); u1 = tl.load(upd + DIM * i + 1, mask=mk, other=0.0)
+    k0 = tl.load(gains + DIM * i, mask=mk, other=1.0); k1 = tl.load(gains + DIM * i + 1, mask=mk, other=1.0)
+    s0 = tl.where(g0 > 0, 1.0, tl.where(g0 < 0, -1.0, 0.0)) == tl.where(u0 > 0, 1.0, tl.where(u0 < 0, -1.0, 0.0))
+    s1 = tl.where(g1 > 0, 1.0, tl.where(g1 < 0, -1.0, 0.0)) == tl.where(u1 > 0, 1.0, tl.where(u1 < 0, -1.0, 0.0))
+    k0 = tl.maximum(tl.where(s0, k0 * 0.8, k0 + 0.2), 0.01)
+    k1 = tl.maximum(tl.where(s1, k1 * 0.8, k1 + 0.2), 0.01)
+    u0 = mom * u0 - lr * k0 * g0; u1 = mom * u1 - lr * k1 * g1
+    if DIM == 3:
+        u2 = tl.load(upd + DIM * i + 2, mask=mk, other=0.0)
+        k2 = tl.load(gains + DIM * i + 2, mask=mk, other=1.0)
+        s2 = tl.where(g2 > 0, 1.0, tl.where(g2 < 0, -1.0, 0.0)) == tl.where(u2 > 0, 1.0, tl.where(u2 < 0, -1.0, 0.0))
+        k2 = tl.maximum(tl.where(s2, k2 * 0.8, k2 + 0.2), 0.01)
+        u2 = mom * u2 - lr * k2 * g2
+        nr = tl.sqrt(u0 * u0 + u1 * u1 + u2 * u2)
+    else:
+        nr = tl.sqrt(u0 * u0 + u1 * u1)
+    sc = tl.where(nr > 5.0, 5.0 / tl.maximum(nr, 1e-12), 1.0)
+    u0 = u0 * sc; u1 = u1 * sc
+    y0 = y0 + u0; y1 = y1 + u1
+    tl.store(gains + DIM * i, k0, mask=mk); tl.store(gains + DIM * i + 1, k1, mask=mk)
+    tl.store(upd + DIM * i, u0, mask=mk); tl.store(upd + DIM * i + 1, u1, mask=mk)
+    tl.store(y + DIM * i, y0, mask=mk); tl.store(y + DIM * i + 1, y1, mask=mk)
+    tl.atomic_add(ysum + 0, tl.sum(tl.where(mk, y0, 0.0), 0).to(tl.float64))
+    tl.atomic_add(ysum + 1, tl.sum(tl.where(mk, y1, 0.0), 0).to(tl.float64))
+    if DIM == 3:
+        u2 = u2 * sc
+        y2 = y2 + u2
+        tl.store(gains + DIM * i + 2, k2, mask=mk); tl.store(upd + DIM * i + 2, u2, mask=mk)
+        tl.store(y + DIM * i + 2, y2, mask=mk)
+        tl.atomic_add(ysum + 2, tl.sum(tl.where(mk, y2, 0.0), 0).to(tl.float64))
+
+
+
+def step_d(y, upd, gains, att, out, Z, gl, gc, cnt, assign, row, cl_lab=None, cl_tab=None):
+    """step() with (exag, lam, mix, lr, mom) = row[0:5] on the device (CUDA-graph friendly); y is centred in place."""
+    n = y.shape[0]
+    ysum = torch.zeros(y.shape[1], device=y.device, dtype=torch.float64)
+    BLOCK = 512
+    has_lmc = gl is not None; coh = has_lmc and gc is not None
+    _step_kernel_d[(triton.cdiv(n, BLOCK),)](y, upd, gains, att, out, Z.reshape(1), gl if has_lmc else y,
+                                            gc if coh else y, cnt if coh else y, assign, y, ysum, n, row,
+                                            cl_lab if cl_lab is not None else assign, cl_tab if cl_tab is not None else y,
+                                            HAS_LMC=has_lmc, COH=coh, HAS_EXTRA=False, HAS_CL=cl_lab is not None,
+                                            BLOCK=BLOCK, DIM=y.shape[1], num_warps=4)
+    y -= (ysum / n).to(y.dtype)
+    return y
+
 def step(y, upd, gains, att, out, Z, gl, gc, cnt, assign, extra, exag, lam, mix, lr, mom, cl=None):
     """In place on y, upd, gains (all [n, dim] contiguous, dim 2 or 3); then y is centred. gl/gc/extra may be None."""
     n = y.shape[0]

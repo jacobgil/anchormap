@@ -23,6 +23,36 @@ struct FFT2 {
     void forward(const float* in, std::complex<float>* out, int B, int rows_used) const {
         const int64_t NN = (int64_t)N * N, NNC = (int64_t)N * NC;
         const int R = std::min(rows_used, N);
+        using namespace pocketfft::detail;
+        constexpr int V = (int)VLEN<float>::val;
+#if !defined(POCKETFFT_NO_VECTORS)
+        if constexpr (V > 1) {
+            using VT = vtype_t<float>;
+            const int nt = (R + V - 1) / V;
+#pragma omp parallel
+            {
+                std::vector<VT> vb((size_t)N);
+#pragma omp for schedule(static) collapse(2)
+                for (int b = 0; b < B; ++b)
+                    for (int t = 0; t < nt; ++t) {
+                        const int r0 = t * V, rw = std::min(V, R - r0);
+                        for (int k = 0; k < N; ++k) { VT v = {}; for (int j = 0; j < rw; ++j) v[j] = in[b * NN + (int64_t)(r0 + j) * N + k]; vb[k] = v; }
+                        rp->exec(vb.data(), 1.f, true);
+                        for (int j = 0; j < rw; ++j) {
+                            std::complex<float>* o = out + b * NNC + (int64_t)(r0 + j) * NC;
+                            o[0] = {vb[0][j], 0.f};
+                            for (int k = 1; k < NC - 1; ++k) o[k] = {vb[2 * k - 1][j], vb[2 * k][j]};
+                            o[NC - 1] = (N % 2 == 0) ? std::complex<float>(vb[N - 1][j], 0.f) : std::complex<float>(vb[2 * (NC - 1) - 1][j], vb[2 * (NC - 1)][j]);
+                        }
+                    }
+#pragma omp for schedule(static) collapse(2)
+                for (int b = 0; b < B; ++b)
+                    for (int r = R; r < N; ++r) std::memset((void*)(out + b * NNC + (int64_t)r * NC), 0, sizeof(std::complex<float>) * NC);
+            }
+            columns(out, B, true);
+            return;
+        }
+#endif
 #pragma omp parallel
         {
             std::vector<float> buf((size_t)N);
@@ -46,6 +76,37 @@ struct FFT2 {
         columns(in, B, false);
         const int64_t NN = (int64_t)N * N, NNC = (int64_t)N * NC;
         const int R = std::min(rows_needed, N);
+        using namespace pocketfft::detail;
+        constexpr int V = (int)VLEN<float>::val;
+#if !defined(POCKETFFT_NO_VECTORS)
+        if constexpr (V > 1) {
+            using VT = vtype_t<float>;
+            const int nt = (R + V - 1) / V;
+#pragma omp parallel
+            {
+                std::vector<VT> vb((size_t)N);
+#pragma omp for schedule(static) collapse(2)
+                for (int b = 0; b < B; ++b)
+                    for (int t = 0; t < nt; ++t) {
+                        const int r0 = t * V, rw = std::min(V, R - r0);
+                        for (int k = 0; k < N; ++k) vb[k] = VT{};
+                        for (int j = 0; j < rw; ++j) {
+                            const std::complex<float>* c = in + b * NNC + (int64_t)(r0 + j) * NC;
+                            vb[0][j] = c[0].real();
+                            for (int k = 1; k < NC - 1; ++k) { vb[2 * k - 1][j] = c[k].real(); vb[2 * k][j] = c[k].imag(); }
+                            if (N % 2 == 0) vb[N - 1][j] = c[NC - 1].real();
+                            else { vb[2 * (NC - 1) - 1][j] = c[NC - 1].real(); vb[2 * (NC - 1)][j] = c[NC - 1].imag(); }
+                        }
+                        rp->exec(vb.data(), 1.f, false);
+                        for (int j = 0; j < rw; ++j) {
+                            float* o = out + b * NN + (int64_t)(r0 + j) * N;
+                            for (int k = 0; k < N; ++k) o[k] = vb[k][j];
+                        }
+                    }
+            }
+            return;
+        }
+#endif
 #pragma omp parallel
         {
             std::vector<float> buf((size_t)N);
@@ -64,11 +125,42 @@ struct FFT2 {
     }
 
 private:
-    // complex FFT along axis 0 of every column, in tiles of 8 columns (gather, transform, scatter)
+    // complex FFT along axis 0 of every column, in tiles of V columns transformed together with SIMD (pocketfft's
+    // vector types: V = 8 floats with AVX, 16 with AVX-512, 4 with SSE2/NEON)
     void columns(std::complex<float>* a, int B, bool fwd) const {
         const int64_t NNC = (int64_t)N * NC;
+        using namespace pocketfft::detail;
+        constexpr int V = (int)VLEN<float>::val;
+#if !defined(POCKETFFT_NO_VECTORS)
+        if constexpr (V > 1) {
+            using VT = vtype_t<float>;
+            const int ntile = (NC + V - 1) / V;
+#pragma omp parallel
+            {
+                std::vector<cmplx<VT>> tmp((size_t)N);
+#pragma omp for schedule(static) collapse(2)
+                for (int b = 0; b < B; ++b)
+                    for (int t = 0; t < ntile; ++t) {
+                        const int k0 = t * V, kw = std::min(V, NC - k0);
+                        std::complex<float>* base = a + b * NNC + k0;
+                        for (int r = 0; r < N; ++r) {
+                            const std::complex<float>* row = base + (int64_t)r * NC;
+                            VT vr = {}, vi = {};
+                            for (int j = 0; j < kw; ++j) { vr[j] = row[j].real(); vi[j] = row[j].imag(); }
+                            tmp[r].r = vr; tmp[r].i = vi;
+                        }
+                        cp->exec(tmp.data(), 1.f, fwd);
+                        for (int r = 0; r < N; ++r) {
+                            std::complex<float>* row = base + (int64_t)r * NC;
+                            for (int j = 0; j < kw; ++j) row[j] = {tmp[r].r[j], tmp[r].i[j]};
+                        }
+                    }
+            }
+            return;
+        }
+#endif
         const int TW = 8, ntile = (NC + TW - 1) / TW;
-        using C = pocketfft::detail::cmplx<float>;
+        using C = cmplx<float>;
 #pragma omp parallel
         {
             std::vector<C> tmp((size_t)N * TW);

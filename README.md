@@ -2,8 +2,8 @@
 
 **Keep local neighbourhoods. Preserve more of the global layout.** [Project page and interactive demo](https://jacobgil.github.io/anchormap/)
 
-Across 71 datasets at default settings, AnchorMap scored 0.71 on distance rank correlation, against 0.50 for t-SNE and
-0.45 for UMAP. Dimensionality reduction for 2-D and 3-D maps, fast on GPU or CPU.
+Across 71 public datasets at default settings, AnchorMap ranks first of 15 methods: first on global structure, and
+second only to t-SNE on local structure. Dimensionality reduction for 2-D and 3-D maps, fast on GPU or CPU.
 
 By Jacob Gildenblat and Jens Pahnke.
 
@@ -45,40 +45,47 @@ colours come out in order.
 ## Benchmark
 
 71 public datasets (images, text and LLM embeddings, single-cell RNA, tabular data, synthetic shapes), seed 0, every
-library at its defaults, all maps scored by the same code (`bench/score_final.py`). Means over the datasets:
+library at its defaults, all maps scored by the same code. Means over the datasets, and the average rank among the 15
+methods (1 is best; local: LCMC, 10-NN recall, trustworthiness, continuity; global: distance Spearman, DEMaP,
+class-centre order):
 
-| method | LCMC | trustworthiness | continuity | distance Spearman | DEMaP | class-centre Spearman |
-|---|---|---|---|---|---|---|
-| **AnchorMap (GPU)** | **0.473** | 0.953 | 0.957 | 0.706 | 0.705 | 0.827 |
-| AnchorMap (CPU) | 0.468 | 0.952 | 0.956 | **0.718** | **0.706** | **0.849** |
-| t-SNE (openTSNE) | 0.470 | **0.962** | 0.959 | 0.501 | 0.589 | 0.685 |
-| DREAMS | 0.455 | 0.961 | 0.957 | 0.617 | 0.629 | 0.808 |
-| UMAP | 0.329 | 0.938 | **0.962** | 0.446 | 0.586 | 0.585 |
-| PaCMAP | 0.303 | 0.932 | 0.955 | 0.519 | 0.593 | 0.732 |
-| PCA | 0.122 | 0.824 | 0.937 | 0.695 | 0.628 | 0.812 |
+| method | LCMC | 10-NN recall | trust | continuity | distance Spearman | DEMaP | class-centre order | rank: all / local / global |
+|---|---|---|---|---|---|---|---|---|
+| **AnchorMap** | **0.483** | **0.477** | 0.958 | 0.960 | **0.770** | **0.722** | 0.838 | **3.97** / 4.12 / **3.77** |
+| MERIDIAN | 0.412 | 0.425 | 0.952 | **0.967** | 0.632 | 0.692 | 0.808 | 4.98 / 4.61 / 5.48 |
+| NCVis+ | 0.418 | 0.433 | 0.960 | 0.959 | 0.743 | 0.698 | **0.845** | 5.01 / 5.85 / 3.88 |
+| DREAMS | 0.455 | 0.463 | 0.961 | 0.957 | 0.617 | 0.629 | 0.808 | 5.57 / 4.68 / 6.76 |
+| t-SNE (openTSNE) | 0.470 | 0.471 | **0.962** | 0.959 | 0.501 | 0.589 | 0.685 | 6.25 / **3.32** / 10.16 |
+| UMAP | 0.329 | 0.354 | 0.938 | 0.962 | 0.446 | 0.586 | 0.585 | 9.52 / 8.50 / 10.89 |
+| PaCMAP | 0.303 | 0.328 | 0.932 | 0.955 | 0.519 | 0.593 | 0.732 | 10.00 / 10.38 / 9.48 |
+| PCA | 0.122 | 0.132 | 0.824 | 0.937 | 0.695 | 0.628 | 0.812 | 10.25 / 13.86 / 5.45 |
 
-Speed, MNIST (70,000 points), warm: AnchorMap 1.6 s on a GPU (RTX 5070 Ti) and 14 s on 6 CPU cores; openTSNE 58 s,
-UMAP 26 s, PaCMAP 24 s, cuML t-SNE 1.2 s and cuML UMAP 1.4 s (GPU).
+The GPU and CPU engines run the same recipe; their means agree to the third decimal (the table shows the GPU engine).
+All scores, the scripts and the commands to reproduce them are in [`bench/`](bench/README.md).
+
+Speed, warm (the second fit in a process), median over 10 datasets of 1,440 to 100,000 points: AnchorMap 0.29 s on a GPU
+(RTX 5070 Ti; cuML UMAP 0.34 s, cuML t-SNE 0.61 s, MERIDIAN 1.67 s) and 2.4 s on 6 CPU cores (MERIDIAN 1.7 s, NCVis+
+1.9 s, UMAP 12 s, openTSNE 38 s). MNIST (70,000 points): 0.84 s on the GPU, 7.6 s on the CPU.
 
 The [project page](https://jacobgil.github.io/anchormap/) has the full tables, an 18-dataset gallery and the ablations.
 
 ## How it works
 
-AnchorMap is t-SNE at its core (FFT-accelerated repulsion, openTSNE's optimiser, mixed t-SNE and UMAP-style neighbour
-weights) with global terms on top:
+AnchorMap is t-SNE at its core, plus anchors that hold the large-scale layout:
 
-1. **Micro-centres.** E-means places about 1,000 micro-centres in the data. They are the skeleton the global terms
-   measure against.
-2. **Point-level global term (LMC).** Each step, map distances from 65,000 sampled points to 64 random landmarks are
-   pushed to correlate with the data distances. The target is straight-line or geodesic (along the neighbour graph);
-   a short measured test per dataset picks one.
-3. **Cluster-level terms (MiCS).** Sixteen e-means clusterings of the micro-centres, from 8 to 256 clusters: the
-   distances between cluster means follow the data, clusters move rigidly toward the data's layout, and on the GPU
-   small learned classifiers per clustering keep clusters separable.
-4. **Fade out.** The global terms fade over the last fifth of the run, so the final map gets t-SNE's local detail on
-   top of the layout it already has.
+1. **Neighbour graph.** 90 nearest neighbours per point; the attraction weights mix t-SNE perplexity weights and
+   UMAP-style weights over the closest 15, half and half.
+2. **t-SNE forces.** Attraction along the graph, repulsion between all pairs through an FFT grid (exact pairs for small
+   data), openTSNE's optimiser.
+3. **Micro-centres.** E-means places about 1,000 micro-centres in the data. Each point's global pull is half its own and
+   half its micro-centre's, so patches move together, and the cluster-level term groups the micro-centres at 16 scales.
+4. **Anchors.** Each step, map distances from half the points to 64 random landmarks are pulled toward the
+   straight-line data distances (as ranks); the same holds for the means of the micro-centre clusters (MiCS).
+5. **Ramp in, then hold.** The anchors are off for the first 50 iterations while clusters form, ramp in over the next
+   50, and stay on to the end of the 800 iterations.
 
-The GPU engine is PyTorch with Triton kernels; the CPU engine is C++ with OpenMP. Both run the same algorithm.
+Each part stayed only because removing it made the 71-dataset benchmark worse. The GPU engine is PyTorch with Triton
+kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
 
 ## Parameters
 
@@ -88,11 +95,12 @@ The GPU engine is PyTorch with Triton kernels; the CPU engine is C++ with OpenMP
 | `n_components` | 2 | 2 or 3 |
 | `device` | `'auto'` | `'cuda'`, `'cpu'` or `'auto'` (GPU when PyTorch with CUDA and Triton is available) |
 | `perplexity`, `n_neighbors` | 30, 90 | neighbourhood scale and neighbours per point |
-| `global_weight` | 7 | point-level global term (0 = off) |
-| `global_fade` | 0.2 | share of the run over which the global terms fade out |
-| `global_target` | `'test'` | `'test'`, `'auto'`, `'euclidean'` or `'geodesic'` |
-| `cluster_weight`, `rigid`, `heads` | 1, 1, 1 | cluster-level terms (0 = off; heads are GPU only) |
-| `n_iter`, `early_iters` | 500, 250 | main and early-exaggeration iterations |
+| `global_weight` | 6 | strength of the anchors (10 in the `'global'` preset, 0 = off) |
+| `global_fade` | 0 | optional fade of the anchors over the end of the run |
+| `global_target` | `'euclidean'` | `'euclidean'`, `'geodesic'`, `'test'` or `'auto'` |
+| `cluster_weight` | 0.5 | cluster-level anchors (0 = off) |
+| `rigid`, `heads` | 0, 0 | optional rigid cluster moves and MiCS heads (heads are GPU only) |
+| `n_iter`, `early_iters` | 750, 50 | main and early-exaggeration iterations |
 | `random_state` | 0 | the CPU engine is deterministic for a given seed and thread count |
 
 ## Platforms
