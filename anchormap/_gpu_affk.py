@@ -38,7 +38,11 @@ def _perp_kernel(d, out, n, K, target, ITERS: tl.constexpr, BR: tl.constexpr, KP
     m2 = rm[:, None] & cm[None, :]
     x = tl.load(d + r[:, None].to(tl.int64) * K + c[None, :], mask=m2, other=0.0)
     d2 = x * x
-    d2 = d2 - tl.min(tl.where(m2, d2, float('inf')), 1)[:, None]
+    mn = tl.min(tl.where(m2, d2, float('inf')), 1)[:, None]
+    d2 = d2 - mn
+    # Neighbours tied with the nearest: the fused multiply-subtract leaves a rounding residue instead of 0, which the
+    # doubling beta of a row with more ties than the perplexity turns into an all-zero row.
+    d2 = tl.where(d2 <= 3e-7 * mn, 0.0, d2)
     lo = tl.full([BR], 1e-20, tl.float32); hi = tl.full([BR], 1e20, tl.float32); beta = tl.full([BR], 1.0, tl.float32)
     p = tl.zeros([BR, KP], dtype=tl.float32)
     for _ in range(ITERS):

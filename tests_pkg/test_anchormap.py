@@ -82,6 +82,21 @@ def test_info_and_fit():
 
 
 @pytest.mark.skipif(not _cuda_available(), reason='no CUDA')
+def test_gpu_affinities_with_more_ties_than_perplexity():
+    """More equidistant nearest neighbours than the perplexity: every row is still a distribution, uniform over the ties.
+    (0.2.0 returned rows that did not sum to one, some of them all zero: the NaN after normalising an all-zero row
+    removed every edge of the graph, and the map was made without attraction.)"""
+    import torch
+    kernels = pytest.importorskip('anchormap._gpu_affk')
+    r = np.random.default_rng(0); n, k = 4096, 90
+    ties = torch.as_tensor(r.integers(31, k, n), device='cuda')[:, None] > torch.arange(k, device='cuda')[None]
+    near = torch.as_tensor(np.exp(r.uniform(-7, 7, (n, 1))), dtype=torch.float32, device='cuda')
+    w = kernels.perplexity_weights_k(torch.where(ties, near, 1.5 * near), 30.0)
+    assert torch.allclose(w.sum(1), torch.full((n,), float(k), device='cuda'), rtol=1e-4)
+    assert torch.allclose(w, ties * k / ties.sum(1, keepdim=True), atol=1e-3)
+
+
+@pytest.mark.skipif(not _cuda_available(), reason='no CUDA')
 @pytest.mark.parametrize('preset', ['default', 'global', 'local'])
 def test_gpu_presets_run(preset):
     X, lab = blobs(3000)
