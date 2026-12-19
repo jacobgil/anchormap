@@ -2,6 +2,7 @@
 import os
 import sys
 import time
+import warnings
 
 import numpy as np
 
@@ -10,15 +11,26 @@ from anchormap._params import PRESETS, PUBLIC_DEFAULTS, internal, fit_to_n
 _GLOBAL_KEYS = ('global_weight', 'global_fade', 'global_target', 'cluster_weight', 'rigid', 'heads', 'snap_threshold')
 
 
-def _cuda_available():
+def _gpu_problem():
+    """Why the GPU engine cannot run here: None (it can), 'absent' (no CUDA device, PyTorch or Triton), or the error
+    of a GPU that is there but unusable. Triton compiles a small driver module the first time it is used, which needs
+    a C compiler; minimal containers often have none."""
     try:
         import torch
         if not torch.cuda.is_available():
-            return False
-        import triton  # noqa: F401  (the GPU engine's kernels)
-        return True
+            return 'absent'
+        from triton.runtime.driver import driver
     except Exception:
-        return False
+        return 'absent'
+    try:
+        getattr(driver.active.utils, 'load_binary', None)      # builds the module, or loads the cached one
+    except Exception as exc:
+        return f'{type(exc).__name__}: {exc}'
+    return None
+
+
+def _cuda_available():
+    return _gpu_problem() is None
 
 
 class AnchorMap:
@@ -124,11 +136,20 @@ class AnchorMap:
 
     def _device(self):
         if self.device == 'auto':
-            return 'cuda' if _cuda_available() else 'cpu'
+            problem = _gpu_problem()
+            if problem not in (None, 'absent'):
+                warnings.warn(f'AnchorMap runs on the CPU: the GPU engine could not start ({problem}). Installing a C '
+                              'compiler (for example gcc) usually fixes this.', RuntimeWarning, stacklevel=3)
+            return 'cpu' if problem else 'cuda'
         if self.device not in ('cuda', 'cpu'):
             raise ValueError(f"device must be 'auto', 'cuda' or 'cpu', got {self.device!r}")
-        if self.device == 'cuda' and not _cuda_available():
-            raise RuntimeError("device='cuda' needs PyTorch with CUDA and Triton")
+        if self.device == 'cuda':
+            problem = _gpu_problem()
+            if problem == 'absent':
+                raise RuntimeError("device='cuda' needs PyTorch with CUDA and Triton")
+            if problem:
+                raise RuntimeError(f"device='cuda': the GPU engine could not start ({problem}). Installing a C compiler "
+                                   '(for example gcc) usually fixes this.')
         return self.device
 
     def fit_transform(self, X, y=None):
