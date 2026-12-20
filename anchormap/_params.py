@@ -114,6 +114,8 @@ def fit_to_n(p, n):
     p['n_neighbors'] = int(max(2, min(p['n_neighbors'], n - 1)))
     p['local_neighbors'] = int(max(2, min(p['local_neighbors'], p['n_neighbors'])))
     p['perplexity'] = float(min(p['perplexity'], max(1.5, (p['n_neighbors'] - 1) / 3.0)))
+    if n > 400_000 and p['aff_top'] == 0:
+        p['aff_top'] = 45        # large inputs: the nearest 45 neighbours (half the GPU memory, same quality)
     k = min(p['n_centers'], n // 4)
     p['n_centers'] = int(max(2, k))
     p['pool_kmax'] = int(max(2, min(p['pool_kmax'], p['n_centers'] // 2)))

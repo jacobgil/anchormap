@@ -176,3 +176,10 @@ def test_denoise_option():
     assert AnchorMap(device='cpu').fit(X).info_.get('noise_rank') is None
     with pytest.raises(ValueError):
         AnchorMap(device='cpu', denoise='yes').fit(X)
+
+
+def test_large_inputs_keep_fewer_neighbours():
+    from anchormap._params import fit_to_n
+    p = internal(AnchorMap().resolved_params(), 'gpu')
+    assert p['aff_top'] == 0 and fit_to_n(p, 400_000)['aff_top'] == 0 and fit_to_n(p, 400_001)['aff_top'] == 45
+    assert fit_to_n(internal(AnchorMap().resolved_params(), 'cpu'), 10**6)['aff_top'] == 30
