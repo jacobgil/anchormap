@@ -88,7 +88,9 @@ AnchorMap is t-SNE at its core, plus anchors that hold the large-scale layout:
 6. **Local refinement.** The finished map is refined in small overlapping windows. Points that are far apart in the data
    repel each other more, which clears false neighbours.
 
-Each part stayed only because removing it made the 71-dataset benchmark worse. The GPU engine is PyTorch with Triton
+Each part was tested by removing it on the 71 datasets. Every one improves at least one measure; some are trade-offs: the
+groups protect neighbourhoods at some cost in global distances, and the distances along the data improve geodesic structure
+at some cost in straight-line distances. The GPU engine is PyTorch with Triton
 kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
 
 ## Parameters
