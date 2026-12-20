@@ -369,7 +369,7 @@ void point_lmc3(Ctx& c, const float* y) {
     for (int t = 0; t < D; ++t) for (int l = 0; l < L; ++l) c.XT[(int64_t)t * L + l] = c.x[(int64_t)c.lm[l] * D + t];
     if (c.geo_w > 0) {
 #pragma omp parallel for
-        for (int k = 0; k < c.kc; ++k) for (int l = 0; l < L; ++l) c.GL[(int64_t)k * L + l] = c.G[(int64_t)k * c.kc + c.assign[c.lm[l]]];
+        for (int k = 0; k < c.gk; ++k) for (int l = 0; l < L; ++l) c.GL[(int64_t)k * L + l] = c.G[(int64_t)k * c.gk + c.ga[c.lm[l]]];
     }
     double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
     float* B = c.Bbuf.data(); float* Ab = c.Abuf.data(); const float* XT = c.XT.data(); const float* GL = c.GL.data(); const float* yl = c.ylm.data();
@@ -390,7 +390,7 @@ void point_lmc3(Ctx& c, const float* y) {
             for (int l = 0; l < L; ++l) { const float e = xv - xt[l]; dd[l] += e * e; }
         }
         const float yi0 = y[3 * i], yi1 = y[3 * i + 1], yi2 = y[3 * i + 2];
-        const float* gl = GL + (int64_t)c.assign[i] * L;
+        const float* gl = GL + (int64_t)c.ga[i] * L;
         float ta = 0, tb = 0, taa = 0, tbb = 0, tab = 0;
         float* Bq = B + q * L; float* Aq = Ab + q * L;
         for (int l = 0; l < L; ++l) {

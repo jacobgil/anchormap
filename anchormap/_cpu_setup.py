@@ -178,18 +178,23 @@ def local_offsets(x, c, cy, assign, m, ridge=1e-2):
     return out
 
 
-def centre_geodesic(c, geo_k=10):
-    from scipy.sparse import csr_matrix
-    from scipy.sparse.csgraph import shortest_path
+def centre_geodesic(c, geo_k=10, threads=1):
+    """Shortest paths between the centres along their kNN graph; centres in other components: the straight-line
+    distance times the median path / straight-line ratio."""
+    from anchormap._native import lib, ptr
     dcc = cdist(c, c).astype(np.float64)
-    kg = min(geo_k, len(c) - 1)
-    nbr = np.argsort(dcc, 1)[:, 1:kg + 1]
-    r_ = np.repeat(np.arange(len(c)), kg)
-    A = csr_matrix((dcc[r_, nbr.reshape(-1)], (r_, nbr.reshape(-1))), shape=dcc.shape)
-    Gn = shortest_path(A, directed=False)
-    bad = ~np.isfinite(Gn); off = ~bad & (dcc > 0)
-    Gn[bad] = dcc[bad] * (np.median(Gn[off] / dcc[off]) if off.any() else 1.0)
-    return Gn.astype(np.float32)
+    k = len(c); kg = min(geo_k, k - 1)
+    nbr = np.argpartition(dcc, kg, 1)[:, :kg + 1]                # the centre itself and its kg nearest
+    G = np.full_like(dcc, np.inf); r_ = np.arange(k)[:, None]
+    G[r_, nbr] = dcc[r_, nbr]
+    G = np.minimum(G, G.T); np.fill_diagonal(G, np.inf)
+    i, j = np.nonzero(np.isfinite(G)); w = np.ascontiguousarray(G[i, j]); j = j.astype(np.int32)
+    rp = np.concatenate([[0], np.cumsum(np.bincount(i, minlength=k))]).astype(np.int32); G = np.empty((k, k))
+    lib().an_paths(k, ptr(rp), ptr(j), ptr(w), ptr(G), int(threads))
+    bad = ~np.isfinite(G); off = ~bad & (dcc > 0)
+    if bad.any():
+        G[bad] = dcc[bad] * (np.median(G[off] / dcc[off]) if off.any() else 1.0)
+    return G.astype(np.float32)
 
 
 def _scatter2(idx, v, n):

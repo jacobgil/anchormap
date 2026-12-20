@@ -59,7 +59,7 @@ def _knn_fp16(x, k, chunk=4096, extra=16):
     """Candidates from one fp16 tensor-core GEMM per chunk (same 10-bit mantissa as TF32) on centred data scaled to
     unit max norm, ranked by x_i.x_j - |x_j|^2 / 2 (the row term does not change the order); the k + extra best are
     re-ranked with exact fp32 squared differences in a Triton kernel (no gathered [m, kc, D] temporaries).
-    MNIST 70k x 784: 0.68 -> 0.21 s, CIFAR-10 3.5x, identical neighbour sets up to ties (runs/gpu_opt/knn2.py).
+    MNIST 70k x 784: 0.68 -> 0.21 s, CIFAR-10 3.5x, identical neighbour sets up to ties.
     None when fp16 would lose precision (one point's norm >> the typical norm) or Triton is missing."""
     from anchormap._gpu_kernels import HAVE_TRITON
     if not HAVE_TRITON:
@@ -321,8 +321,13 @@ def _centre_geodesic(c, geo_k=10):
     G[r_, nbr] = dcc[r_, nbr]
     G = torch.minimum(G, G.T)                                   # undirected kNN graph
     G.fill_diagonal_(0)
-    for v in range(k_):
-        G = torch.minimum(G, G[:, v:v + 1] + G[v:v + 1, :])
+    from anchormap._gpu_kernels import HAVE_TRITON
+    if G.is_cuda and HAVE_TRITON:
+        from anchormap._gpu_paths import floyd_warshall
+        G = floyd_warshall(G)
+    else:
+        for v in range(k_):
+            G = torch.minimum(G, G[:, v:v + 1] + G[v:v + 1, :])
     bad = ~torch.isfinite(G)
     off = ~bad & (dcc > 0)
     ratio = torch.quantile(G[off] / dcc[off], 0.5) if bool(off.any()) else torch.tensor(1.0, device=c.device, dtype=G.dtype)

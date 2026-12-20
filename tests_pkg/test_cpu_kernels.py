@@ -21,8 +21,7 @@ def knn_data(n=3000, d=20, k=90):
 def test_affinities():
     x, idx, dist = knn_data()
     ws = np.zeros_like(dist)
-    from anchor.cpu import _fuzzy_rows, _perplexity_rows      # research numba versions
-    _fuzzy_rows(dist, 15, ws); wb = np.empty_like(dist); _perplexity_rows(dist, 30.0, wb)
+    R.fuzzy_rows(dist, 15, ws); wb = np.empty_like(dist); R.perplexity_rows(dist, 30.0, wb)
     assert np.abs(CK.fuzzy_rows(dist, 15, 4) - ws).max() < 1e-5
     assert np.abs(CK.perplexity_rows(dist, 30.0, 4) - wb).max() / wb.max() < 1e-5
 

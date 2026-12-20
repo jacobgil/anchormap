@@ -173,7 +173,7 @@ def _apply_lut(B, lut, lo, inv):
 
 
 def lmc_grad(y, x, pts, lm, assign, G, geo_w, kc, coherent, bufs=None, rank=None, adapt=False, rw=None,
-             return_ab=False, lut=None, cache=None, fresh=True):
+             return_ab=False, lut=None, cache=None, fresh=True, geo_assign=None):
     """Returns (g_l [n, 2] point gradient of 1 - corr, gc [kc, 2] its per-centre sums or None).
     rank: data-side target as per-row ranks (each sampled point's ranking of the L landmarks), as in the owner's
     parametric MiCS+LMC: 'row' = ranks of the (geodesic-gated) Euclidean distances; 'row_cc' = mean of the ranks
@@ -203,7 +203,8 @@ def lmc_grad(y, x, pts, lm, assign, G, geo_w, kc, coherent, bufs=None, rank=None
     grid = (triton.cdiv(m, BM),)
     has_geo = G is not None and geo_w > 0
     inline = rank == 'global' and lut is not None
-    _lmc_pairs_kernel[grid](y, x, pts, lm, assign, G if has_geo else y, A, B, sums, m, D, kc, float(geo_w),
+    ga, gk = geo_assign if (has_geo and geo_assign is not None) else (assign, kc)       # G may have centres of its own
+    _lmc_pairs_kernel[grid](y, x, pts, lm, ga, G if has_geo else y, A, B, sums, m, D, gk, float(geo_w),
                             lut[0] if inline else y, float(lut[1]) if inline else 0.0, float(lut[2]) if inline else 0.0,
                             HAS_GEO=has_geo, BM=BM, L=L, RANK=inline, NL=NL, DIM=dim, num_warps=4)
     if rank == 'global' and lut is None and bufs == 'lut':

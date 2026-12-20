@@ -5,6 +5,7 @@
 //   + cluster LMC (pool of clusterings, one per iteration)  ->  openTSNE step (gains, momentum, step cap) + centring.
 // Python keeps the setup and the occasional rigid moves / snapping, calling run() between them.
 // Build: see anchor/native/build.sh.  C ABI (ctypes), no Python headers needed.
+#include <functional>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -99,6 +100,10 @@ struct Ctx {
     double tl[4] = {0, 0, 0, 0};   // point LMC stages: setup, pass 1, pass 2, scatter
     int sym_attr = 1;              // attraction over the upper triangle (P is symmetric): half the edge traffic
     std::vector<int64_t> urp; std::vector<int32_t> ucol; std::vector<float> uP, tbuf;
+    const int32_t* ga = nullptr; int gk = 0;   // centres of the geodesics G (their own, finer than the groups)
+    struct Grouping { const int32_t* assign; int kc; const double* cntc; };
+    std::vector<Grouping> grp; int grp_every = 2;   // groupings the shared pull takes in turn (empty: the first one only)
+    std::vector<float> moms; int soft = 0;   // main-phase momentum per step (empty: 0.8); its first `soft` steps keep the early one
     int dim = 2;                   // 3: n_components=3 (native3d.inc)
     float cell3 = 0.75f; int max_n3 = 128; int n3_grow = 0; int64_t exact3 = 0; int64_t exact2 = 0; std::shared_ptr<Plan3> p3;
     Ctx(uint64_t seed) : rng(seed) {}
@@ -681,14 +686,24 @@ static void build_bank(Ctx& c) {
         }
     }
     c.bank_ranked = 0;
-    if (c.rank_global && c.geo_w <= 0.f) {
+    if (c.rank_global) {
         // store the data side as its global rank (the same transform as the point-LMC pass: v = sqrt(sqrt(d2) + 1e-6),
         // rank = empirical CDF over point / landmark pairs, here from the whole bank, so every step is a fresh sample
         // at the cost of a reused one)
         const int NL = 16385; const size_t NB = c.bank.size();
         float* bk = c.bank.data();
 #pragma omp parallel for schedule(static)
-        for (int64_t e = 0; e < (int64_t)NB; ++e) bk[e] = std::sqrt(std::sqrt(bk[e]) + 1e-6f);
+        for (int64_t i = 0; i < n; ++i) {
+            float* r = bk + (size_t)i * BL;
+            if (c.geo_w > 0.f) {            // a share of the distances along the data (never below the straight line)
+                const float* gr = c.G + (int64_t)c.ga[i] * c.gk; const float gw = c.geo_w;
+                for (int b = 0; b < BL; ++b) {
+                    const float dh = std::sqrt(r[b]) + 1e-6f;
+                    r[b] = std::sqrt((1.f - gw) * dh + gw * std::max(dh, gr[c.ga[c.bank_lm[b]]]));
+                }
+            } else
+                for (int b = 0; b < BL; ++b) r[b] = std::sqrt(std::sqrt(r[b]) + 1e-6f);
+        }
         // empirical CDF from a fine histogram (linear time; the sort of the bank cost ~0.3 s)
         float lo = bk[0], hmax = bk[0];
 #pragma omp parallel for reduction(min : lo) reduction(max : hmax)
@@ -779,7 +794,7 @@ void point_lmc(Ctx& c, const float* y) {
     for (int t = 0; t < D; ++t) for (int l = 0; l < L; ++l) c.XT[(int64_t)t * L + l] = c.x[(int64_t)c.lm[l] * D + t];
     if (c.geo_w > 0) {
 #pragma omp parallel for
-        for (int k = 0; k < c.kc; ++k) for (int l = 0; l < L; ++l) c.GL[(int64_t)k * L + l] = c.G[(int64_t)k * c.kc + c.assign[c.lm[l]]];
+        for (int k = 0; k < c.gk; ++k) for (int l = 0; l < L; ++l) c.GL[(int64_t)k * L + l] = c.G[(int64_t)k * c.gk + c.ga[c.lm[l]]];
     }
     for (int l = 0; l < L; ++l) { c.ylm[2 * l] = y[2 * (int64_t)c.lm[l]]; c.ylm[2 * l + 1] = y[2 * (int64_t)c.lm[l] + 1]; }
     double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
@@ -867,7 +882,7 @@ void point_lmc(Ctx& c, const float* y) {
             const int64_t q = q0 + p, i = c.pts[q];
             const float* acc = dd[p];
             const float yi0 = y[2 * i], yi1 = y[2 * i + 1];
-            const float* gl = GL + (int64_t)c.assign[i] * L;
+            const float* gl = GL + (int64_t)c.ga[i] * L;
             float ta = 0, tb = 0, taa = 0, tbb = 0, tab = 0;
             float* Bq = B + q * L; float* Aq = Ab + q * L;
 #pragma omp simd reduction(+ : ta, tb, taa, tbb, tab)
@@ -1084,6 +1099,7 @@ void* an_create(int64_t n, int D, const float* x, const int64_t* rowptr, const i
     if (!init) { init = true; }
     Ctx* c = new Ctx(seed);
     c->n = n; c->D = D; c->x = x; c->rowptr = rowptr; c->col = col; c->P = P; c->assign = assign; c->kc = kc; c->G = G;
+    c->ga = assign; c->gk = kc;
     c->geo_w = geo_w; c->cntc = cntc; c->L = L; c->m = m; c->coherent = coherent; c->mix = mix; c->lmc_w = lmc_w;
     c->gmics_w = gmics_w; c->cell = cell; c->max_n = max_n; c->alpha = alpha; c->nthreads = nthreads;
     omp_set_num_threads(nthreads);
@@ -1119,7 +1135,7 @@ void an_run(void* h, float* y, float* upd, float* gains, int it0, int it1, int e
         const bool early = it < early_iters;
         float exag = early ? tsne_exag : late;
         if (!early && it >= late_end) exag = 1.f;
-        const float mom = early ? 0.5f : 0.8f;
+        const float mom = it < early_iters + c->soft ? 0.5f : c->moms.empty() ? 0.8f : c->moms[std::min<size_t>(it - early_iters, c->moms.size() - 1)];
         const float lr = std::max((float)n / std::max(exag, early ? 1.f : lr_div), 50.f);
         const bool d3 = c->dim == 3;
         double t0 = omp_get_wtime();
@@ -1132,6 +1148,7 @@ void an_run(void* h, float* y, float* upd, float* gains, int it0, int it1, int e
         const bool sch = !c->sched.empty();
         c->gscale = sch ? c->sched[std::min<int>(it, (int)c->sched.size() - 1)] : 1.f;
         const bool lmc_on = sch ? c->gscale > 0.f : !early;
+        if (!c->grp.empty() && !early) { const auto& g = c->grp[(it / c->grp_every) % c->grp.size()]; c->assign = g.assign; c->kc = g.kc; c->cntc = g.cntc; }
         if (c->lmc_w > 0 && lmc_on) {
             if (d3) point_lmc3(*c, y); else point_lmc(*c, y);
             const float w = c->lmc_w * c->gscale; const double* g = c->gl.data(); float* ex = c->extra.data();
@@ -1158,7 +1175,7 @@ double an_last(void* h, int what) { Ctx* c = (Ctx*)h; return what == 0 ? c->last
 void an_set(void* h, int what, double v) {
     Ctx* c = (Ctx*)h;
     if (what == 0) c->tiled = (int)v; else if (what == 1) c->robust = (int)v; else if (what == 2) c->rank_global = (int)v; else if (what == 3) c->reuse = std::max(1, (int)v);
-    else if (what == 4) { c->geo_w = (float)v; c->lut.clear(); }
+    else if (what == 4) { c->geo_w = (float)v; c->lut.clear(); c->bank.clear(); }
     else if (what == 5) c->sym_attr = (int)v;   // global target blend (lmc_geo test); rank CDF rebuilt
     else if (what == 6) {                       // embedding dimension (before the first run)
         c->dim = (int)v; const int64_t n = c->n, d = c->dim;
@@ -1174,6 +1191,7 @@ void an_set(void* h, int what, double v) {
     else if (what == 17) c->p3m_cell = (float)v;
     else if (what == 19) { c->bank_L = (int)v; c->bank.clear(); }   // point-LMC landmark bank size
     else if (what == 20) c->cell = (float)v;         // 2-D grid cell (coarse-to-fine schedule)
+    else if (what == 22) c->soft = (int)v;
     else if (what == 23) c->fast_rcp = (int)v;       // AVX2 reciprocal in the pair loops
 }
 
@@ -1183,6 +1201,16 @@ void an_state(void* h, int op, uint64_t* buf) {
     Ctx* c = (Ctx*)h;
     if (op == 0) { buf[0] = c->rng.s; buf[1] = (uint64_t)c->lmc_calls; }
     else { c->rng.s = buf[0]; c->lmc_calls = (int64_t)buf[1]; c->lut.clear(); }
+}
+
+void an_moms(void* h, const float* w, int len) { Ctx* c = (Ctx*)h; c->moms.assign(w, w + len); }
+// one more grouping for the shared pull: each point's group [n], group sizes [kc] (at least 1); the caller keeps the arrays
+void an_add_grouping(void* h, const int32_t* assign, int kc, const double* cntc, int every) {
+    Ctx* c = (Ctx*)h; c->grp.push_back({assign, kc, cntc}); c->grp_every = std::max(1, every);
+}
+// geodesics between centres of their own: G [gk, gk], each point's centre ga [n]
+void an_geo(void* h, const int32_t* ga, const float* G, int gk) {
+    Ctx* c = (Ctx*)h; c->ga = ga; c->G = G; c->gk = gk; c->GL.resize((size_t)std::max(gk, 1) * c->L);
 }
 
 void an_sched(void* h, const float* w, int len) { Ctx* c = (Ctx*)h; c->sched.assign(w, w + len); }
@@ -1285,5 +1313,6 @@ void an_free(void* h) {
 }
 
 #include "setup_kernels.inc"
+#include "polish.inc"
 
 }  // extern "C"

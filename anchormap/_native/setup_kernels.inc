@@ -2,50 +2,97 @@
 // Included inside the extern "C" block of anchor_native.cpp. Random draws stay in numpy (permutations passed in).
 
 // ---- affinities -------------------------------------------------------------------------------------------------
-// t-SNE affinities per row (binary search on the precision, at most 64 steps), rows sum to k.
+// exp(-x) for x >= 0 to about 2e-7 relative, in a form compilers vectorise
+static inline float expn_(float x) {
+    float t = -1.4426950409f * x; t = t < -126.0f ? -126.0f : t;
+    const int32_t e = (int32_t)(t - 0.5f); const float f = t - (float)e;
+    const float p = 1.0f + f * (0.6931471806f + f * (0.2402265070f + f * (0.0555041087f + f * (0.0096181291f + f * (0.0013333558f + f * 0.0001540353f)))));
+    union { int32_t i; float f; } u{(e + 127) << 23};
+    return p * u.f;
+}
+
+// t-SNE affinities per row, rows sum to k. Binary search on the precision in units of the row's mean squared distance
+// (float arithmetic at any scale), until the entropy is within 1e-5 of the target or 48 steps.
 void an_perplexity_rows(int64_t n, int k, const float* dist, double perplexity, float* out, int nthreads) {
-    const double target = std::log(perplexity);
-#pragma omp parallel for schedule(static) num_threads(nthreads)
-    for (int64_t i = 0; i < n; ++i) {
-        const float* d = dist + i * k;
-        const double d0 = (double)d[0] * d[0];
-        double lo = 1e-20, hi = 1e20, beta = 1.0;
-        for (int it = 0; it < 64; ++it) {
-            double z = 0.0, hs = 0.0;
-            for (int j = 0; j < k; ++j) {
-                const double dj = (double)d[j] * d[j] - d0;
-                const double e = std::exp(-dj * beta);
-                z += e; hs += e * dj;
+    const float target = (float)std::log(perplexity);
+#pragma omp parallel num_threads(nthreads)
+    {
+        std::vector<float> D((size_t)k);
+#pragma omp for schedule(static)
+        for (int64_t i = 0; i < n; ++i) {
+            const float* d = dist + i * k; float* dj = D.data(); float* o = out + i * k;
+            const double d0 = (double)d[0] * d[0]; double mean = 0.0;
+            for (int j = 0; j < k; ++j) mean += (double)d[j] * d[j] - d0;
+            mean /= k;
+            if (!(mean > 0)) { for (int j = 0; j < k; ++j) o[j] = 1.0f; continue; }      // all neighbours equally far
+            for (int j = 0; j < k; ++j) dj[j] = (float)std::max(((double)d[j] * d[j] - d0) / mean, 0.0);
+            float lo = 0.0f, hi = -1.0f, beta = 1.0f;                // hi < 0: no upper bound yet
+            for (int it = 0; it < 48; ++it) {
+                float z = 0.0f, hs = 0.0f;
+#pragma omp simd reduction(+ : z, hs)
+                for (int j = 0; j < k; ++j) { const float e = expn_(dj[j] * beta); z += e; hs += e * dj[j]; }
+                const float h = std::log(z) + beta * hs / z;         // entropy of p = e / z
+                if (std::fabs(h - target) < 1e-5f) break;
+                if (h > target) lo = beta; else hi = beta;
+                if (hi < 0 && beta > 1e12f) break;                   // ties: more nearest points than the perplexity
+                beta = hi < 0 ? beta * 2 : (lo + hi) / 2;
             }
-            z = std::max(z, 1e-20);
-            const double h = std::log(z) + beta * hs / z;          // entropy of p = e / z
-            if (h > target) lo = beta; else hi = beta;
-            beta = hi >= 1e19 ? beta * 2 : (lo + hi) / 2;
+            float z = 0.0f;
+#pragma omp simd reduction(+ : z)
+            for (int j = 0; j < k; ++j) { o[j] = expn_(dj[j] * beta); z += o[j]; }
+            const float sc = (float)k / z;
+            for (int j = 0; j < k; ++j) o[j] *= sc;
         }
-        double z = 0.0;
-        float* o = out + i * k;
-        for (int j = 0; j < k; ++j) { const double e = std::exp(-((double)d[j] * d[j] - d0) * beta); o[j] = (float)e; z += e; }
-        const double sc = (double)k / std::max(z, 1e-20);
-        for (int j = 0; j < k; ++j) o[j] = (float)((double)o[j] * sc);
     }
 }
 
 // UMAP membership strengths on the first kk columns of each row (stride k): exp(-(d - rho) / sigma), sum = log2(kk).
 void an_fuzzy_rows(int64_t n, int k, const float* dist, int kk, float* out, int nthreads) {
-    const double target = std::log2((double)kk);
-#pragma omp parallel for schedule(static) num_threads(nthreads)
-    for (int64_t i = 0; i < n; ++i) {
-        const float* d = dist + i * k;
-        const double rho = d[0];
-        double lo = 0.0, hi = -1.0, sig = 1.0;                       // hi < 0: no upper bound yet
-        for (int it = 0; it < 64; ++it) {
-            double s = 0.0;
-            for (int j = 0; j < kk; ++j) s += std::exp(-std::max((double)d[j] - rho, 0.0) / sig);
-            if (s > target) hi = sig; else lo = sig;
-            sig = hi < 0 ? sig * 2 : (lo + hi) / 2;
+    const float target = std::log2((float)kk);
+#pragma omp parallel num_threads(nthreads)
+    {
+        std::vector<float> D((size_t)kk);
+#pragma omp for schedule(static)
+        for (int64_t i = 0; i < n; ++i) {
+            const float* d = dist + i * k; float* r = D.data(); double mean = 0.0;
+            for (int j = 0; j < kk; ++j) mean += std::max((double)d[j] - d[0], 0.0);
+            mean = mean > 0 ? mean / kk : 1.0;
+            for (int j = 0; j < kk; ++j) r[j] = (float)(std::max((double)d[j] - d[0], 0.0) / mean);
+            float lo = 0.0f, hi = -1.0f, beta = 1.0f;                // beta = mean / sigma
+            for (int it = 0; it < 48; ++it) {
+                float s = 0.0f;
+#pragma omp simd reduction(+ : s)
+                for (int j = 0; j < kk; ++j) s += expn_(r[j] * beta);
+                if (std::fabs(s - target) < 1e-5f) break;
+                if (s > target) lo = beta; else hi = beta;
+                if (hi < 0 && beta > 1e12f) break;
+                beta = hi < 0 ? beta * 2 : (lo + hi) / 2;
+            }
+            float* o = out + i * k;
+            for (int j = 0; j < k; ++j) o[j] = j < kk ? expn_(r[j] * beta) : 0.f;
         }
-        float* o = out + i * k;
-        for (int j = 0; j < k; ++j) o[j] = j < kk ? (float)std::exp(-std::max((double)d[j] - rho, 0.0) / sig) : 0.f;
+    }
+}
+
+// All-pairs shortest paths in a sparse undirected graph (CSR, weights >= 0): Dijkstra from every node; G [k, k], infinity
+// where there is no path.
+void an_paths(int k, const int32_t* rowptr, const int32_t* col, const double* w, double* G, int nthreads) {
+#pragma omp parallel num_threads(nthreads)
+    {
+        typedef std::pair<double, int> Q; std::vector<Q> h;
+#pragma omp for schedule(dynamic, 8)
+        for (int s = 0; s < k; ++s) {
+            double* d = G + (size_t)s * k;
+            std::fill(d, d + k, INFINITY); d[s] = 0; h.clear(); h.push_back(Q(0.0, s));
+            while (!h.empty()) {
+                std::pop_heap(h.begin(), h.end(), std::greater<Q>()); const Q q = h.back(); h.pop_back();
+                if (q.first > d[q.second]) continue;
+                for (int e = rowptr[q.second]; e < rowptr[q.second + 1]; ++e) {
+                    const double t = q.first + w[e];
+                    if (t < d[col[e]]) { d[col[e]] = t; h.push_back(Q(t, col[e])); std::push_heap(h.begin(), h.end(), std::greater<Q>()); }
+                }
+            }
+        }
     }
 }
 

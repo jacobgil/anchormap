@@ -77,12 +77,15 @@ AnchorMap is t-SNE at its core, plus anchors that hold the large-scale layout:
    UMAP-style weights over the closest 15, half and half.
 2. **t-SNE forces.** Attraction along the graph, repulsion between all pairs through an FFT grid (exact pairs for small
    data), openTSNE's optimiser.
-3. **Micro-centres.** E-means places about 1,000 micro-centres in the data. Each point's global pull is half its own and
-   half its micro-centre's, so patches move together, and the cluster-level term groups the micro-centres at 16 scales.
+3. **Groups.** E-means places about 1,000 micro-centres in the data and gathers them into groups of four sizes, which take
+   turns during the run. 80% of a point's global pull is the mean over its group, so patches move together. The
+   cluster-level term groups the micro-centres at 16 scales.
 4. **Anchors.** Each step, map distances from half the points to 64 random landmarks are pulled toward the
-   straight-line data distances (as ranks); the same holds for the means of the micro-centre clusters (MiCS).
-5. **Ramp in, then hold.** The anchors are off for the first 50 iterations while clusters form, ramp in over the next
-   50, and stay on to the end of the 800 iterations.
+   data distances (straight-line, with a small share measured along the data; more for a rolled-up sheet); the same holds for the means of the micro-centre clusters (MiCS).
+5. **Ramp in, then hold.** The anchors are off for the first 25 iterations while clusters form, ramp in over the next
+   50, and stay on to the end of the 375 iterations.
+6. **Local refinement.** The finished map is refined in small overlapping windows. Points that are far apart in the data
+   repel each other more, which clears false neighbours.
 
 Each part stayed only because removing it made the 71-dataset benchmark worse. The GPU engine is PyTorch with Triton
 kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
@@ -95,12 +98,12 @@ kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
 | `n_components` | 2 | 2 or 3 |
 | `device` | `'auto'` | `'cuda'`, `'cpu'` or `'auto'` (GPU when PyTorch with CUDA and Triton is available) |
 | `perplexity`, `n_neighbors` | 30, 90 | neighbourhood scale and neighbours per point |
-| `global_weight` | 6 | strength of the anchors (10 in the `'global'` preset, 0 = off) |
+| `global_weight` | 15 | strength of the anchors (21 in the `'global'` preset, 0 = off) |
 | `global_fade` | 0 | optional fade of the anchors over the end of the run |
-| `global_target` | `'euclidean'` | `'euclidean'`, `'geodesic'`, `'test'` or `'auto'` |
+| `global_target` | `'sheet'` | `'sheet'`, `'euclidean'`, `'geodesic'`, `'test'` or `'auto'` |
 | `cluster_weight` | 0.5 | cluster-level anchors (0 = off) |
 | `rigid`, `heads` | 0, 0 | optional rigid cluster moves and MiCS heads (heads are GPU only) |
-| `n_iter`, `early_iters` | 750, 50 | main and early-exaggeration iterations |
+| `n_iter`, `early_iters` | 350, 25 | main and early-exaggeration iterations |
 | `random_state` | 0 | the CPU engine is deterministic for a given seed and thread count |
 
 ## Platforms

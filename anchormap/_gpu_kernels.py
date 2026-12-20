@@ -366,7 +366,7 @@ class FFTRepulsionFast:
             # default: grow-only on the coarse ladder (2^a, 3*2^a). The grid never shrinks (finer than needed when
             # the map contracts) and is never coarser than the dense ladder, so a run touches ~10 sizes instead of
             # ~20 with ~100 switches: each new size costs a cuFFT plan (50-150 ms). First run -0.5..0.8 s, same
-            # quality (runs/gpu_opt/growc*.log). ANCHOR_FFT_GROW=0 restores the dense per-step ladder.
+            # quality. ANCHOR_FFT_GROW=0 restores the dense per-step ladder.
             grow = _os.environ.get('ANCHOR_FFT_GROW', '1') == '1'
             coarse = _os.environ.get('ANCHOR_FFT_COARSE', '1' if grow else '0') == '1'
             ladder = _COARSE_N if coarse else _FAST_N
@@ -561,9 +561,9 @@ class FFTRepulsionQuad:
                 self._kern.clear()
             off = torch.arange(N, device=dev)
             off = torch.where(off <= N // 2, off, off - N).double() * h
-            r2 = off[:, None] ** 2 + off[None, :] ** 2
-            w1 = 1.0 / (1.0 + r2)
-            K = torch.fft.rfft2(torch.stack([w1, w1 * w1, w1 * w1]).float())
+            o2 = off * off
+            w1 = (1.0 / (1.0 + (o2[:, None] + o2[None, :]))).float()       # two transforms, float32 after the division
+            K = torch.fft.rfft2(torch.stack([w1, w1 * w1]))
             self._kern[key] = (K[0], K[1])
         return self._kern[key]
 
