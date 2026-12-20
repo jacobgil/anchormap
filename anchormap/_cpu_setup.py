@@ -6,6 +6,28 @@ import numpy as np
 from anchormap import _cpu_kernels as CK
 
 
+def _top_eigh(C, k):
+    """The k largest eigenvalues of a symmetric matrix (descending) and their vectors. May overwrite C. Large matrices with
+    few components: Lanczos iterations on C as it is; up to a quarter of the spectrum: a partial decomposition; otherwise
+    the full one (the last two in float64). They agree to rounding; the choice is about time and memory."""
+    m = len(C)
+    if m >= 4096 and k <= m // 20:
+        from scipy.sparse.linalg import ArpackNoConvergence, eigsh
+        try:
+            val, vec = eigsh(C, k=k, which='LA', tol=1e-6, v0=np.random.default_rng(0).normal(size=m).astype(C.dtype))
+            o = np.argsort(-val)
+            return val[o], vec[:, o]
+        except ArpackNoConvergence:
+            pass
+    C = C.astype(np.float64, copy=False)
+    if m < 512 or k > m // 4:
+        val, vec = np.linalg.eigh(C)
+        return val[::-1][:k], vec[:, ::-1][:, :k]
+    from scipy.linalg import eigh
+    val, vec = eigh(C, subset_by_index=(m - k, m - 1), driver='evr', overwrite_a=True, check_finite=False)
+    return val[::-1], vec[:, ::-1]
+
+
 def pca_eigh(x, dim):
     """Exact top-dim PCA scores through the covariance matrix (float64 accumulation)."""
     x = np.asarray(x, np.float32)
@@ -17,8 +39,7 @@ def pca_eigh(x, dim):
     for s in range(0, len(xc), 16384):           # float32 GEMM per block, float64 accumulation across blocks
         b = xc[s:s + 16384]
         C += (b.T @ b).astype(np.float64)
-    val, vec = np.linalg.eigh(C)
-    V = vec[:, ::-1][:, :dim].astype(np.float32)
+    V = _top_eigh(C, dim)[1].astype(np.float32)
     # sign convention: largest-magnitude loading positive (deterministic)
     sgn = np.sign(V[np.abs(V).argmax(0), np.arange(dim)]); V *= sgn
     return np.ascontiguousarray(xc @ V)
@@ -37,9 +58,9 @@ def pca_adaptive(x, dmin, dmax, var=0.9, rows=0, seed=0):
     for s0 in range(0, len(src), 16384):
         b = src[s0:s0 + 16384]
         C += (b.T @ b).astype(np.float64)
-    val, vec = np.linalg.eigh(C)
-    val, vec = val[::-1], vec[:, ::-1]
-    cum = np.cumsum(np.maximum(val, 0)) / max(float(np.maximum(val, 0).sum()), 1e-30)
+    total = float(np.trace(C))               # = the sum of all eigenvalues
+    val, vec = _top_eigh(C, min(int(dmax), len(C)))
+    cum = np.cumsum(np.maximum(val, 0)) / max(total, 1e-30)
     dim = int(min(dmax, max(dmin, np.searchsorted(cum, var) + 1)))
     V = vec[:, :dim].astype(np.float32)
     V *= np.sign(V[np.abs(V).argmax(0), np.arange(dim)])
@@ -60,9 +81,8 @@ def _pca(x, dim, seed=0):
     if x.shape[0] >= x.shape[1]:
         return pca_eigh(x, dim)
     xc = (x - x.mean(0, keepdims=True)).astype(np.float32)
-    K = (xc @ xc.T).astype(np.float64)
-    val, vec = np.linalg.eigh(K)
-    val, vec = val[::-1][:dim], vec[:, ::-1][:, :dim]
+    K = xc @ xc.T; del xc
+    val, vec = _top_eigh(K, min(dim, len(K)))
     sgn = np.sign(vec[np.abs(vec).argmax(0), np.arange(vec.shape[1])])
     return np.ascontiguousarray(vec * sgn * np.sqrt(np.maximum(val, 0)), dtype=np.float32)
 

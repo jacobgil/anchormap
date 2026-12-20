@@ -60,7 +60,10 @@ class _CPURun:
                 self.info['knn_dims'] = dk
             else:
                 X = _pca(X, dk, seed) if X.shape[1] > dk else X - X.mean(0)
-        x = (X[:, :p['pca_dim']].copy() if not exact else _pca(X, p['pca_dim'], seed)) if X.shape[1] > p['pca_dim'] \
+        once = exact and X.shape[1] > dk >= p['pca_dim']
+        if once:                     # one PCA for the neighbours (dk components) and the global terms (the first pca_dim)
+            X = _pca(X, dk, seed)
+        x = (X[:, :p['pca_dim']].copy() if once or not exact else _pca(X, p['pca_dim'], seed)) if X.shape[1] > p['pca_dim'] \
             else (X - X.mean(0)).astype(np.float32)
         # Micro-centres first; points are then reordered by centre so that kNN neighbours (mostly in the same or
         # nearby centres) are close in memory.
@@ -83,7 +86,7 @@ class _CPURun:
         X = X[perm]; x = np.ascontiguousarray(x[perm]); assign = assign[perm]
         cf, af = c, assign           # the finest centres: the groupings of other sizes are nested in them
         if exact:
-            xk = _pca(X, dk, seed) if X.shape[1] > dk else X - X.mean(0)
+            xk = X if once else _pca(X, dk, seed) if X.shape[1] > dk else X - X.mean(0)
             idx, dist = knn(xk, p['n_neighbors'], seed, exact_max=n, threads=self.threads)
             del xk
         elif Xfull is not None:

@@ -68,3 +68,22 @@ def test_group_means_cross_rerank():
     cand = np.concatenate([idx, rng.integers(0, len(x), (len(x), 10))], 1)
     i1, d1 = R.knn_rerank(x, cand, 15); i2, d2 = CK.knn_rerank(x, cand, 15, 4)
     assert (i1 == i2).mean() > 0.999 and np.abs(d1 - d2).max() < 1e-4
+
+
+@pytest.mark.parametrize('m, k', [(300, 50), (800, 100), (800, 500), (4200, 60)])      # full, partial, full, Lanczos
+def test_top_eigenpairs(m, k):
+    from anchormap._cpu_setup import _top_eigh
+    r = np.random.default_rng(0); q = np.linalg.qr(r.normal(size=(m, k + 20)))[0]; ev = np.linspace(100, 1, k + 20)
+    C = (q * ev) @ q.T; val, vec = _top_eigh(C.copy(), k)
+    assert val.shape == (k,) and vec.shape == (m, k) and np.allclose(val, ev[:k], atol=1e-4)
+    assert np.abs((vec * q[:, :k]).sum(0)).min() > 0.9999
+    assert np.array_equal(vec, _top_eigh(C.copy(), k)[1])
+
+
+def test_wide_data_matches_a_plain_svd():
+    """More features than neighbour components: one PCA serves the neighbours and the global terms."""
+    from anchormap._cpu_setup import _pca
+    x = np.random.default_rng(0).normal(size=(700, 1500)).astype(np.float32) * np.linspace(2, .1, 1500, dtype=np.float32)
+    s = np.linalg.svd(x - x.mean(0), compute_uv=False)
+    a, b = _pca(x, 600), _pca(x, 100)
+    assert np.allclose(np.linalg.norm(a, axis=0), s[:600], rtol=1e-3) and np.allclose(np.abs(a[:, :100]), np.abs(b), atol=1e-2)
