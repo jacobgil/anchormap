@@ -78,7 +78,8 @@ AnchorMap is t-SNE at its core, plus anchors that hold the large-scale layout:
 2. **t-SNE forces.** Attraction along the graph, repulsion between all pairs through an FFT grid (exact pairs for small
    data), openTSNE's optimiser.
 3. **Groups.** E-means places about 1,000 micro-centres in the data and gathers them into groups of four sizes, which take
-   turns during the run. 80% of a point's global pull is the mean over its group, so patches move together. The
+   turns during the run. 80% of a point's global pull is the mean over its group, so patches move together; the
+   few points far outside the bulk of the map follow their own pull instead, so they do not drift away. The
    cluster-level term groups the micro-centres at 16 scales.
 4. **Anchors.** Each step, map distances from half the points to 64 random landmarks are pulled toward the
    data distances (straight-line, with a small share measured along the data; more for a rolled-up sheet); the same holds for the means of the micro-centre clusters (MiCS).
