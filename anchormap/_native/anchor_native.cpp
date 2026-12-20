@@ -69,7 +69,8 @@ struct Ctx {
     int64_t n; int D; const float* x;            // data [n][D] (PCA space), reordered by centre
     const int64_t* rowptr; const int32_t* col; const float* P;
     const int32_t* assign; int kc; const float* G; float geo_w; const double* cntc;
-    int L; int64_t m; int coherent; float mix; float lmc_w; float gmics_w;
+    int L; int64_t m; int coherent; float mix; int far_own = 0;   // far_own: the shared part fades out far from the bulk of the map
+    float lmc_w; float gmics_w;
     float cell; int max_n; float alpha; int nthreads;
     Rng rng;
     std::vector<Pool> pool;
@@ -646,6 +647,18 @@ double repulsion(Ctx& c, const float* y, float* rep) {
 // ------------------------------------------------------------------------------------------------ point LMC
 // Fused: data distances (landmarks as the vector dimension), A/B and the correlation sums, then the gradient per
 // sample and its scatter (+ centre coherence) into c.gl (double [n][2]).
+// 1 / mean squared radius of the (centred) map
+double inv_mean_r2(const float* y, int64_t n, int dim) {
+    double s = 0;
+#pragma omp parallel for reduction(+ : s)
+    for (int64_t i = 0; i < n * dim; ++i) s += (double)y[i] * y[i];
+    return (double)n / std::max(s, 1e-12);
+}
+// 1 up to 2.5 root-mean-square radii from the centre, falling to 0 at 4 (far = inv_mean_r2, or 0: always 1)
+inline double bulk(const float* yi, int dim, double far) {
+    double r2 = 0; for (int d = 0; d < dim; ++d) r2 += (double)yi[d] * yi[d];
+    return std::min(1.0, std::max(0.0, (4.0 - std::sqrt(r2 * far)) / 1.5));
+}
 void lmc_finish(Ctx& c, const float* y, double sa, double sb, double saa, double sbb, double sab, double tp1);
 // Landmark bank: squared data distances of all n points to bank_L random landmarks, once (n x bank_L x D FMAs).
 static void build_bank(Ctx& c) {
@@ -1000,10 +1013,11 @@ void lmc_finish(Ctx& c, const float* y, double sa, double sb, double saa, double
         if (c.coherent) { const int a = c.assign[i]; gm[2 * a] += gq[2 * q]; gm[2 * a + 1] += gq[2 * q + 1]; }
     }
     if (c.coherent) {
-        const double mix = c.mix;
+        const double far = c.far_own ? inv_mean_r2(y, c.n, 2) : 0.0;
 #pragma omp parallel for
         for (int64_t i = 0; i < c.n; ++i) {
             const int a = c.assign[i];
+            const double mix = c.mix * bulk(y + 2 * i, 2, far);
             g[2 * i] = (1 - mix) * g[2 * i] + mix * gm[2 * a] / c.cntc[a];
             g[2 * i + 1] = (1 - mix) * g[2 * i + 1] + mix * gm[2 * a + 1] / c.cntc[a];
         }
@@ -1192,6 +1206,7 @@ void an_set(void* h, int what, double v) {
     else if (what == 19) { c->bank_L = (int)v; c->bank.clear(); }   // point-LMC landmark bank size
     else if (what == 20) c->cell = (float)v;         // 2-D grid cell (coarse-to-fine schedule)
     else if (what == 22) c->soft = (int)v;
+    else if (what == 24) c->far_own = (int)v;
     else if (what == 23) c->fast_rcp = (int)v;       // AVX2 reciprocal in the pair loops
 }
 

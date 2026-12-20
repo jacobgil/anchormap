@@ -250,7 +250,7 @@ def row_corr(A, B):
 @fast
 @triton.jit
 def _step_kernel(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum, n,
-                 exag, lam, mix, lr, mom, cl_lab, cl_tab,
+                 exag, lam, mix, lr, mom, far, cl_lab, cl_tab,
                  HAS_LMC: tl.constexpr, COH: tl.constexpr, HAS_EXTRA: tl.constexpr, HAS_CL: tl.constexpr,
                  BLOCK: tl.constexpr, DIM: tl.constexpr = 2):
     pid = tl.program_id(0)
@@ -274,10 +274,14 @@ def _step_kernel(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum, 
         if COH:
             a = tl.load(assign + i, mask=mk, other=0)
             c = tl.load(cnt + a, mask=mk, other=1.0)
-            l0 = (1.0 - mix) * l0 + mix * tl.load(gc + DIM * a, mask=mk, other=0.0) / c
-            l1 = (1.0 - mix) * l1 + mix * tl.load(gc + DIM * a + 1, mask=mk, other=0.0) / c
+            q2 = y0 * y0 + y1 * y1
             if DIM == 3:
-                l2 = (1.0 - mix) * l2 + mix * tl.load(gc + DIM * a + 2, mask=mk, other=0.0) / c
+                q2 += y2 * y2
+            mi = mix * tl.minimum(tl.maximum((4.0 - tl.sqrt(q2 * far)) / 1.5, 0.0), 1.0)      # far = 0: no fade
+            l0 = (1.0 - mi) * l0 + mi * tl.load(gc + DIM * a, mask=mk, other=0.0) / c
+            l1 = (1.0 - mi) * l1 + mi * tl.load(gc + DIM * a + 1, mask=mk, other=0.0) / c
+            if DIM == 3:
+                l2 = (1.0 - mi) * l2 + mi * tl.load(gc + DIM * a + 2, mask=mk, other=0.0) / c
         g0 += lam * l0; g1 += lam * l1
         if DIM == 3:
             g2 += lam * l2
@@ -332,7 +336,7 @@ def _step_kernel_d(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum
     i = pid * BLOCK + tl.arange(0, BLOCK)
     mk = i < n
     Z = tl.load(Zp)
-    exag = tl.load(row); lam = tl.load(row + 1); mix = tl.load(row + 2); lr = tl.load(row + 3); mom = tl.load(row + 4)
+    exag = tl.load(row); lam = tl.load(row + 1); mix = tl.load(row + 2); lr = tl.load(row + 3); mom = tl.load(row + 4); far = tl.load(row + 7)
     y0 = tl.load(y + DIM * i, mask=mk, other=0.0); y1 = tl.load(y + DIM * i + 1, mask=mk, other=0.0)
     w2 = tl.load(out + n + i, mask=mk, other=0.0)
     r0 = (y0 * w2 - tl.load(out + 2 * n + i, mask=mk, other=0.0)) / Z
@@ -350,10 +354,14 @@ def _step_kernel_d(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum
         if COH:
             a = tl.load(assign + i, mask=mk, other=0)
             c = tl.load(cnt + a, mask=mk, other=1.0)
-            l0 = (1.0 - mix) * l0 + mix * tl.load(gc + DIM * a, mask=mk, other=0.0) / c
-            l1 = (1.0 - mix) * l1 + mix * tl.load(gc + DIM * a + 1, mask=mk, other=0.0) / c
+            q2 = y0 * y0 + y1 * y1
             if DIM == 3:
-                l2 = (1.0 - mix) * l2 + mix * tl.load(gc + DIM * a + 2, mask=mk, other=0.0) / c
+                q2 += y2 * y2
+            mi = mix * tl.minimum(tl.maximum((4.0 - tl.sqrt(q2 * far)) / 1.5, 0.0), 1.0)      # far = 0: no fade
+            l0 = (1.0 - mi) * l0 + mi * tl.load(gc + DIM * a, mask=mk, other=0.0) / c
+            l1 = (1.0 - mi) * l1 + mi * tl.load(gc + DIM * a + 1, mask=mk, other=0.0) / c
+            if DIM == 3:
+                l2 = (1.0 - mi) * l2 + mi * tl.load(gc + DIM * a + 2, mask=mk, other=0.0) / c
         g0 += lam * l0; g1 += lam * l1
         if DIM == 3:
             g2 += lam * l2
@@ -400,7 +408,7 @@ def _step_kernel_d(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum
 
 
 def step_d(y, upd, gains, att, out, Z, gl, gc, cnt, assign, row, cl_lab=None, cl_tab=None):
-    """step() with (exag, lam, mix, lr, mom) = row[0:5] on the device (CUDA-graph friendly); y is centred in place."""
+    """step() with (exag, lam, mix, lr, mom) = row[0:5] and far = row[7] (1 / mean squared radius, or 0) on the device (CUDA-graph friendly); y is centred in place."""
     n = y.shape[0]
     ysum = torch.zeros(y.shape[1], device=y.device, dtype=torch.float64)
     BLOCK = 512
@@ -413,7 +421,7 @@ def step_d(y, upd, gains, att, out, Z, gl, gc, cnt, assign, row, cl_lab=None, cl
     y -= (ysum / n).to(y.dtype)
     return y
 
-def step(y, upd, gains, att, out, Z, gl, gc, cnt, assign, extra, exag, lam, mix, lr, mom, cl=None):
+def step(y, upd, gains, att, out, Z, gl, gc, cnt, assign, extra, exag, lam, mix, lr, mom, cl=None, far=0.0):
     """In place on y, upd, gains (all [n, dim] contiguous, dim 2 or 3); then y is centred. gl/gc/extra may be None."""
     n = y.shape[0]
     ysum = torch.zeros(y.shape[1], device=y.device, dtype=torch.float64)
@@ -421,7 +429,7 @@ def step(y, upd, gains, att, out, Z, gl, gc, cnt, assign, extra, exag, lam, mix,
     has_lmc = gl is not None; coh = has_lmc and gc is not None; has_extra = extra is not None
     _step_kernel[(triton.cdiv(n, BLOCK),)](y, upd, gains, att, out, Z.reshape(1), gl if has_lmc else y,
                                           gc if coh else y, cnt if coh else y, assign, extra if has_extra else y,
-                                          ysum, n, float(exag), float(lam), float(mix), float(lr), float(mom),
+                                          ysum, n, float(exag), float(lam), float(mix), float(lr), float(mom), float(far),
                                           cl[0] if cl is not None else assign, cl[1] if cl is not None else y,
                                           HAS_LMC=has_lmc, COH=coh, HAS_EXTRA=has_extra, HAS_CL=cl is not None,
                                           BLOCK=BLOCK, DIM=y.shape[1], num_warps=4)

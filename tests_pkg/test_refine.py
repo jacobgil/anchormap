@@ -101,3 +101,36 @@ def test_groupings_take_turns_on_the_cpu():
         finally:
             _api.internal = saved
     assert all(np.isfinite(m).all() for m in maps) and not np.array_equal(*maps)
+
+
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=gpu)])
+def test_no_points_far_from_the_map(device):
+    """Ten small spheres inside a large one: the shared pull alone sends points of the large sphere far away."""
+    r = np.random.default_rng(0); d = 50
+    def ball(n, radius, centre): z = r.normal(size=(n, d)); return centre + radius * z / np.linalg.norm(z, axis=1, keepdims=True)
+    X = np.concatenate([ball(300, 5, r.normal(0, 10 / d ** 0.5, d)) for _ in range(10)] + [ball(3000, 25, 0)]).astype(np.float32)
+    Y = AnchorMap(device=device).fit_transform(X); q = np.linalg.norm(Y - np.median(Y, 0), axis=1)
+    assert q.max() < 2.5 * np.percentile(q, 99)
+
+
+@gpu
+def test_gpu_step_far_rule():
+    """The step kernels: share 0.8 near the centre, 0 beyond four root-mean-square radii, unchanged when switched off."""
+    import torch
+    from anchormap import _gpu_lmc as LK
+    n = 4096; dev = 'cuda'; z = lambda: torch.zeros(n, 2, device=dev)
+    y = torch.randn(n, 2, device=dev); y[0] = 60.0; y -= y.mean(0); rinv = float(n / (y * y).sum())
+    own = torch.randn(n, 2, device=dev); gc = torch.randn(4, 2, device=dev) * 50; cnt = torch.full((4,), 50.0, device=dev)
+    a = torch.randint(0, 4, (n,), device=dev, dtype=torch.int32); Z = torch.ones(1, device=dev); out = torch.zeros(4, n, device=dev)
+    for far in (0.0, rinv):
+        q = (y * y).sum(1).mul(far).sqrt(); s = 0.8 * ((4 - q) / 1.5).clamp(0, 1)[:, None]
+        g = (1 - s) * own + s * gc[a.long()] / 50
+        got = []
+        for graph in (True, False):
+            u = z()
+            if graph: LK.step_d(y.clone(), u, torch.ones(n, 2, device=dev), z(), out, Z, own, gc, cnt, a, torch.tensor([1, 1, .8, .01, 0, 1, 0, far], device=dev))
+            else: LK.step(y.clone(), u, torch.ones(n, 2, device=dev), z(), out, Z, own, gc, cnt, a, None, 1.0, 1.0, .8, .01, 0.0, far=far)
+            got.append(u)
+        assert torch.equal(*got) or torch.allclose(*got, atol=1e-6)
+        gain = torch.where(g == 0, 0.8, 1.2)
+        assert torch.allclose(got[0], -0.01 * gain * g, atol=1e-5)

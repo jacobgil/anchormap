@@ -326,10 +326,11 @@ void lmc_finish3(Ctx& c, const float* y, double sa, double sb, double saa, doubl
         if (c.coherent) { const int a = c.assign[i]; for (int d = 0; d < 3; ++d) gm[3 * a + d] += gq[3 * q + d]; }
     }
     if (c.coherent) {
-        const double mix = c.mix;
+        const double far = c.far_own ? inv_mean_r2(y, c.n, 3) : 0.0;
 #pragma omp parallel for
         for (int64_t i = 0; i < c.n; ++i) {
             const int a = c.assign[i];
+            const double mix = c.mix * bulk(y + 3 * i, 3, far);
             for (int d = 0; d < 3; ++d) g[3 * i + d] = (1 - mix) * g[3 * i + d] + mix * gm[3 * a + d] / c.cntc[a];
         }
     }

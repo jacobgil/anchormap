@@ -226,6 +226,7 @@ class _CPURun:
             r0_, r1_, c_ = p['p3m']         # near (exact, d < r1) / far (coarse grid, cell c_) split when cheaper
             nl.set(15, r0_); nl.set(16, r1_); nl.set(17, c_)
             nl.set(19, int(min(p['lmc_bank'], max(L, int(p['lmc_bank_mem'] // n)))))   # landmark bank (data distances once)
+        nl.set(24, int(p.get('far_own', 0)))
         for a_, k_ in self._rot:
             nl.grouping(a_, k_, p.get('rot_every', 2))
         if p.get('momentum') is not None:

@@ -446,6 +446,8 @@ def _loop(x, ei, ej, ew, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn
             tab_s[:ct_.kl].copy_(t_ * row_s[6]); lab_s.copy_(ct_.lab)
 
         def g_step(need_, hascl_):
+            if need_ and p.get('far_own'):
+                row_s[7:8] = n / (y * y).sum().clamp_min(1e-12)
             LK.step_d(y, upd, gains, a_s, rout_s, Z_s, gl_s if need_ else None, gc_s if need_ else None, cnt1, assign,
                       row_s, lab_s if hascl_ else None, tab_s if hascl_ else None)
             itd.add_(1)
@@ -584,7 +586,8 @@ def _loop(x, ei, ej, ew, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn
             y = _rigid_step(y, pool[(it // p['rigid_every']) % len(pool)], ei, ej, P, p['rigid'], p['rigid_seam'])
         tick('rigid')
         y = LK.step(y.contiguous(), upd, gains, a, rout, Z, gl_f, gc_f, cnt1, assign, extra, exag,
-                    lam * gsched, p['coherent_mix'], lr, mom, cl=cl_)
+                    lam * gsched, p['coherent_mix'], lr, mom, cl=cl_,
+                    far=n / max(float((y * y).sum()), 1e-12) if p.get('far_own') and gl_f is not None else 0.0)
         tick('step')
         if it == early_iters - 1 or (gtest and it == early_iters + p['test_iters'] - 1 and gt_phase < 2) or it == total - 1:
             _log('iteration', it + 1, 'test phase', gt_phase if gtest else '-')
