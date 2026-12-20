@@ -1063,11 +1063,12 @@ void cluster_lmc(Ctx& c, const float* y, const Pool& p, float* extra, bool has_e
     std::vector<float> gc((size_t)2 * kl, 0.f);
     for (int u = 0; u < nok; ++u) { const int a = p.ok[u]; const double w = std::max(p.cntl[a], 1.f);
         gc[2 * a] = (float)(c.gmics_w * c.gscale * gk[2 * u] / w); gc[2 * a + 1] = (float)(c.gmics_w * c.gscale * gk[2 * u + 1] / w); }
+    const double far = c.far_own ? inv_mean_r2(y, c.n, 2) : 0.0;
 #pragma omp parallel for
     for (int64_t i = 0; i < c.n; ++i) {
-        const int a = p.lab[i];
-        if (has_extra) { extra[2 * i] += gc[2 * a]; extra[2 * i + 1] += gc[2 * a + 1]; }
-        else { extra[2 * i] = gc[2 * a]; extra[2 * i + 1] = gc[2 * a + 1]; }
+        const int a = p.lab[i]; const float w = (float)bulk(y + 2 * i, 2, far);
+        if (has_extra) { extra[2 * i] += w * gc[2 * a]; extra[2 * i + 1] += w * gc[2 * a + 1]; }
+        else { extra[2 * i] = w * gc[2 * a]; extra[2 * i + 1] = w * gc[2 * a + 1]; }
     }
 }
 

@@ -473,10 +473,12 @@ void cluster_lmc3(Ctx& c, const float* y, const Pool& p, float* extra, bool has_
     std::vector<float> gc((size_t)3 * kl, 0.f);
     for (int u = 0; u < nok; ++u) { const int a = p.ok[u]; const double w = std::max(p.cntl[a], 1.f);
         for (int d = 0; d < 3; ++d) gc[3 * a + d] = (float)(c.gmics_w * c.gscale * gk[3 * u + d] / w); }
+    const double far = c.far_own ? inv_mean_r2(y, c.n, 3) : 0.0;
 #pragma omp parallel for
     for (int64_t i = 0; i < c.n; ++i) {
         const int a = p.lab[i];
-        for (int d = 0; d < 3; ++d) { if (has_extra) extra[3 * i + d] += gc[3 * a + d]; else extra[3 * i + d] = gc[3 * a + d]; }
+        const float w = (float)bulk(y + 3 * i, 3, far);
+        for (int d = 0; d < 3; ++d) { if (has_extra) extra[3 * i + d] += w * gc[3 * a + d]; else extra[3 * i + d] = w * gc[3 * a + d]; }
     }
 }
 

@@ -94,7 +94,7 @@ def internal(pub, engine):
         # About 1.5 sqrt(n) groups share a part of the global pull; the GPU engine keeps all affinity neighbours.
         # Groupings of other sizes (nested in the fine centres) take turns with it, rot_every iterations each.
         p.update(nc_sqrt=1.5, rot_sizes=(0.75, 3.0, 6.0), rot_every=2)
-        # Points far outside the bulk of the map follow their own pull: the shared part fades out between 2.5 and 4 times
+        # Points far outside the bulk of the map follow their own pull: the group and cluster parts fade out between 2.5 and 4 times
         # the map's root-mean-square radius (constants in the engines). Without this a few points can drift far away.
         p.update(far_own=1)
         if engine != 'cpu':

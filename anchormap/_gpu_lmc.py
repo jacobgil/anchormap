@@ -267,6 +267,10 @@ def _step_kernel(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum, 
         y2 = tl.load(y + DIM * i + 2, mask=mk, other=0.0)
         r2 = (y2 * w2 - tl.load(out + 4 * n + i, mask=mk, other=0.0)) / Z
         g2 = 4.0 * (exag * tl.load(att + DIM * i + 2, mask=mk, other=0.0) - r2)
+    q2 = y0 * y0 + y1 * y1
+    if DIM == 3:
+        q2 += y2 * y2
+    bulk = tl.minimum(tl.maximum((4.0 - tl.sqrt(q2 * far)) / 1.5, 0.0), 1.0)      # 1 in the bulk of the map, 0 far out; far = 0: 1
     if HAS_LMC:
         l0 = tl.load(gl + DIM * i, mask=mk, other=0.0); l1 = tl.load(gl + DIM * i + 1, mask=mk, other=0.0)
         if DIM == 3:
@@ -274,10 +278,7 @@ def _step_kernel(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum, 
         if COH:
             a = tl.load(assign + i, mask=mk, other=0)
             c = tl.load(cnt + a, mask=mk, other=1.0)
-            q2 = y0 * y0 + y1 * y1
-            if DIM == 3:
-                q2 += y2 * y2
-            mi = mix * tl.minimum(tl.maximum((4.0 - tl.sqrt(q2 * far)) / 1.5, 0.0), 1.0)      # far = 0: no fade
+            mi = mix * bulk
             l0 = (1.0 - mi) * l0 + mi * tl.load(gc + DIM * a, mask=mk, other=0.0) / c
             l1 = (1.0 - mi) * l1 + mi * tl.load(gc + DIM * a + 1, mask=mk, other=0.0) / c
             if DIM == 3:
@@ -291,9 +292,9 @@ def _step_kernel(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum, 
             g2 += tl.load(extra + DIM * i + 2, mask=mk, other=0.0)
     if HAS_CL:      # cluster-level term: per-cluster table, gathered by the point's label
         cb = tl.load(cl_lab + i, mask=mk, other=0)
-        g0 += tl.load(cl_tab + DIM * cb, mask=mk, other=0.0); g1 += tl.load(cl_tab + DIM * cb + 1, mask=mk, other=0.0)
+        g0 += bulk * tl.load(cl_tab + DIM * cb, mask=mk, other=0.0); g1 += bulk * tl.load(cl_tab + DIM * cb + 1, mask=mk, other=0.0)
         if DIM == 3:
-            g2 += tl.load(cl_tab + DIM * cb + 2, mask=mk, other=0.0)
+            g2 += bulk * tl.load(cl_tab + DIM * cb + 2, mask=mk, other=0.0)
     u0 = tl.load(upd + DIM * i, mask=mk, other=0.0); u1 = tl.load(upd + DIM * i + 1, mask=mk, other=0.0)
     k0 = tl.load(gains + DIM * i, mask=mk, other=1.0); k1 = tl.load(gains + DIM * i + 1, mask=mk, other=1.0)
     s0 = tl.where(g0 > 0, 1.0, tl.where(g0 < 0, -1.0, 0.0)) == tl.where(u0 > 0, 1.0, tl.where(u0 < 0, -1.0, 0.0))
@@ -347,6 +348,10 @@ def _step_kernel_d(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum
         y2 = tl.load(y + DIM * i + 2, mask=mk, other=0.0)
         r2 = (y2 * w2 - tl.load(out + 4 * n + i, mask=mk, other=0.0)) / Z
         g2 = 4.0 * (exag * tl.load(att + DIM * i + 2, mask=mk, other=0.0) - r2)
+    q2 = y0 * y0 + y1 * y1
+    if DIM == 3:
+        q2 += y2 * y2
+    bulk = tl.minimum(tl.maximum((4.0 - tl.sqrt(q2 * far)) / 1.5, 0.0), 1.0)      # 1 in the bulk of the map, 0 far out; far = 0: 1
     if HAS_LMC:
         l0 = tl.load(gl + DIM * i, mask=mk, other=0.0); l1 = tl.load(gl + DIM * i + 1, mask=mk, other=0.0)
         if DIM == 3:
@@ -354,10 +359,7 @@ def _step_kernel_d(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum
         if COH:
             a = tl.load(assign + i, mask=mk, other=0)
             c = tl.load(cnt + a, mask=mk, other=1.0)
-            q2 = y0 * y0 + y1 * y1
-            if DIM == 3:
-                q2 += y2 * y2
-            mi = mix * tl.minimum(tl.maximum((4.0 - tl.sqrt(q2 * far)) / 1.5, 0.0), 1.0)      # far = 0: no fade
+            mi = mix * bulk
             l0 = (1.0 - mi) * l0 + mi * tl.load(gc + DIM * a, mask=mk, other=0.0) / c
             l1 = (1.0 - mi) * l1 + mi * tl.load(gc + DIM * a + 1, mask=mk, other=0.0) / c
             if DIM == 3:
@@ -371,9 +373,9 @@ def _step_kernel_d(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum
             g2 += tl.load(extra + DIM * i + 2, mask=mk, other=0.0)
     if HAS_CL:      # cluster-level term: per-cluster table, gathered by the point's label
         cb = tl.load(cl_lab + i, mask=mk, other=0)
-        g0 += tl.load(cl_tab + DIM * cb, mask=mk, other=0.0); g1 += tl.load(cl_tab + DIM * cb + 1, mask=mk, other=0.0)
+        g0 += bulk * tl.load(cl_tab + DIM * cb, mask=mk, other=0.0); g1 += bulk * tl.load(cl_tab + DIM * cb + 1, mask=mk, other=0.0)
         if DIM == 3:
-            g2 += tl.load(cl_tab + DIM * cb + 2, mask=mk, other=0.0)
+            g2 += bulk * tl.load(cl_tab + DIM * cb + 2, mask=mk, other=0.0)
     u0 = tl.load(upd + DIM * i, mask=mk, other=0.0); u1 = tl.load(upd + DIM * i + 1, mask=mk, other=0.0)
     k0 = tl.load(gains + DIM * i, mask=mk, other=1.0); k1 = tl.load(gains + DIM * i + 1, mask=mk, other=1.0)
     s0 = tl.where(g0 > 0, 1.0, tl.where(g0 < 0, -1.0, 0.0)) == tl.where(u0 > 0, 1.0, tl.where(u0 < 0, -1.0, 0.0))
