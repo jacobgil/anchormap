@@ -169,7 +169,8 @@ def _fit(X, p, info, _log):
             rot.append((af if kj >= 0.9 * len(cf) else emeans(cf, kj, seed=seed + 1000 * (j_ + 1))[1][af]).to(assign.dtype).contiguous())
         _log('groupings')
     p['_rot'] = rot
-    y = _loop(x, ei, ej, ew, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn10, p, info, _log)
+    edges = [ei, ej, ew]; del ei, ej, ew        # handed over: the loop frees the edge lists once its own form is built
+    y = _loop(x, edges, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn10, p, info, _log)
     _log('done')
     return y
 
@@ -325,8 +326,9 @@ def _teleport(x, y, assign, k, upd=None, frac=0.0, win=1):
     return int(bad.sum())
 
 
-def _loop(x, ei, ej, ew, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn_idx, p, info, _log):
+def _loop(x, edges, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn_idx, p, info, _log):
     dev = x.device
+    ei, ej, ew = edges; edges.clear()
     seed = int(p['random_state'])
     P = (ew / ew.sum()).contiguous()
     rowptr = torch.zeros(n + 1, dtype=torch.int64, device=dev)
@@ -352,6 +354,9 @@ def _loop(x, ei, ej, ew, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn
         assign = assign.clone(); cnt1 = cnt1.clone()
         groupings = [(a_, torch.bincount(a_, minlength=kc).float().clamp_min(1)) for a_ in [assign.clone()] + rot]
     pw = torch.zeros(n, device=dev).index_add_(0, ei, P).clamp_min(1e-12)
+    del ew
+    if not (p['rigid'] > 0 or p['snap_every']):
+        ei = ej = None      # only the rigid moves and the snap read the edge lists: 16 bytes per edge freed
     m = min(n, max(p['lmc_points'], n // 2)); L = p['lmc_landmarks']     # global-term sample: half the points, >= lmc_points
     lam = p['global_weight']; gmics = p['cluster_weight']
     xc = x.contiguous(); Gc = Ggeo.contiguous() if Ggeo is not None else None
@@ -530,7 +535,7 @@ def _loop(x, ei, ej, ew, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn
         if it >= total:
             break
         early = it < early_iters
-        if p.get('teleport', 0) and (it - early_iters) in p.get('teleport_at', (0,)):
+        if p.get('teleport', 0) and dim == 2 and (it - early_iters) in p.get('teleport_at', (0,)):
             info['teleported'] = info.get('teleported', 0) + _teleport(x, y, groupings[int(p['teleport_group']) % len(groupings)][0] if rot and p.get('teleport_group') is not None else assign, int(p['teleport']), upd, float(p.get('teleport_frac', 0)), int(p.get('teleport_win', 1)))
         if rot and not early and it % rot_every == 0:
             a_, c_ = groupings[(it // rot_every) % len(groupings)]; assign.copy_(a_); cnt1.copy_(c_)

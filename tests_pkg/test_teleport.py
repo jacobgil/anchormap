@@ -74,3 +74,16 @@ def test_symmetrisation_in_row_ranges_matches_one_sort():
     # symmetric: every edge has its reverse with the same weight
     key = one[0] * n + one[1]; rev = one[1] * n + one[0]
     assert torch.equal(key.sort().values, rev.sort().values)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+def test_three_dimensional_map_with_many_groups(device):
+    # enough points for the group move to be considered: it applies to 2-D maps only
+    if device == 'cuda':
+        torch = pytest.importorskip('torch')
+        if not torch.cuda.is_available():
+            pytest.skip('no CUDA device')
+    from anchormap import AnchorMap
+    X = np.random.default_rng(0).normal(size=(6000, 20)).astype(np.float32); X[:3000] += 4
+    Y = AnchorMap(device=device, n_components=3, n_jobs=2).fit_transform(X)
+    assert Y.shape == (6000, 3) and np.isfinite(Y).all()
