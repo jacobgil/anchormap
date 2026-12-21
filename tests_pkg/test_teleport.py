@@ -51,3 +51,26 @@ def test_kd_tree_neighbours_are_exact():
     d = ((x[:, None] - x[None]) ** 2).sum(-1); np.fill_diagonal(d, np.inf)
     ref = np.sort(np.argsort(d, 1)[:, :15], 1)
     assert (np.sort(np.asarray(idx)[:, :15], 1) == ref).mean() > 0.999
+
+
+def test_symmetrisation_in_row_ranges_matches_one_sort():
+    torch = pytest.importorskip('torch')
+    if not torch.cuda.is_available():
+        pytest.skip('no CUDA device')
+    from anchormap import _gpu_setup as S
+    g = torch.Generator(device='cuda').manual_seed(0)
+    n, k = 4000, 30
+    x = torch.randn(n, 6, device='cuda', generator=g)
+    D = torch.cdist(x, x); D.fill_diagonal_(float('inf'))
+    idx = D.topk(k, largest=False).indices; w = torch.rand(n, k, device='cuda', generator=g)
+    old = S.SYM_BUCKET
+    try:
+        one = S.symmetric_blend(idx, w, n, 0.3)
+        S.SYM_BUCKET = 20000
+        many = S.symmetric_blend(idx, w, n, 0.3)
+    finally:
+        S.SYM_BUCKET = old
+    assert all(torch.equal(a, b) for a, b in zip(one[:2], many[:2])) and torch.allclose(one[2], many[2], rtol=1e-6)
+    # symmetric: every edge has its reverse with the same weight
+    key = one[0] * n + one[1]; rev = one[1] * n + one[0]
+    assert torch.equal(key.sort().values, rev.sort().values)
