@@ -30,7 +30,7 @@ static inline float exp2f_(float x) {
 }
 
 struct Buf {
-    std::vector<float> D, xw, zx, zy, sx, sy, m, v, fx, fy, w, qs, rw; std::vector<int> nb;
+    std::vector<float> D, xw, zx, zy, sx, sy, m, v, fx, fy, w, qs, rw, rwT; std::vector<int> nb;
     Buf(int s, int d, int k) : D((size_t)s * s), xw((size_t)s * d), zx(s), zy(s), sx(s), sy(s), m(2 * s), v(s), fx(s), fy(s), w((size_t)s * k), qs(s), nb((size_t)s * k) {}
 };
 
@@ -60,6 +60,8 @@ static void window(const float* x, int d, float* y, const int64_t* id, int s, in
             b.D[(size_t)i * s + i] = INFINITY;
         }
     } else b.rw.assign((size_t)s * s, 1.f);
+    b.rwT.resize((size_t)s * s);
+    for (int i = 0; i < s; ++i) for (int j = 0; j < s; ++j) b.rwT[(size_t)i * s + j] = b.rw[(size_t)j * s + i];
     double flat = 0;
     std::vector<std::pair<float, int>> h(s);
     for (int i = 0; i < s; ++i) {
@@ -68,11 +70,24 @@ static void window(const float* x, int d, float* y, const int64_t* id, int s, in
         if (d0 < d) {                                       // the shortlist is ranked by the full distances
             std::nth_element(h.begin(), h.begin() + sl, h.end());
             const float* a = &b.xw[(size_t)i * d];
+            // Candidates in order of their partial distance; a candidate is dropped as soon as its running distance
+            // exceeds the k-th smallest full distance found so far (it cannot be among the k nearest).
+            std::sort(h.begin(), h.begin() + sl);
+            float best[64]; int nb_ = 0; float kth = INFINITY;
             for (int c = 0; c < sl; ++c) {
-                const float* q = &b.xw[(size_t)h[c].second * d]; float r = h[c].first;
-#pragma omp simd reduction(+ : r)
-                for (int t = d0; t < d; ++t) { const float u = a[t] - q[t]; r += u * u; }
+                const float* q = &b.xw[(size_t)h[c].second * d]; float r = h[c].first; int t = d0;
+                while (t < d && r <= kth) {
+                    const int e_ = std::min(d, t + 64); float r1 = 0;
+#pragma omp simd reduction(+ : r1)
+                    for (int u_ = t; u_ < e_; ++u_) { const float u = a[u_] - q[u_]; r1 += u * u; }
+                    r += r1; t = e_;
+                }
+                if (r > kth) { h[c].first = INFINITY; continue; }
                 h[c].first = r;
+                int p_ = nb_ < k ? nb_++ : k - 1;
+                while (p_ > 0 && best[p_ - 1] > r) { best[p_] = best[p_ - 1]; --p_; }
+                best[p_] = r;
+                if (nb_ == k) kth = best[k - 1];
             }
         }
         std::partial_sort(h.begin(), h.begin() + k, d0 < d ? h.begin() + sl : h.end());
@@ -116,17 +131,22 @@ static void window(const float* x, int d, float* y, const int64_t* id, int s, in
     const float e = nu - 1.0f;
     for (int t = 0; t < steps; ++t) {
         double Z = 0;
-        for (int i = 0; i < s; ++i) {
-            const float xi = b.zx[i], yi = b.zy[i]; float q = 0, gx = 0, gy = 0; const float* rw = &b.rw[(size_t)i * s];
+        float* const ax = b.fx.data(); float* const ay = b.fy.data(); float* const aq = b.qs.data();
+        const float* const zx = b.zx.data(); const float* const zy = b.zy.data();
+        for (int i = 0; i < s; ++i) ax[i] = ay[i] = aq[i] = 0;
+        for (int i = 1; i < s; ++i) {           // every pair once: the kernel is symmetric, the weights are not (rw, rwT)
+            const float xi = zx[i], yi = zy[i]; float q = 0, gx = 0, gy = 0;
+            const float* rw = &b.rw[(size_t)i * s]; const float* rt = &b.rwT[(size_t)i * s];
 #pragma omp simd reduction(+ : q, gx, gy)
-            for (int j = 0; j < s; ++j) {
-                const float dx = xi - b.zx[j], dy = yi - b.zy[j]; float r = dx * dx + dy * dy; r = r < 1e-12f ? 1e-12f : r;
-                const float p = exp2f_(e * log2f_(r)), qq = 1.0f / (1.0f + p * r), g = nu * p * qq * qq * rw[j];
+            for (int j = 0; j < i; ++j) {
+                const float dx = xi - zx[j], dy = yi - zy[j]; float r = dx * dx + dy * dy; r = r < 1e-12f ? 1e-12f : r;
+                const float p = exp2f_(e * log2f_(r)), qq = 1.0f / (1.0f + p * r), g0 = nu * p * qq * qq, g = g0 * rw[j], gt = g0 * rt[j];
                 q += qq; gx += g * dx; gy += g * dy;
+                aq[j] += qq; ax[j] -= gt * dx; ay[j] -= gt * dy;
             }
-            const float p0 = exp2f_(e * log2f_(1e-12f)); Z += q - 1.0f / (1.0f + p0 * 1e-12f);      // without the point itself
-            b.fx[i] = -rep_w * gx; b.fy[i] = -rep_w * gy;
+            aq[i] += q; ax[i] += gx; ay[i] += gy;
         }
+        for (int i = 0; i < s; ++i) { Z += aq[i]; ax[i] *= -rep_w; ay[i] *= -rep_w; }
         const float Zi = 1.0f / std::max((float)(Z / s), 1e-6f);
         for (int i = 0; i < s; ++i) { b.fx[i] = b.fx[i] * Zi + tether * (b.zx[i] - b.sx[i]); b.fy[i] = b.fy[i] * Zi + tether * (b.zy[i] - b.sy[i]); }
         for (int i = 0; i < s; ++i) for (int c = 0; c < k; ++c) {

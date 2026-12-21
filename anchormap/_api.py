@@ -39,7 +39,7 @@ class AnchorMap:
     Parameters (None = the preset's value)
     ----------
     preset : 'default' | 'global' | 'local'
-        'default': local neighbourhoods and the global layout together (global weight 15). 'global': stronger
+        'default': local neighbourhoods and the global layout together (global weight 12). 'global': stronger
         global structure for some local detail (global weight 21). 'local': plain t-SNE objective from the
         centres-first start layout (global terms off).
     device : 'auto' | 'cuda' | 'cpu'
@@ -52,11 +52,11 @@ class AnchorMap:
         Close neighbourhood (UMAP-style weights) mixed into the affinities.
     local_mix : float, default 0.5
         Share of the close-neighbourhood weights in the affinities.
-    early_iters, n_iter : int, default 25, 350
+    early_iters, n_iter : int, default 100, 350
         Early exaggeration iterations and main iterations.
     early_exaggeration : float, default 12
-    late_exaggeration : 'auto' or float, default 1
-        Attraction factor in the first half of the main phase ('auto': from the intrinsic dimension, 1 to 3).
+    late_exaggeration : 'auto' or float, default 1.1
+        Attraction factor in the main phase ('auto': from the intrinsic dimension, 1 to 3).
     global_weight : float
         Weight of the point-level global term (correlation of map and data distances to random landmarks). The
         global terms ramp in over the first 50 main iterations, then stay at full weight.

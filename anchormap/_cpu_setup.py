@@ -87,12 +87,23 @@ def _pca(x, dim, seed=0):
     return np.ascontiguousarray(vec * sgn * np.sqrt(np.maximum(val, 0)), dtype=np.float32)
 
 
+KD_MAX_DIM = 10      # exact kNN by k-d tree up to this many features
+
+
 def knn(x, k, seed=0, exact_max=60000, M=32, efc=100, efs=None, threads=1):
     """kNN (excluding self): exact FAISS flat search up to exact_max points, HNSW above."""
     import faiss
     faiss.omp_set_num_threads(int(threads))
     x = np.ascontiguousarray(x, dtype=np.float32)
     n, d = x.shape
+    if n <= exact_max and d <= KD_MAX_DIM and n > k + 1:
+        # few features: a k-d tree is exact and several times faster than the flat search (3 features: 10x)
+        from scipy.spatial import cKDTree
+        D, I = cKDTree(x, leafsize=24).query(x, k + 1, workers=int(threads))
+        self_mask = I == np.arange(n)[:, None]
+        keep = ~self_mask
+        keep[~self_mask.any(1), -1] = False
+        return I[keep].reshape(n, k).astype(np.int64), D[keep].reshape(n, k).astype(np.float32)
     if n <= exact_max:
         index = faiss.IndexFlatL2(d)
     else:

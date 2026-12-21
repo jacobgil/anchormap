@@ -101,12 +101,12 @@ kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
 | `n_components` | 2 | 2 or 3 |
 | `device` | `'auto'` | `'cuda'`, `'cpu'` or `'auto'` (GPU when PyTorch with CUDA and Triton is available) |
 | `perplexity`, `n_neighbors` | 30, 90 | neighbourhood scale and neighbours per point |
-| `global_weight` | 15 | strength of the anchors (21 in the `'global'` preset, 0 = off) |
+| `global_weight` | 12 | strength of the anchors (21 in the `'global'` preset, 0 = off) |
 | `global_fade` | 0 | optional fade of the anchors over the end of the run |
 | `global_target` | `'sheet'` | `'sheet'`, `'euclidean'`, `'geodesic'`, `'test'` or `'auto'` |
 | `cluster_weight` | 0.5 | cluster-level anchors (0 = off) |
 | `rigid`, `heads` | 0, 0 | optional rigid cluster moves and MiCS heads (heads are GPU only) |
-| `n_iter`, `early_iters` | 350, 25 | main and early-exaggeration iterations |
+| `n_iter`, `early_iters` | 350, 100 | main and early-exaggeration iterations |
 | `random_state` | 0 | the CPU engine is deterministic for a given seed and thread count |
 
 ## Platforms

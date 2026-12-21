@@ -19,7 +19,7 @@ def test_default_schedule_matches_benchmark():
     assert schedule(50, 750) == ((0.0, 0.0), (0.0615, 0.0), (0.125, 1.0), (1.0, 1.0))
     assert schedule(50, 750, 0.2) == ((0.0, 0.0), (0.0615, 0.0), (0.125, 1.0), (0.8, 1.0), (1.0, 0.0))
     p = internal(AnchorMap().resolved_params(), 'gpu')
-    assert p['schedule'] == schedule(25, 350) and p['global_weight'] == 15.0 and p['late_exaggeration'] == 1.0
+    assert p['schedule'] == schedule(100, 350) and p['global_weight'] == 12.0 and p['late_exaggeration'] == 1.1
     with pytest.raises(ValueError):
         schedule(50, 750, 0.9)
 

@@ -5,7 +5,7 @@ import numpy as np
 PRESETS = {
     # Local neighbourhoods and the global layout together: the global terms (straight-line data distances) ramp in
     # after early exaggeration and then stay on. Benchmark default.
-    'default': dict(global_weight=15.0, global_fade=0.0, global_target='sheet', cluster_weight=0.5, rigid=0.0,
+    'default': dict(global_weight=12.0, global_fade=0.0, global_target='sheet', cluster_weight=0.5, rigid=0.0,
                     heads=0.0, snap_threshold=0.0),
     # Stronger global structure (distance correlation, DEMaP) for some local detail.
     'global': dict(global_weight=21.0, global_fade=0.0, global_target='sheet', cluster_weight=0.5, rigid=0.0,
@@ -15,8 +15,8 @@ PRESETS = {
                   heads=0.0, snap_threshold=0.0, early_iters=50, n_iter=750, polish=False),
 }
 
-PUBLIC_DEFAULTS = dict(perplexity=30.0, n_neighbors=90, local_neighbors=15, local_mix=0.5, early_iters=25,
-                       n_iter=350, early_exaggeration=12.0, late_exaggeration=1.0, n_centers=1024, pca_dim=256,
+PUBLIC_DEFAULTS = dict(perplexity=30.0, n_neighbors=90, local_neighbors=15, local_mix=0.5, early_iters=100,
+                       n_iter=350, early_exaggeration=12.0, late_exaggeration=1.1, n_centers=1024, pca_dim=256,
                        denoise=False, polish=True)
 
 GLOBAL_TARGETS = ('sheet', 'test', 'auto', 'euclidean', 'geodesic')
@@ -68,10 +68,10 @@ def internal(pub, engine):
         local_neighbors=int(pub['local_neighbors']), local_mix=float(pub['local_mix']), aff_geo=0.0, aff_top=30,
         pca_dim=int(pub['pca_dim']), n_centers=int(pub['n_centers']), init_scale=10.0, init_neighbours=16,
         early_iters=int(pub['early_iters']), n_iter=int(pub['n_iter']), early_exaggeration=float(pub['early_exaggeration']),
-        late_exaggeration=pub['late_exaggeration'], late_until=0.5, lr_div=3.0,
+        late_exaggeration=pub['late_exaggeration'], late_until=1.0, lr_div=3.0,
         global_weight=float(pub['global_weight']), global_target=gt, geo_id=(8.0, 16.0), geo_k=10,
         schedule=schedule(int(pub['early_iters']), int(pub['n_iter']), pub['global_fade']),
-        test_iters=250, test_eps=0.01, lmc_landmarks=64, coherent_mix=0.8,
+        test_iters=250, test_eps=0.01, lmc_landmarks=64, coherent_mix=0.7,
         cluster_weight=float(pub['cluster_weight']), rigid=float(pub['rigid']), rigid_every=25, rigid_until=0.6,
         rigid_seam=1.5, pool_size=16, pool_kmin=8, pool_kmax=256,
         denoise=pub['denoise'], snap_threshold=snap, snap_every=50 if snap > 0 else 0,
@@ -97,6 +97,9 @@ def internal(pub, engine):
         # Points far outside the bulk of the map follow their own pull: the group and cluster parts fade out between 2.5 and 4 times
         # the map's root-mean-square radius (constants in the engines). Without this a few points can drift far away.
         p.update(far_own=1)
+        # A group placed away from its data neighbours moves there once, 2/7 into the main phase: a group of the coarsest
+        # grouping fewer than half of whose 10 nearest groups in the data are among its 30 nearest on the map.
+        p.update(teleport=10, teleport_frac=0.5, teleport_win=3, teleport_group=1, teleport_at=(int(round(p['n_iter'] * 2 / 7)),))
         if engine != 'cpu':
             p['aff_top'] = 0
         if gt == 'sheet':

@@ -22,6 +22,37 @@ def fit_cpu(X, p, threads=None, log=None):
     return Y, run.info
 
 
+def teleport(x, y, assign, k, upd=None, frac=0.0, win=1):
+    """CPU version of _gpu._teleport: groups placed away from their data neighbours move as a whole (in place).
+    Returns the number of groups moved."""
+    from scipy.sparse import csr_matrix
+    a = np.asarray(assign, np.int64); n = len(a); G = int(a.max()) + 1
+    if G < max(2 * k, win * k) + 2:
+        return 0
+    cnt = np.maximum(np.bincount(a, minlength=G), 1).astype(np.float64)
+    M = csr_matrix((np.ones(n, np.float32), (a, np.arange(n))), shape=(G, n))
+    cx = (M @ x) / cnt[:, None]; cy = (M @ y) / cnt[:, None]
+
+    def dist(c):
+        q = (c * c).sum(1); D = np.maximum(q[:, None] + q[None] - 2 * (c @ c.T), 0); np.fill_diagonal(D, np.inf); return D
+    dx, dy = dist(cx.astype(np.float64)), dist(cy.astype(np.float64))
+    nx = np.argpartition(dx, k, 1)[:, :k]; ny = np.argpartition(dy, win * k if frac > 0 else k, 1)[:, :win * k if frac > 0 else k]
+    inmap = np.zeros((G, G), bool); np.put_along_axis(inmap, ny, True, 1)
+    hits = np.take_along_axis(inmap, nx, 1)
+    hit = hits.mean(1) >= frac if frac > 0 else hits.any(1)
+    bad = ~hit & (cnt >= 5)
+    if not bad.any():
+        return 0
+    tgt = cy[nx].mean(1)
+    r = np.bincount(a, weights=((y - cy[a]) ** 2).sum(1), minlength=G) / cnt
+    away = tgt - cy.mean(0); away /= np.maximum(np.linalg.norm(away, axis=1, keepdims=True), 1e-12)
+    shift = np.where(bad[:, None], tgt + away * np.sqrt(r)[:, None] * 2 - cy, 0.0)
+    y += shift[a].astype(y.dtype)
+    if upd is not None:
+        upd[bad[a]] = 0
+    return int(bad.sum())
+
+
 class _CPURun:
     def __init__(self, p, threads, log):
         self.p = p
@@ -272,6 +303,7 @@ class _CPURun:
 
             def gload(st):
                 y[:] = st[0]; upd[:] = st[1]; gains[:] = st[2]; nl.load_state(st[3])
+        tp_its = [early_iters + int(t_) for t_ in p.get('teleport_at', ())] if p.get('teleport', 0) and y.shape[1] == 2 else []
         while True:
             if gtest and gphase < 2:
                 if gphase == 0 and it == early_iters and gsnap is None:
@@ -292,6 +324,10 @@ class _CPURun:
             early = it < early_iters
             if restart and it == early_iters:
                 upd[:] = 0; gains[:] = 1
+            if tp_its and it in tp_its:
+                a_tp = self._rot[int(p['teleport_group']) % len(self._rot)][0] if self._rot and p.get('teleport_group') is not None else assign
+                self.info['teleported'] = self.info.get('teleported', 0) + teleport(
+                    x, y, a_tp, int(p['teleport']), upd, float(p.get('teleport_frac', 0)), int(p.get('teleport_win', 1)))
             if snap_every and not early and it % snap_every == 0:
                 nl.snap(y, upd, gains, pw, p['snap_threshold'])
             if pool and p['rigid'] > 0 and not early and it < p['rigid_until'] * total and it % rigid_every == 0:
@@ -299,6 +335,8 @@ class _CPURun:
             nxt = min(total, (it // seg + 1) * seg)
             if it < early_iters < nxt:
                 nxt = early_iters
+            for t_ in tp_its:
+                if it < t_ < nxt: nxt = t_
             if gtest and gphase < 2 and it < early_iters + gT < nxt:
                 nxt = early_iters + gT
             if csched:

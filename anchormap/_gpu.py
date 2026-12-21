@@ -293,6 +293,38 @@ def _rigid_step(y, item, ei, ej, P, rigid, seam_thr):
     return y + delta[lab]
 
 
+def _teleport(x, y, assign, k, upd=None, frac=0.0, win=1):
+    """Groups placed away from their data neighbours move as a whole: a group with fewer than frac of its k nearest
+    groups in the data among its win * k nearest groups on the map (frac 0: none among its k nearest) goes to the mean map
+    position of its k data neighbours, beside them (offset by twice its own radius away from the map centre). Moved points
+    lose their momentum. Returns the number of groups moved."""
+    a = assign.long(); G = int(a.max()) + 1; cnt = torch.bincount(a, minlength=G).clamp_min(1).to(y.dtype)
+    if G < 2 * k + 2:
+        return 0
+    cx = torch.zeros(G, x.shape[1], device=x.device, dtype=torch.float32).index_add_(0, a, x.float()) / cnt[:, None]
+    cy = torch.zeros(G, 2, device=y.device, dtype=y.dtype).index_add_(0, a, y) / cnt[:, None]
+    dx = torch.cdist(cx, cx); dy = torch.cdist(cy, cy); dx.fill_diagonal_(float('inf')); dy.fill_diagonal_(float('inf'))
+    nx = dx.topk(k, largest=False).indices; ny = dy.topk(k, largest=False).indices
+    if frac > 0:        # misplaced: fewer than frac of the k data neighbours are among the win * k nearest groups on the map
+        if G < win * k + 2:
+            return 0
+        ny = dy.topk(win * k, largest=False).indices
+        hit = (nx[:, :, None] == ny[:, None, :]).any(2).float().mean(1) >= frac
+    else:
+        hit = (nx[:, :, None] == ny[:, None, :]).any(2).any(1)
+    bad = (~hit) & (cnt >= 5)
+    if not bool(bad.any()):
+        return 0
+    tgt = cy[nx].mean(1)                                                         # [G, 2] where the data neighbours are
+    r = torch.zeros(G, device=y.device, dtype=y.dtype).index_add_(0, a, (y - cy[a]).pow(2).sum(1)) / cnt
+    away = tgt - cy.mean(0); away = away / away.norm(dim=1, keepdim=True).clamp_min(1e-12)
+    shift = torch.where(bad[:, None], tgt + away * r.sqrt()[:, None] * 2 - cy, torch.zeros_like(cy))
+    y.add_(shift[a])
+    if upd is not None:
+        upd.mul_((~bad[a])[:, None].to(upd.dtype))        # moved points start without momentum
+    return int(bad.sum())
+
+
 def _loop(x, ei, ej, ew, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn_idx, p, info, _log):
     dev = x.device
     seed = int(p['random_state'])
@@ -498,6 +530,8 @@ def _loop(x, ei, ej, ew, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn
         if it >= total:
             break
         early = it < early_iters
+        if p.get('teleport', 0) and (it - early_iters) in p.get('teleport_at', (0,)):
+            info['teleported'] = info.get('teleported', 0) + _teleport(x, y, groupings[int(p['teleport_group']) % len(groupings)][0] if rot and p.get('teleport_group') is not None else assign, int(p['teleport']), upd, float(p.get('teleport_frac', 0)), int(p.get('teleport_win', 1)))
         if rot and not early and it % rot_every == 0:
             a_, c_ = groupings[(it // rot_every) % len(groupings)]; assign.copy_(a_); cnt1.copy_(c_)
         if use_graph:
