@@ -106,7 +106,7 @@ kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
 | `global_target` | `'sheet'` | `'sheet'`, `'euclidean'`, `'geodesic'`, `'test'` or `'auto'` |
 | `cluster_weight` | 0.5 | cluster-level anchors (0 = off) |
 | `rigid`, `heads` | 0, 0 | optional rigid cluster moves and MiCS heads (heads are GPU only) |
-| `n_iter`, `early_iters` | 350, 100 | main and early-exaggeration iterations |
+| `n_iter`, `early_iters` | 350, 25 | main and early-exaggeration iterations |
 | `random_state` | 0 | the CPU engine is deterministic for a given seed and thread count |
 
 ## Platforms

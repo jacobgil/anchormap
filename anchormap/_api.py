@@ -52,7 +52,7 @@ class AnchorMap:
         Close neighbourhood (UMAP-style weights) mixed into the affinities.
     local_mix : float, default 0.5
         Share of the close-neighbourhood weights in the affinities.
-    early_iters, n_iter : int, default 100, 350
+    early_iters, n_iter : int, default 25, 350
         Early exaggeration iterations and main iterations.
     early_exaggeration : float, default 12
     late_exaggeration : 'auto' or float, default 1.1

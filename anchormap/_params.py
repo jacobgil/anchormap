@@ -15,7 +15,7 @@ PRESETS = {
                   heads=0.0, snap_threshold=0.0, early_iters=50, n_iter=750, polish=False),
 }
 
-PUBLIC_DEFAULTS = dict(perplexity=30.0, n_neighbors=90, local_neighbors=15, local_mix=0.5, early_iters=100,
+PUBLIC_DEFAULTS = dict(perplexity=30.0, n_neighbors=90, local_neighbors=15, local_mix=0.5, early_iters=25,
                        n_iter=350, early_exaggeration=12.0, late_exaggeration=1.1, n_centers=1024, pca_dim=256,
                        denoise=False, polish=True)
 
