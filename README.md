@@ -71,7 +71,7 @@ Speed, warm (the second fit in a process), median over 10 datasets of 1,440 to 1
 (RTX 5070 Ti; cuML UMAP 0.34 s, cuML t-SNE 0.61 s) and 2.3 s on 4 CPU threads (NCVis+ 1.9 s, UMAP 12 s and openTSNE
 38 s on 6 threads). MNIST (70,000 points): 0.76 s on the GPU, 8.3 s on the CPU.
 
-The [project page](https://jacobgil.github.io/anchormap/) has the full tables and an 18-dataset gallery.
+The [project page](https://jacobgil.github.io/anchormap/) has the full tables and a 17-dataset gallery.
 
 ## How it works
 
