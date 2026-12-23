@@ -265,6 +265,20 @@ EXT_OPENML = {  # key: (OpenML name, cap)
     'svhn20k': ('SVHN', 20000), 'devanagari30k': ('Devnagari-Script', 30000), 'dilbert': ('dilbert', None),
     'christine': ('christine', None), 'qsar': ('qsar-biodeg', None), 'cardio': ('cardiotocography', None),
     'wdbc': ('wdbc', None), 'ionosphere': ('ionosphere', None),
+    # further OpenML sets of the 180-dataset benchmark
+    'nx_mfourier': ('mfeat-fourier', None), 'nx_mkarhunen': ('mfeat-karhunen', None), 'nx_mzernike': ('mfeat-zernike', None),
+    'nx_mfactors': ('mfeat-factors', None), 'nx_vowel': ('vowel', None), 'nx_scene': ('scene', None), 'nx_wilt': ('wilt', None),
+    'nx_phishing': ('PhishingWebsites', None), 'nx_gesture': ('GesturePhaseSegmentationProcessed', None),
+    'nx_jannis': ('jannis', 30000), 'nx_helena': ('helena', 30000), 'nx_volkert': ('volkert', 30000), 'nx_fabert': ('fabert', None),
+    'nx_jasmine': ('jasmine', None), 'nx_sylvine': ('sylvine', None), 'nx_gisette': ('gisette', None),
+    'nx_hiva': ('hiva_agnostic', None), 'nx_ada': ('ada_agnostic', None), 'nx_sylva': ('sylva_agnostic', None),
+    'nx_nomao': ('nomao', 30000), 'nx_pol': ('pol', None), 'nx_house16h': ('house_16H', None), 'nx_kin8nm': ('kin8nm', None),
+    'nx_cpuact': ('cpu_act', None), 'nx_wind': ('wind', None), 'nx_elevators': ('elevators', None), 'nx_ailerons': ('ailerons', None),
+    'nx_bank32nh': ('bank32nh', None), 'nx_puma32h': ('puma32H', None), 'nx_collins': ('collins', None),
+    'nx_walking': ('walking-activity', 30000), 'nx_numerai': ('numerai28.6', 30000), 'nx_higgs': ('higgs', 30000),
+    'nx_australian': ('Australian', None), 'nx_churn': ('churn', None), 'nx_robert': ('robert', None),
+    'nx_guillermo': ('guillermo', None), 'nx_riccardo': ('riccardo', None), 'nx_cifar10s': ('CIFAR_10_small', None),
+    'nx_stl10': ('STL-10', 13000),
 }
 
 
@@ -407,6 +421,13 @@ def load(name):
     if os.path.exists(cache):
         z = np.load(cache)
         return z['X'], (z['y'] if 'y' in z else None)
-    X, y = LOADERS[name]()
+    if name.startswith('d2_'):   # loaders in bench/data_d2.py, imported only here
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('bench_data_d2', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data_d2.py'))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        X, y = mod.load_raw(name)
+    else:
+        X, y = LOADERS[name]()
     np.savez(cache, X=X, **({'y': y} if y is not None else {}))
     return X, y

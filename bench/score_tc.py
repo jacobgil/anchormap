@@ -2,7 +2,7 @@
 as bench/score_final.py (two subsamples, averaged, when n > 10k). Reads <runs>/<data>_<method>.npy, appends to
 <runs>/tc_scores.csv (data, method, trust, cont); rows already there are skipped.
 
-    python bench/score_tc.py METHOD [METHOD ...]        (or TC_METHODS="m1 m2"; datasets: bench/datasets71.txt)
+    python bench/score_tc.py METHOD [METHOD ...]        (or TC_METHODS="m1 m2"; datasets: bench/datasets180.txt)
     BENCH_RUNS=/path/to/runs  sets the folder of maps and scores (default: runs/ next to bench/).
 """
 import os, sys
@@ -15,7 +15,7 @@ METHODS = sys.argv[1:] or os.environ.get('TC_METHODS', '').split()
 if not METHODS:
     sys.exit(__doc__)
 OUT = os.path.join(RUNS, 'tc_scores.csv')
-DATA = open(os.path.join(HERE, 'datasets71.txt')).read().split()
+DATA = open(os.path.join(HERE, 'datasets180.txt')).read().split()
 done = set(map(tuple, pd.read_csv(OUT)[['data', 'method']].values)) if os.path.exists(OUT) else set()
 if not os.path.exists(OUT):
     open(OUT, 'w').write('data,method,trust,cont\n')

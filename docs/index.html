@@ -233,6 +233,7 @@ svg text{paint-order:stroke;stroke:var(--land);stroke-width:4px;fill:var(--ink);
 <section class="band" id="install"><div class="wrap two">
  <div>
   <h2 style="margin-bottom:16px">Install</h2>
+  <p class="note" style="margin:-8px 0 12px">PyPI has version 0.2.0. The benchmark, timings and settings on this page are from the development version that follows it, which is not on PyPI yet.</p>
 <pre>pip install anchormap          # or: uv add anchormap
 pip install "anchormap[gpu]"   # + PyTorch for the GPU engine
 
@@ -697,7 +698,7 @@ getJ('results.json').then(R => {
     s += `<text x="${W - Rm}" y="${H - 6}" text-anchor="end">Local structure (LCMC)</text><text x="${L + 6}" y="${T + 12}" text-anchor="start">Global structure (distance Spearman)</text>`;
     ms.forEach((m, i) => { const me = m.startsWith('AnchorMap'), cx = X(Math.max(x0, xs[i])), cy = Y(Math.max(y0, ys[i]));
       s += `<circle cx="${cx}" cy="${cy}" r="${me ? 7 : 5}" fill="${me ? 'var(--route)' : 'var(--muted)'}"/>`;
-      const OFF = {AnchorMap: [-14, -3, 'end'], tsne: [-10, 18, 'end'], localmap: [-8, 18, 'end'], torchdr_umap: [8, -9, 'start'], umap: [-8, 18, 'end'],
+      const OFF = {AnchorMap: [-14, -3, 'end'], tsne: [-10, 18, 'end'], localmap: [9, 1, 'start'], torchdr_umap: [8, -9, 'start'], umap: [-8, 18, 'end'],
         cuml_umap: [9, 5, 'start'], cuml_tsne: [9, 5, 'start'], dreams: [10, 17, 'start'], ncvisplus: [-10, 18, 'end'], 'NCVis+': [-10, 18, 'end']}, o = OFF[m] || [10, -8, 'start'];
       if (W > 520 || me || ['tsne', 'umap', 'pca', 'dreams', 'ncvisplus', 'NCVis+'].includes(m))
         s += `<text x="${cx + o[0]}" y="${cy + o[1]}" text-anchor="${o[2]}"${me ? ' style="font-weight:800;font-size:16px"' : ''}>${esc(NAMES[m] || m)}</text>`; });

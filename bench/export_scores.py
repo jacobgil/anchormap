@@ -10,9 +10,9 @@ import pandas as pd
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNS = os.environ.get('BENCH_RUNS') or os.path.join(os.path.dirname(HERE), 'runs')
 OURS = os.environ.get('OURS', 'anchormap')
-BASE = ['ncvisplus', 'meridian', 'tsne', 'dreams', 'umap', 'pacmap', 'trimap', 'pca', 'umato', 'phate', 'localmap',
+BASE = ['ncvisplus', 'tsne', 'dreams', 'umap', 'pacmap', 'trimap', 'pca', 'umato', 'phate', 'localmap',
         'torchdr_umap', 'cuml_umap', 'cuml_tsne']
-ds = open(os.path.join(HERE, 'datasets71.txt')).read().split()
+ds = open(os.path.join(HERE, 'datasets180.txt')).read().split()
 f = pd.read_csv(os.path.join(RUNS, 'final_scores.csv')).drop_duplicates(['data', 'method'], keep='last').drop(columns=['trust'])
 t = pd.read_csv(os.path.join(RUNS, 'tc_scores.csv')).drop_duplicates(['data', 'method'], keep='last')
 d = f.merge(t, on=['data', 'method'], how='left')
