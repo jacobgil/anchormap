@@ -19,7 +19,7 @@ def test_default_schedule_matches_benchmark():
     assert schedule(50, 750) == ((0.0, 0.0), (0.0615, 0.0), (0.125, 1.0), (1.0, 1.0))
     assert schedule(50, 750, 0.2) == ((0.0, 0.0), (0.0615, 0.0), (0.125, 1.0), (0.8, 1.0), (1.0, 0.0))
     p = internal(AnchorMap().resolved_params(), 'gpu')
-    assert p['schedule'] == schedule(50, 750) and p['global_weight'] == 6.0 and p['late_exaggeration'] == 1.0
+    assert p['schedule'] == schedule(25, 350) and p['global_weight'] == 12.0 and p['late_exaggeration'] == 1.1
     with pytest.raises(ValueError):
         schedule(50, 750, 0.9)
 
@@ -28,7 +28,11 @@ def test_presets_and_overrides():
     m = AnchorMap(preset='global', global_weight=3.0)
     r = m.resolved_params()
     assert r['global_weight'] == 3.0 and r['global_fade'] == PRESETS['global']['global_fade']
-    assert AnchorMap().resolved_params()['global_target'] == 'euclidean'
+    assert AnchorMap().resolved_params()['global_target'] == 'sheet'
+    for engine in ('cpu', 'gpu'):
+        local = internal(AnchorMap(preset='local').resolved_params(), engine)
+        assert (local['early_iters'], local['n_iter'], local['global_target']) == (50, 750, 'euclidean')
+        assert not {'polish', 'ph_reset', 'momentum', 'rot_sizes'} & set(local)
     with pytest.raises(ValueError):
         AnchorMap(preset='nope').resolved_params()
     with pytest.raises(ValueError):
@@ -154,3 +158,28 @@ def test_knn_hnsw_duplicates_no_missing_ids():
     d_true = np.sqrt(((x[:, None, :] - x[I]) ** 2).sum(-1))
     assert np.allclose(D, d_true, atol=1e-2)       # faiss L2 via norms: duplicates get ~4e-3
 
+
+
+def test_duplicates_share_a_position_and_polish_is_optional():
+    X = np.random.default_rng(0).normal(size=(300, 8)).astype(np.float32)
+    X = np.concatenate([X, X[:40]])
+    for polish in (True, False):
+        Y = AnchorMap(device='cpu', polish=polish).fit_transform(X)
+        assert Y.shape == (340, 2) and np.isfinite(Y).all() and np.array_equal(Y[:40], Y[300:])
+
+
+def test_denoise_option():
+    r = np.random.default_rng(0)
+    X = r.normal(0, 3, (200, 6)) @ np.linalg.qr(r.normal(size=(1000, 6)))[0].T + r.normal(0, 0.3, (200, 1000))
+    m = AnchorMap(device='cpu', denoise=True).fit(X)
+    assert m.info_['noise_rank'] == 6
+    assert AnchorMap(device='cpu').fit(X).info_.get('noise_rank') is None
+    with pytest.raises(ValueError):
+        AnchorMap(device='cpu', denoise='yes').fit(X)
+
+
+def test_large_inputs_keep_fewer_neighbours():
+    from anchormap._params import fit_to_n
+    p = internal(AnchorMap().resolved_params(), 'gpu')
+    assert p['aff_top'] == 0 and fit_to_n(p, 400_000)['aff_top'] == 0 and fit_to_n(p, 400_001)['aff_top'] == 45
+    assert fit_to_n(internal(AnchorMap().resolved_params(), 'cpu'), 10**6)['aff_top'] == 30

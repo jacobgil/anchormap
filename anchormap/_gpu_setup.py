@@ -59,7 +59,7 @@ def _knn_fp16(x, k, chunk=4096, extra=16):
     """Candidates from one fp16 tensor-core GEMM per chunk (same 10-bit mantissa as TF32) on centred data scaled to
     unit max norm, ranked by x_i.x_j - |x_j|^2 / 2 (the row term does not change the order); the k + extra best are
     re-ranked with exact fp32 squared differences in a Triton kernel (no gathered [m, kc, D] temporaries).
-    MNIST 70k x 784: 0.68 -> 0.21 s, CIFAR-10 3.5x, identical neighbour sets up to ties (runs/gpu_opt/knn2.py).
+    MNIST 70k x 784: 0.68 -> 0.21 s, CIFAR-10 3.5x, identical neighbour sets up to ties.
     None when fp16 would lose precision (one point's norm >> the typical norm) or Triton is missing."""
     from anchormap._gpu_kernels import HAVE_TRITON
     if not HAVE_TRITON:
@@ -123,17 +123,21 @@ def knn_ivf(x, k, nlist=None, nprobe=8, seed=0, block=8192):
 
 def knn_refine(x, idx, dist, rounds=2, chunk=8192, fan=16):
     """NN-descent rounds on the GPU: each point checks the ``fan`` nearest neighbours of its ``fan`` nearest
-    neighbours (k + fan^2 candidates; fan = k is full neighbour-of-neighbour search, k + k^2 candidates)."""
+    neighbours (k + fan^2 candidates; fan = k is full neighbour-of-neighbour search, k + k^2 candidates).
+    From the second round on the results are written into the input tensors (two copies of the graph in memory, not
+    three): idx and dist must not be used by the caller afterwards."""
     n, k = idx.shape
     f = min(fan, k) if fan else k
     m = k + f * f
     chunk = max(16, min(chunk, int(2.5e8 / (m * x.shape[1]))))
+    spare = None
     for _ in range(rounds):
-        new_i = torch.empty_like(idx); new_d = torch.empty_like(dist)
+        new_i, new_d = spare if spare is not None else (torch.empty_like(idx), torch.empty_like(dist))
         for s in range(0, n, chunk):
             e = min(n, s + chunk)
             cand = torch.cat([idx[s:e], idx[idx[s:e, :f]][:, :, :f].reshape(e - s, -1)], 1)   # [c, k + f*f]
-            d = ((x[s:e, None, :] - x[cand]) ** 2).sum(2).clamp_min(0).sqrt()
+            t = x[cand]; t.sub_(x[s:e, None, :]); t.square_()      # one temporary instead of three (same values)
+            d = t.sum(2).clamp_min(0).sqrt(); del t
             d[cand == torch.arange(s, e, device=x.device)[:, None]] = float('inf')
             # Remove duplicates: sort candidates, mask repeats.
             cs, order = cand.sort(1)
@@ -141,6 +145,7 @@ def knn_refine(x, idx, dist, rounds=2, chunk=8192, fan=16):
             ds[:, 1:][cs[:, 1:] == cs[:, :-1]] = float('inf')
             v, j = ds.topk(k, largest=False)
             new_i[s:e] = cs.gather(1, j); new_d[s:e] = v
+        spare = (idx, dist)                 # read this round, free to be overwritten in the next
         idx, dist = new_i, new_d
     return idx, dist
 
@@ -207,26 +212,49 @@ def _symmetric_edges_sort(idx, w, n, mode, keep_all=False):
     return uk // n, uk % n, val[keep]
 
 
+SYM_BUCKET = 1 << 23      # edges per sort in symmetric_blend (larger inputs are sorted in row ranges)
+
+
 def symmetric_blend(idx, w, n, b):
     """p_ij = (1 - b) (w_ij + w_ji) / 2 + b sqrt(w_ij w_ji) over the union of kNN edges, edges below 1e-3 x the
-    mean dropped: the two _symmetric_edges_sort calls ('mean', 'geo') with one sort. Returns (ei, ej, ew)."""
+    mean dropped: the two _symmetric_edges_sort calls ('mean', 'geo') with one sort. Returns (ei, ej, ew).
+
+    The keys i * n + j of both directions are sorted and reduced in ranges of rows i (about SYM_BUCKET edges each):
+    the ranges hold disjoint keys, so the result is that of one global sort at a fraction of its memory."""
     dev = idx.device
     k = idx.shape[1]
-    rows = torch.arange(n, device=dev).repeat_interleave(k)
-    key = torch.cat([rows * n + idx.reshape(-1), idx.reshape(-1) * n + rows])
-    del rows
-    key, order = key.sort()
+    E = n * k
+    flat = idx.reshape(-1)
     v = w.reshape(-1).float()
-    vv = v[order % v.numel()]
-    del order
-    flag = torch.ones(key.numel(), dtype=torch.bool, device=dev)
-    flag[1:] = key[1:] != key[:-1]
-    seg = (flag.cumsum(0, dtype=torch.int32) - 1)
-    uk = key[flag]
-    del key, flag
-    ssum = torch.zeros(uk.numel(), device=dev).index_add_(0, seg, vv)
-    sq = torch.zeros(uk.numel(), device=dev).index_add_(0, seg, vv * vv)
-    del seg, vv
+    P = max(1, -(-2 * E // SYM_BUCKET))
+    rows_per = -(-n // P)
+    UK, SS, SQ = [], [], []
+    for a in range(0, n, rows_per):
+        z = min(n, a + rows_per)
+        # edges out of rows [a, z) (a slice) and edges into them (their positions in the flat list)
+        fwd = torch.arange(a, z, device=dev).repeat_interleave(k) * n + flat[a * k:z * k]
+        if P == 1:
+            pos = torch.arange(E, device=dev)
+        else:
+            pos = ((flat >= a) & (flat < z)).nonzero().squeeze(1)
+        key = torch.cat([fwd, flat[pos] * n + torch.div(pos, k, rounding_mode='floor')])
+        src = torch.cat([torch.arange(a * k, z * k, device=dev), pos])
+        del fwd, pos
+        key, order = key.sort()
+        vv = v[src[order]]
+        del order, src
+        flag = torch.ones(key.numel(), dtype=torch.bool, device=dev)
+        flag[1:] = key[1:] != key[:-1]
+        seg = (flag.cumsum(0, dtype=torch.int32) - 1)
+        uk = key[flag]
+        del key, flag
+        SS.append(torch.zeros(uk.numel(), device=dev).index_add_(0, seg, vv))
+        SQ.append(torch.zeros(uk.numel(), device=dev).index_add_(0, seg, vv * vv))
+        UK.append(uk)
+        del seg, vv, uk
+    uk = torch.cat(UK); del UK
+    ssum = torch.cat(SS); del SS
+    sq = torch.cat(SQ); del SQ
     val = (1 - b) * (ssum * 0.5) + b * ((ssum * ssum - sq) / 2).clamp_min(0).sqrt()
     del ssum, sq
     keep = val > 1e-3 * float(val.mean())
@@ -321,8 +349,13 @@ def _centre_geodesic(c, geo_k=10):
     G[r_, nbr] = dcc[r_, nbr]
     G = torch.minimum(G, G.T)                                   # undirected kNN graph
     G.fill_diagonal_(0)
-    for v in range(k_):
-        G = torch.minimum(G, G[:, v:v + 1] + G[v:v + 1, :])
+    from anchormap._gpu_kernels import HAVE_TRITON
+    if G.is_cuda and HAVE_TRITON:
+        from anchormap._gpu_paths import floyd_warshall
+        G = floyd_warshall(G)
+    else:
+        for v in range(k_):
+            G = torch.minimum(G, G[:, v:v + 1] + G[v:v + 1, :])
     bad = ~torch.isfinite(G)
     off = ~bad & (dcc > 0)
     ratio = torch.quantile(G[off] / dcc[off], 0.5) if bool(off.any()) else torch.tensor(1.0, device=c.device, dtype=G.dtype)

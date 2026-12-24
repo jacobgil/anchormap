@@ -173,7 +173,7 @@ def _apply_lut(B, lut, lo, inv):
 
 
 def lmc_grad(y, x, pts, lm, assign, G, geo_w, kc, coherent, bufs=None, rank=None, adapt=False, rw=None,
-             return_ab=False, lut=None, cache=None, fresh=True):
+             return_ab=False, lut=None, cache=None, fresh=True, geo_assign=None):
     """Returns (g_l [n, 2] point gradient of 1 - corr, gc [kc, 2] its per-centre sums or None).
     rank: data-side target as per-row ranks (each sampled point's ranking of the L landmarks), as in the owner's
     parametric MiCS+LMC: 'row' = ranks of the (geodesic-gated) Euclidean distances; 'row_cc' = mean of the ranks
@@ -203,7 +203,8 @@ def lmc_grad(y, x, pts, lm, assign, G, geo_w, kc, coherent, bufs=None, rank=None
     grid = (triton.cdiv(m, BM),)
     has_geo = G is not None and geo_w > 0
     inline = rank == 'global' and lut is not None
-    _lmc_pairs_kernel[grid](y, x, pts, lm, assign, G if has_geo else y, A, B, sums, m, D, kc, float(geo_w),
+    ga, gk = geo_assign if (has_geo and geo_assign is not None) else (assign, kc)       # G may have centres of its own
+    _lmc_pairs_kernel[grid](y, x, pts, lm, ga, G if has_geo else y, A, B, sums, m, D, gk, float(geo_w),
                             lut[0] if inline else y, float(lut[1]) if inline else 0.0, float(lut[2]) if inline else 0.0,
                             HAS_GEO=has_geo, BM=BM, L=L, RANK=inline, NL=NL, DIM=dim, num_warps=4)
     if rank == 'global' and lut is None and bufs == 'lut':
@@ -249,7 +250,7 @@ def row_corr(A, B):
 @fast
 @triton.jit
 def _step_kernel(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum, n,
-                 exag, lam, mix, lr, mom, cl_lab, cl_tab,
+                 exag, lam, mix, lr, mom, far, cl_lab, cl_tab,
                  HAS_LMC: tl.constexpr, COH: tl.constexpr, HAS_EXTRA: tl.constexpr, HAS_CL: tl.constexpr,
                  BLOCK: tl.constexpr, DIM: tl.constexpr = 2):
     pid = tl.program_id(0)
@@ -266,6 +267,10 @@ def _step_kernel(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum, 
         y2 = tl.load(y + DIM * i + 2, mask=mk, other=0.0)
         r2 = (y2 * w2 - tl.load(out + 4 * n + i, mask=mk, other=0.0)) / Z
         g2 = 4.0 * (exag * tl.load(att + DIM * i + 2, mask=mk, other=0.0) - r2)
+    q2 = y0 * y0 + y1 * y1
+    if DIM == 3:
+        q2 += y2 * y2
+    bulk = tl.minimum(tl.maximum((4.0 - tl.sqrt(q2 * far)) / 1.5, 0.0), 1.0)      # 1 in the bulk of the map, 0 far out; far = 0: 1
     if HAS_LMC:
         l0 = tl.load(gl + DIM * i, mask=mk, other=0.0); l1 = tl.load(gl + DIM * i + 1, mask=mk, other=0.0)
         if DIM == 3:
@@ -273,10 +278,11 @@ def _step_kernel(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum, 
         if COH:
             a = tl.load(assign + i, mask=mk, other=0)
             c = tl.load(cnt + a, mask=mk, other=1.0)
-            l0 = (1.0 - mix) * l0 + mix * tl.load(gc + DIM * a, mask=mk, other=0.0) / c
-            l1 = (1.0 - mix) * l1 + mix * tl.load(gc + DIM * a + 1, mask=mk, other=0.0) / c
+            mi = mix * bulk
+            l0 = (1.0 - mi) * l0 + mi * tl.load(gc + DIM * a, mask=mk, other=0.0) / c
+            l1 = (1.0 - mi) * l1 + mi * tl.load(gc + DIM * a + 1, mask=mk, other=0.0) / c
             if DIM == 3:
-                l2 = (1.0 - mix) * l2 + mix * tl.load(gc + DIM * a + 2, mask=mk, other=0.0) / c
+                l2 = (1.0 - mi) * l2 + mi * tl.load(gc + DIM * a + 2, mask=mk, other=0.0) / c
         g0 += lam * l0; g1 += lam * l1
         if DIM == 3:
             g2 += lam * l2
@@ -286,9 +292,9 @@ def _step_kernel(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum, 
             g2 += tl.load(extra + DIM * i + 2, mask=mk, other=0.0)
     if HAS_CL:      # cluster-level term: per-cluster table, gathered by the point's label
         cb = tl.load(cl_lab + i, mask=mk, other=0)
-        g0 += tl.load(cl_tab + DIM * cb, mask=mk, other=0.0); g1 += tl.load(cl_tab + DIM * cb + 1, mask=mk, other=0.0)
+        g0 += bulk * tl.load(cl_tab + DIM * cb, mask=mk, other=0.0); g1 += bulk * tl.load(cl_tab + DIM * cb + 1, mask=mk, other=0.0)
         if DIM == 3:
-            g2 += tl.load(cl_tab + DIM * cb + 2, mask=mk, other=0.0)
+            g2 += bulk * tl.load(cl_tab + DIM * cb + 2, mask=mk, other=0.0)
     u0 = tl.load(upd + DIM * i, mask=mk, other=0.0); u1 = tl.load(upd + DIM * i + 1, mask=mk, other=0.0)
     k0 = tl.load(gains + DIM * i, mask=mk, other=1.0); k1 = tl.load(gains + DIM * i + 1, mask=mk, other=1.0)
     s0 = tl.where(g0 > 0, 1.0, tl.where(g0 < 0, -1.0, 0.0)) == tl.where(u0 > 0, 1.0, tl.where(u0 < 0, -1.0, 0.0))
@@ -331,7 +337,7 @@ def _step_kernel_d(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum
     i = pid * BLOCK + tl.arange(0, BLOCK)
     mk = i < n
     Z = tl.load(Zp)
-    exag = tl.load(row); lam = tl.load(row + 1); mix = tl.load(row + 2); lr = tl.load(row + 3); mom = tl.load(row + 4)
+    exag = tl.load(row); lam = tl.load(row + 1); mix = tl.load(row + 2); lr = tl.load(row + 3); mom = tl.load(row + 4); far = tl.load(row + 7)
     y0 = tl.load(y + DIM * i, mask=mk, other=0.0); y1 = tl.load(y + DIM * i + 1, mask=mk, other=0.0)
     w2 = tl.load(out + n + i, mask=mk, other=0.0)
     r0 = (y0 * w2 - tl.load(out + 2 * n + i, mask=mk, other=0.0)) / Z
@@ -342,6 +348,10 @@ def _step_kernel_d(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum
         y2 = tl.load(y + DIM * i + 2, mask=mk, other=0.0)
         r2 = (y2 * w2 - tl.load(out + 4 * n + i, mask=mk, other=0.0)) / Z
         g2 = 4.0 * (exag * tl.load(att + DIM * i + 2, mask=mk, other=0.0) - r2)
+    q2 = y0 * y0 + y1 * y1
+    if DIM == 3:
+        q2 += y2 * y2
+    bulk = tl.minimum(tl.maximum((4.0 - tl.sqrt(q2 * far)) / 1.5, 0.0), 1.0)      # 1 in the bulk of the map, 0 far out; far = 0: 1
     if HAS_LMC:
         l0 = tl.load(gl + DIM * i, mask=mk, other=0.0); l1 = tl.load(gl + DIM * i + 1, mask=mk, other=0.0)
         if DIM == 3:
@@ -349,10 +359,11 @@ def _step_kernel_d(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum
         if COH:
             a = tl.load(assign + i, mask=mk, other=0)
             c = tl.load(cnt + a, mask=mk, other=1.0)
-            l0 = (1.0 - mix) * l0 + mix * tl.load(gc + DIM * a, mask=mk, other=0.0) / c
-            l1 = (1.0 - mix) * l1 + mix * tl.load(gc + DIM * a + 1, mask=mk, other=0.0) / c
+            mi = mix * bulk
+            l0 = (1.0 - mi) * l0 + mi * tl.load(gc + DIM * a, mask=mk, other=0.0) / c
+            l1 = (1.0 - mi) * l1 + mi * tl.load(gc + DIM * a + 1, mask=mk, other=0.0) / c
             if DIM == 3:
-                l2 = (1.0 - mix) * l2 + mix * tl.load(gc + DIM * a + 2, mask=mk, other=0.0) / c
+                l2 = (1.0 - mi) * l2 + mi * tl.load(gc + DIM * a + 2, mask=mk, other=0.0) / c
         g0 += lam * l0; g1 += lam * l1
         if DIM == 3:
             g2 += lam * l2
@@ -362,9 +373,9 @@ def _step_kernel_d(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum
             g2 += tl.load(extra + DIM * i + 2, mask=mk, other=0.0)
     if HAS_CL:      # cluster-level term: per-cluster table, gathered by the point's label
         cb = tl.load(cl_lab + i, mask=mk, other=0)
-        g0 += tl.load(cl_tab + DIM * cb, mask=mk, other=0.0); g1 += tl.load(cl_tab + DIM * cb + 1, mask=mk, other=0.0)
+        g0 += bulk * tl.load(cl_tab + DIM * cb, mask=mk, other=0.0); g1 += bulk * tl.load(cl_tab + DIM * cb + 1, mask=mk, other=0.0)
         if DIM == 3:
-            g2 += tl.load(cl_tab + DIM * cb + 2, mask=mk, other=0.0)
+            g2 += bulk * tl.load(cl_tab + DIM * cb + 2, mask=mk, other=0.0)
     u0 = tl.load(upd + DIM * i, mask=mk, other=0.0); u1 = tl.load(upd + DIM * i + 1, mask=mk, other=0.0)
     k0 = tl.load(gains + DIM * i, mask=mk, other=1.0); k1 = tl.load(gains + DIM * i + 1, mask=mk, other=1.0)
     s0 = tl.where(g0 > 0, 1.0, tl.where(g0 < 0, -1.0, 0.0)) == tl.where(u0 > 0, 1.0, tl.where(u0 < 0, -1.0, 0.0))
@@ -399,7 +410,7 @@ def _step_kernel_d(y, upd, gains, att, out, Zp, gl, gc, cnt, assign, extra, ysum
 
 
 def step_d(y, upd, gains, att, out, Z, gl, gc, cnt, assign, row, cl_lab=None, cl_tab=None):
-    """step() with (exag, lam, mix, lr, mom) = row[0:5] on the device (CUDA-graph friendly); y is centred in place."""
+    """step() with (exag, lam, mix, lr, mom) = row[0:5] and far = row[7] (1 / mean squared radius, or 0) on the device (CUDA-graph friendly); y is centred in place."""
     n = y.shape[0]
     ysum = torch.zeros(y.shape[1], device=y.device, dtype=torch.float64)
     BLOCK = 512
@@ -412,7 +423,7 @@ def step_d(y, upd, gains, att, out, Z, gl, gc, cnt, assign, row, cl_lab=None, cl
     y -= (ysum / n).to(y.dtype)
     return y
 
-def step(y, upd, gains, att, out, Z, gl, gc, cnt, assign, extra, exag, lam, mix, lr, mom, cl=None):
+def step(y, upd, gains, att, out, Z, gl, gc, cnt, assign, extra, exag, lam, mix, lr, mom, cl=None, far=0.0):
     """In place on y, upd, gains (all [n, dim] contiguous, dim 2 or 3); then y is centred. gl/gc/extra may be None."""
     n = y.shape[0]
     ysum = torch.zeros(y.shape[1], device=y.device, dtype=torch.float64)
@@ -420,7 +431,7 @@ def step(y, upd, gains, att, out, Z, gl, gc, cnt, assign, extra, exag, lam, mix,
     has_lmc = gl is not None; coh = has_lmc and gc is not None; has_extra = extra is not None
     _step_kernel[(triton.cdiv(n, BLOCK),)](y, upd, gains, att, out, Z.reshape(1), gl if has_lmc else y,
                                           gc if coh else y, cnt if coh else y, assign, extra if has_extra else y,
-                                          ysum, n, float(exag), float(lam), float(mix), float(lr), float(mom),
+                                          ysum, n, float(exag), float(lam), float(mix), float(lr), float(mom), float(far),
                                           cl[0] if cl is not None else assign, cl[1] if cl is not None else y,
                                           HAS_LMC=has_lmc, COH=coh, HAS_EXTRA=has_extra, HAS_CL=cl is not None,
                                           BLOCK=BLOCK, DIM=y.shape[1], num_warps=4)

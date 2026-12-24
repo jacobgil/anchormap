@@ -22,6 +22,37 @@ def fit_cpu(X, p, threads=None, log=None):
     return Y, run.info
 
 
+def teleport(x, y, assign, k, upd=None, frac=0.0, win=1):
+    """CPU version of _gpu._teleport: groups placed away from their data neighbours move as a whole (in place).
+    Returns the number of groups moved."""
+    from scipy.sparse import csr_matrix
+    a = np.asarray(assign, np.int64); n = len(a); G = int(a.max()) + 1
+    if G < max(2 * k, win * k) + 2:
+        return 0
+    cnt = np.maximum(np.bincount(a, minlength=G), 1).astype(np.float64)
+    M = csr_matrix((np.ones(n, np.float32), (a, np.arange(n))), shape=(G, n))
+    cx = (M @ x) / cnt[:, None]; cy = (M @ y) / cnt[:, None]
+
+    def dist(c):
+        q = (c * c).sum(1); D = np.maximum(q[:, None] + q[None] - 2 * (c @ c.T), 0); np.fill_diagonal(D, np.inf); return D
+    dx, dy = dist(cx.astype(np.float64)), dist(cy.astype(np.float64))
+    nx = np.argpartition(dx, k, 1)[:, :k]; ny = np.argpartition(dy, win * k if frac > 0 else k, 1)[:, :win * k if frac > 0 else k]
+    inmap = np.zeros((G, G), bool); np.put_along_axis(inmap, ny, True, 1)
+    hits = np.take_along_axis(inmap, nx, 1)
+    hit = hits.mean(1) >= frac if frac > 0 else hits.any(1)
+    bad = ~hit & (cnt >= 5)
+    if not bad.any():
+        return 0
+    tgt = cy[nx].mean(1)
+    r = np.bincount(a, weights=((y - cy[a]) ** 2).sum(1), minlength=G) / cnt
+    away = tgt - cy.mean(0); away /= np.maximum(np.linalg.norm(away, axis=1, keepdims=True), 1e-12)
+    shift = np.where(bad[:, None], tgt + away * np.sqrt(r)[:, None] * 2 - cy, 0.0)
+    y += shift[a].astype(y.dtype)
+    if upd is not None:
+        upd[bad[a]] = 0
+    return int(bad.sum())
+
+
 class _CPURun:
     def __init__(self, p, threads, log):
         self.p = p
@@ -60,26 +91,33 @@ class _CPURun:
                 self.info['knn_dims'] = dk
             else:
                 X = _pca(X, dk, seed) if X.shape[1] > dk else X - X.mean(0)
-        x = (X[:, :p['pca_dim']].copy() if not exact else _pca(X, p['pca_dim'], seed)) if X.shape[1] > p['pca_dim'] \
+        once = exact and X.shape[1] > dk >= p['pca_dim']
+        if once:                     # one PCA for the neighbours (dk components) and the global terms (the first pca_dim)
+            X = _pca(X, dk, seed)
+        x = (X[:, :p['pca_dim']].copy() if once or not exact else _pca(X, p['pca_dim'], seed)) if X.shape[1] > p['pca_dim'] \
             else (X - X.mean(0)).astype(np.float32)
         # Micro-centres first; points are then reordered by centre so that kNN neighbours (mostly in the same or
         # nearby centres) are close in memory.
         k = max(2, min(p['n_centers'], n // 4))
         if n <= p['centres_small_n']:            # small inputs: fewer micro-centres
             k = max(2, min(k, p['centres_small_k']))
+        k_coarse = max(2, min(k, int(round(float(p['nc_sqrt']) * n ** 0.5)))) if p.get('nc_sqrt', 0) else k
+        if p['global_target'] != 'sheet':        # fine centres only serve the distances along the data
+            k = k_coarse
         cd_ = p['centres_dim']
-        if cd_ and cd_ < x.shape[1]:
+
+        def centres(x, k, epochs=3):
+            if not (cd_ and cd_ < x.shape[1]):
+                return emeans(x, k, epochs=p['em_epochs'], seed=seed, threads=self.threads)
             # micro-centres from the leading cd_ components; their means are then taken in the full x
-            _, assign, cnt = emeans(np.ascontiguousarray(x[:, :cd_]), k, seed=seed, threads=self.threads)
-            o_ = np.argsort(assign, kind='stable'); nz_ = np.flatnonzero(cnt); st_ = np.concatenate([[0], np.cumsum(cnt)])[nz_]
-            c = np.zeros((k, x.shape[1]), np.float32)
-            c[nz_] = np.add.reduceat(x[o_], st_, axis=0, dtype=np.float64) / cnt[nz_][:, None]
-        else:
-            c, assign, cnt = emeans(x, k, epochs=p['em_epochs'], seed=seed, threads=self.threads)
+            _, assign, cnt = emeans(np.ascontiguousarray(x[:, :cd_]), k, epochs=epochs, seed=seed, threads=self.threads)
+            return CK.group_means(np.ascontiguousarray(x, np.float32), assign, k)[0].astype(np.float32), assign, cnt
+        c, assign, cnt = centres(x, k, 1 if n > 32768 else 3)       # (the groups below take all epochs)
         perm = np.argsort(assign, kind='stable'); inv = np.empty_like(perm); inv[perm] = np.arange(n)
         X = X[perm]; x = np.ascontiguousarray(x[perm]); assign = assign[perm]
+        cf, af = c, assign           # the finest centres: the groupings of other sizes are nested in them
         if exact:
-            xk = _pca(X, dk, seed) if X.shape[1] > dk else X - X.mean(0)
+            xk = X if once else _pca(X, dk, seed) if X.shape[1] > dk else X - X.mean(0)
             idx, dist = knn(xk, p['n_neighbors'], seed, exact_max=n, threads=self.threads)
             del xk
         elif Xfull is not None:
@@ -116,7 +154,24 @@ class _CPURun:
         self._log('affinities', len(col), 'edges; ID', round(idim, 2))
         dc = cdist(c, c)
         dim = int(p.get('dim', 2))
-        cy = smacof(dc, classical_mds(dc, dim), cnt.astype(np.float64), iters=p['smacof_iters'], threads=self.threads)
+        dci = dc; geo = None
+        if p['global_target'] == 'sheet':        # same rule as the GPU engine (_gpu.py)
+            G = centre_geodesic(c, p['geo_k'], self.threads); geo = (assign, G)
+            sub = np.linspace(0, k - 1, min(k, 256)).astype(np.int64)
+            fg = self._fit_2d(G[np.ix_(sub, sub)], np.maximum(cnt[sub], 1))
+            if fg > 0.97:
+                fg = self._fit_2d(G, cnt)
+            sheet = min(1.0, max(0.0, (fg - 0.99) / 0.009))
+            if sheet > 0 and fg <= self._fit_2d(dc, cnt):
+                sheet = 0.0
+            self.info.update(fit_geodesic=fg, sheet=sheet)
+            gs = p['global_target'] = max(sheet, float(p['geo_base']))
+            if sheet > 0:
+                p['global_weight'] = float(p['global_weight']) * (1.0 + 3.0 * sheet)
+                dci = (1.0 - gs) * dc + gs * G * (dc.mean() / max(G.mean(), 1e-12))
+            elif k_coarse < k:
+                k = k_coarse; c, assign, cnt = centres(x, k); dci = dc = cdist(c, c)
+        cy = smacof(dci, classical_mds(dci, dim), cnt.astype(np.float64), iters=p['smacof_iters'], threads=self.threads)
         cy = cy / cy.std() * p['init_scale'] / 3
         y0 = cy[assign] + local_offsets(x, c, cy, assign, p['init_neighbours'])
         y = np.ascontiguousarray(y0 / y0[:, 0].std() * 1e-2, dtype=np.float32)
@@ -126,8 +181,18 @@ class _CPURun:
                  else {'euclidean': 0.0, 'geodesic': 1.0}.get(gt, gt))
         geo_w = float(geo_w)
         self.info['geodesic_weight'] = geo_w
-        Ggeo = centre_geodesic(c, p['geo_k']) if geo_w > 0 else np.zeros((1, 1), np.float32)
+        if geo_w > 0 and geo is None:
+            geo = (assign, centre_geodesic(c, p['geo_k'], self.threads))
+        Ggeo = np.zeros((1, 1), np.float32)
+        self._geo = geo if geo_w > 0 else None
         self._log('start layout')
+        self._rot = []
+        if p.get('rot_sizes') and not self.info.get('sheet', 0) > 0 and p['global_weight'] > 0:
+            self._rot = [(assign, k)]
+            for j, q in enumerate(p['rot_sizes']):
+                kj = max(2, int(round(q * n ** 0.5)))
+                self._rot.append((af, len(cf)) if kj >= 0.9 * len(cf) else
+                                 (emeans(cf, kj, seed=seed + 1000 * (j + 1), threads=self.threads)[1][af], kj))
         pool = []
         if p['cluster_weight'] > 0 or p['rigid'] > 0:
             rows_ = assign[rng.integers(0, n, min(n, 65536))]
@@ -161,8 +226,21 @@ class _CPURun:
         m = min(n, max(p['lmc_points'], n // 2)); L = p['lmc_landmarks']     # global-term sample: half the points, >= lmc_points
         y = self._loop(y, upd, gains, x, rowptr, col, P, assign, k, Ggeo, geo_w, cntc, pw, pool, ei, ej, late,
                        total, n, m, L, knn10)
+        if p.get('polish') and dim == 2:
+            from anchormap._wpolish_cpu import wpolish_cpu
+            y = wpolish_cpu(x, y, self.threads, **p['polish'])
+            self._log('polish')
         self._log('done')
         return y[inv]
+
+    def _fit_2d(self, D, mass):
+        """How well a 2-D layout can hold the centre distances D (as the GPU engine's _fit_2d)."""
+        m = np.asarray(mass, np.float64)
+        L = smacof(D, classical_mds(D, 2), m, iters=self.p['smacof_iters'], threads=self.threads)
+        D = D.astype(np.float64); dm = cdist(L, L).astype(np.float64)
+        w = np.outer(m, m); np.fill_diagonal(w, 0); w /= w.sum()
+        a = D - (w * D).sum(); b = dm - (w * dm).sum()
+        return float((w * a * b).sum() ** 2 / max((w * a * a).sum() * (w * b * b).sum(), 1e-12))
 
     def _loop(self, y, upd, gains, x, rowptr, col, P, assign, k, Ggeo, geo_w, cntc, pw, pool, ei, ej, late, total,
               n, m, L, knn10):
@@ -179,6 +257,14 @@ class _CPURun:
             r0_, r1_, c_ = p['p3m']         # near (exact, d < r1) / far (coarse grid, cell c_) split when cheaper
             nl.set(15, r0_); nl.set(16, r1_); nl.set(17, c_)
             nl.set(19, int(min(p['lmc_bank'], max(L, int(p['lmc_bank_mem'] // n)))))   # landmark bank (data distances once)
+        nl.set(24, int(p.get('far_own', 0)))
+        for a_, k_ in self._rot:
+            nl.grouping(a_, k_, p.get('rot_every', 2))
+        if p.get('momentum') is not None:
+            nl.momentum(p['momentum'])
+        restart = bool(p.get('ph_reset', 0)); nl.set(22, 25 if restart else 0)
+        if self._geo is not None:
+            nl.geodesics(*self._geo)
         nl.set(23, 1)                       # AVX2 reciprocal + one Newton step in the pair loops
         if y.shape[1] == 3:
             nl.set(6, 3); nl.set(7, p.get('fft_cell3', 0.75)); nl.set(8, p.get('fft_max_n3', 128)); nl.set(9, p.get('exact_n3', 5000))
@@ -217,6 +303,7 @@ class _CPURun:
 
             def gload(st):
                 y[:] = st[0]; upd[:] = st[1]; gains[:] = st[2]; nl.load_state(st[3])
+        tp_its = [early_iters + int(t_) for t_ in p.get('teleport_at', ())] if p.get('teleport', 0) and y.shape[1] == 2 else []
         while True:
             if gtest and gphase < 2:
                 if gphase == 0 and it == early_iters and gsnap is None:
@@ -235,6 +322,12 @@ class _CPURun:
             if it >= total:
                 break
             early = it < early_iters
+            if restart and it == early_iters:
+                upd[:] = 0; gains[:] = 1
+            if tp_its and it in tp_its:
+                a_tp = self._rot[int(p['teleport_group']) % len(self._rot)][0] if self._rot and p.get('teleport_group') is not None else assign
+                self.info['teleported'] = self.info.get('teleported', 0) + teleport(
+                    x, y, a_tp, int(p['teleport']), upd, float(p.get('teleport_frac', 0)), int(p.get('teleport_win', 1)))
             if snap_every and not early and it % snap_every == 0:
                 nl.snap(y, upd, gains, pw, p['snap_threshold'])
             if pool and p['rigid'] > 0 and not early and it < p['rigid_until'] * total and it % rigid_every == 0:
@@ -242,6 +335,8 @@ class _CPURun:
             nxt = min(total, (it // seg + 1) * seg)
             if it < early_iters < nxt:
                 nxt = early_iters
+            for t_ in tp_its:
+                if it < t_ < nxt: nxt = t_
             if gtest and gphase < 2 and it < early_iters + gT < nxt:
                 nxt = early_iters + gT
             if csched:

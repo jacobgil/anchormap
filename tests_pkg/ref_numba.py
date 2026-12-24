@@ -5,6 +5,8 @@ symmetric_edges_mean  CSR symmetrisation P_ij = (w_ij + w_ji) / 2 by counting so
 pca_eigh              exact PCA through the D x D covariance (one BLAS syrk-like product + eigh) instead of a
                       randomized SVD; for n >> D this is a few times faster and exact.
 """
+import math
+
 import numpy as np
 from numba import njit, prange
 
@@ -457,3 +459,51 @@ def knn_rerank(X, I, k):
             out[i, j] = I[i, o[j]]
             od[i, j] = np.sqrt(d[o[j]])
     return out, od
+
+
+@njit(parallel=True, fastmath=True)
+def perplexity_rows(dist, perplexity, out):
+    """t-SNE affinities per row (binary search on the precision), rows sum to k (as perplexity_weights)."""
+    n, k = dist.shape
+    target = math.log(perplexity)
+    for i in prange(n):
+        d0 = dist[i, 0] * dist[i, 0]
+        lo = 1e-20; hi = 1e20; beta = 1.0
+        for _ in range(64):
+            z = 0.0; hs = 0.0
+            for j in range(k):
+                e = math.exp(-(dist[i, j] * dist[i, j] - d0) * beta)
+                z += e; hs += e * (dist[i, j] * dist[i, j] - d0)
+            z = max(z, 1e-20)
+            h = math.log(z) + beta * hs / z          # entropy of p = e / z
+            if h > target:
+                lo = beta
+            else:
+                hi = beta
+            beta = beta * 2 if hi >= 1e19 else (lo + hi) / 2
+        z = 0.0
+        for j in range(k):
+            out[i, j] = math.exp(-(dist[i, j] * dist[i, j] - d0) * beta); z += out[i, j]
+        for j in range(k):
+            out[i, j] = out[i, j] / max(z, 1e-20) * k
+
+
+@njit(parallel=True, fastmath=True)
+def fuzzy_rows(dist, kk, out):
+    """UMAP membership strengths on the first kk columns: exp(-(d - rho)/sigma), sum = log2(kk)."""
+    n = dist.shape[0]
+    target = math.log2(kk)
+    for i in prange(n):
+        rho = dist[i, 0]
+        lo = 0.0; hi = -1.0; sig = 1.0          # hi < 0: no upper bound yet (fastmath: no inf tests)
+        for _ in range(64):
+            s = 0.0
+            for j in range(kk):
+                s += math.exp(-max(dist[i, j] - rho, 0.0) / sig)
+            if s > target:
+                hi = sig
+            else:
+                lo = sig
+            sig = sig * 2 if hi < 0 else (lo + hi) / 2
+        for j in range(kk):
+            out[i, j] = math.exp(-max(dist[i, j] - rho, 0.0) / sig)

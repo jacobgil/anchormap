@@ -326,10 +326,11 @@ void lmc_finish3(Ctx& c, const float* y, double sa, double sb, double saa, doubl
         if (c.coherent) { const int a = c.assign[i]; for (int d = 0; d < 3; ++d) gm[3 * a + d] += gq[3 * q + d]; }
     }
     if (c.coherent) {
-        const double mix = c.mix;
+        const double far = c.far_own ? inv_mean_r2(y, c.n, 3) : 0.0;
 #pragma omp parallel for
         for (int64_t i = 0; i < c.n; ++i) {
             const int a = c.assign[i];
+            const double mix = c.mix * bulk(y + 3 * i, 3, far);
             for (int d = 0; d < 3; ++d) g[3 * i + d] = (1 - mix) * g[3 * i + d] + mix * gm[3 * a + d] / c.cntc[a];
         }
     }
@@ -369,7 +370,7 @@ void point_lmc3(Ctx& c, const float* y) {
     for (int t = 0; t < D; ++t) for (int l = 0; l < L; ++l) c.XT[(int64_t)t * L + l] = c.x[(int64_t)c.lm[l] * D + t];
     if (c.geo_w > 0) {
 #pragma omp parallel for
-        for (int k = 0; k < c.kc; ++k) for (int l = 0; l < L; ++l) c.GL[(int64_t)k * L + l] = c.G[(int64_t)k * c.kc + c.assign[c.lm[l]]];
+        for (int k = 0; k < c.gk; ++k) for (int l = 0; l < L; ++l) c.GL[(int64_t)k * L + l] = c.G[(int64_t)k * c.gk + c.ga[c.lm[l]]];
     }
     double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
     float* B = c.Bbuf.data(); float* Ab = c.Abuf.data(); const float* XT = c.XT.data(); const float* GL = c.GL.data(); const float* yl = c.ylm.data();
@@ -390,7 +391,7 @@ void point_lmc3(Ctx& c, const float* y) {
             for (int l = 0; l < L; ++l) { const float e = xv - xt[l]; dd[l] += e * e; }
         }
         const float yi0 = y[3 * i], yi1 = y[3 * i + 1], yi2 = y[3 * i + 2];
-        const float* gl = GL + (int64_t)c.assign[i] * L;
+        const float* gl = GL + (int64_t)c.ga[i] * L;
         float ta = 0, tb = 0, taa = 0, tbb = 0, tab = 0;
         float* Bq = B + q * L; float* Aq = Ab + q * L;
         for (int l = 0; l < L; ++l) {
@@ -472,10 +473,12 @@ void cluster_lmc3(Ctx& c, const float* y, const Pool& p, float* extra, bool has_
     std::vector<float> gc((size_t)3 * kl, 0.f);
     for (int u = 0; u < nok; ++u) { const int a = p.ok[u]; const double w = std::max(p.cntl[a], 1.f);
         for (int d = 0; d < 3; ++d) gc[3 * a + d] = (float)(c.gmics_w * c.gscale * gk[3 * u + d] / w); }
+    const double far = c.far_own ? inv_mean_r2(y, c.n, 3) : 0.0;
 #pragma omp parallel for
     for (int64_t i = 0; i < c.n; ++i) {
         const int a = p.lab[i];
-        for (int d = 0; d < 3; ++d) { if (has_extra) extra[3 * i + d] += gc[3 * a + d]; else extra[3 * i + d] = gc[3 * a + d]; }
+        const float w = (float)bulk(y + 3 * i, 3, far);
+        for (int d = 0; d < 3; ++d) { if (has_extra) extra[3 * i + d] += w * gc[3 * a + d]; else extra[3 * i + d] = w * gc[3 * a + d]; }
     }
 }
 

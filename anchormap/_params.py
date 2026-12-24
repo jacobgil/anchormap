@@ -1,25 +1,38 @@
 """Presets and the mapping from public parameters to the engines' internal ones."""
+import numpy as np
 
 # Public parameters a preset sets (None in AnchorMap(...) = take the preset's value).
 PRESETS = {
     # Local neighbourhoods and the global layout together: the global terms (straight-line data distances) ramp in
     # after early exaggeration and then stay on. Benchmark default.
-    'default': dict(global_weight=6.0, global_fade=0.0, global_target='euclidean', cluster_weight=0.5, rigid=0.0,
+    'default': dict(global_weight=12.0, global_fade=0.0, global_target='sheet', cluster_weight=0.5, rigid=0.0,
                     heads=0.0, snap_threshold=0.0),
     # Stronger global structure (distance correlation, DEMaP) for some local detail.
-    'global': dict(global_weight=10.0, global_fade=0.0, global_target='euclidean', cluster_weight=0.5, rigid=0.0,
+    'global': dict(global_weight=21.0, global_fade=0.0, global_target='sheet', cluster_weight=0.5, rigid=0.0,
                    heads=0.0, snap_threshold=0.0),
     # Plain t-SNE objective (all global terms off) from the centres-first start layout.
     'local': dict(global_weight=0.0, global_fade=0.0, global_target='euclidean', cluster_weight=0.0, rigid=0.0,
-                  heads=0.0, snap_threshold=0.0),
+                  heads=0.0, snap_threshold=0.0, early_iters=50, n_iter=750, polish=False),
 }
 
-PUBLIC_DEFAULTS = dict(perplexity=30.0, n_neighbors=90, local_neighbors=15, local_mix=0.5, early_iters=50,
-                       n_iter=750, early_exaggeration=12.0, late_exaggeration=1.0, n_centers=1024, pca_dim=256)
+PUBLIC_DEFAULTS = dict(perplexity=30.0, n_neighbors=90, local_neighbors=15, local_mix=0.5, early_iters=25,
+                       n_iter=350, early_exaggeration=12.0, late_exaggeration=1.1, n_centers=1024, pca_dim=256,
+                       denoise=False, polish=True)
 
-GLOBAL_TARGETS = ('test', 'auto', 'euclidean', 'geodesic')
+GLOBAL_TARGETS = ('sheet', 'test', 'auto', 'euclidean', 'geodesic')
+
+# Final local refinement in overlapping windows of the map (_wpolish.py, _wpolish_cpu.py).
+# far: extra repulsion for pairs that are far apart in the data (per standard deviation above the point's mean distance).
+POLISH = dict(rep_w=1.5, lr=0.08, tether=0.7, steps=8, cal_it=8, far=1.0)
 
 RAMP_ITERS = 50       # main-phase iterations over which the global terms ramp in
+
+
+def momentum(n_iter):
+    """Momentum of every main-phase iteration: 0.8 while the global terms ramp in, 0.9 in between (350 iterations then
+    reach what 750 do at 0.8), 0.8 again at the end so that the points settle."""
+    i = np.arange(n_iter)
+    return 0.8 + 0.1 * np.clip(np.minimum((i - 50) / 50, (n_iter - 60 - i) / 60), 0.0, 1.0)
 
 
 def schedule(early_iters, n_iter, fade=0.0, ramp=RAMP_ITERS):
@@ -47,24 +60,26 @@ def internal(pub, engine):
     gt = pub['global_target']
     if gt not in GLOBAL_TARGETS and not isinstance(gt, (int, float)):
         raise ValueError(f'global_target must be one of {GLOBAL_TARGETS} or a weight in [0, 1], got {gt!r}')
+    if pub['denoise'] not in (False, True, 'auto'):
+        raise ValueError(f"denoise must be False, True or 'auto', got {pub['denoise']!r}")
     snap = float(pub['snap_threshold'] or 0.0)
     p = dict(
         random_state=pub['random_state'], perplexity=float(pub['perplexity']), n_neighbors=int(pub['n_neighbors']),
         local_neighbors=int(pub['local_neighbors']), local_mix=float(pub['local_mix']), aff_geo=0.0, aff_top=30,
         pca_dim=int(pub['pca_dim']), n_centers=int(pub['n_centers']), init_scale=10.0, init_neighbours=16,
         early_iters=int(pub['early_iters']), n_iter=int(pub['n_iter']), early_exaggeration=float(pub['early_exaggeration']),
-        late_exaggeration=pub['late_exaggeration'], late_until=0.5, lr_div=3.0,
+        late_exaggeration=pub['late_exaggeration'], late_until=1.0, lr_div=3.0,
         global_weight=float(pub['global_weight']), global_target=gt, geo_id=(8.0, 16.0), geo_k=10,
         schedule=schedule(int(pub['early_iters']), int(pub['n_iter']), pub['global_fade']),
-        test_iters=250, test_eps=0.01, lmc_landmarks=64, coherent_mix=0.5,
+        test_iters=250, test_eps=0.01, lmc_landmarks=64, coherent_mix=0.7,
         cluster_weight=float(pub['cluster_weight']), rigid=float(pub['rigid']), rigid_every=25, rigid_until=0.6,
         rigid_seam=1.5, pool_size=16, pool_kmin=8, pool_kmax=256,
-        snap_threshold=snap, snap_every=50 if snap > 0 else 0,
+        denoise=pub['denoise'], snap_threshold=snap, snap_every=50 if snap > 0 else 0,
         cell_sched=((0.0, 1.5), (0.9, 0.75)),     # 2-D repulsion grid cell (map units): coarse, then finer at the end
     )
     if engine == 'cpu':
         p.update(knn_dim=1024, knn_exact_flops=1e11, knn_approx_dim=100, knn_approx_max=256, fft_cell=0.75, lmc_reuse=4,
-                 lmc_points=4096, pca_rows=32768, centres_small_n=16384, centres_small_k=512, centres_dim=64, em_epochs=2,
+                 lmc_points=4096, pca_rows=32768, centres_small_n=16384, centres_small_k=1024, centres_dim=64, em_epochs=2,
                  smacof_iters=100, exact_n2=20000, p3m=(2.0, 6.0, 2.0), lmc_bank=512, lmc_bank_mem=6.4e7)
     else:
         p.update(knn_dim=256, exact_knn_max=200_000, rep_cell=0.4, rep_interp='quad', heads=float(pub['heads']), heads_until=0.6,
@@ -73,6 +88,26 @@ def internal(pub, engine):
                  rep_cell3=0.75, rep_max_n3=192, rep_exact_n3=30000)
     if p['test_iters'] > p['n_iter']:
         p['test_iters'] = p['n_iter']
+    if p['global_weight'] > 0:
+        # Momentum schedule with a larger step; the optimiser restarts when exaggeration ends.
+        p.update(momentum=momentum(p['n_iter']), lr_div=2.0, ph_reset=1)
+        # About 1.5 sqrt(n) groups share a part of the global pull; the GPU engine keeps all affinity neighbours.
+        # Groupings of other sizes (nested in the fine centres) take turns with it, rot_every iterations each.
+        p.update(nc_sqrt=1.5, rot_sizes=(0.75, 3.0, 6.0), rot_every=2)
+        # Points far outside the bulk of the map follow their own pull: the group and cluster parts fade out between 2.5 and 4 times
+        # the map's root-mean-square radius (constants in the engines). Without this a few points can drift far away.
+        p.update(far_own=1)
+        # A group placed away from its data neighbours moves there once, 2/7 into the main phase: a group of the coarsest
+        # grouping fewer than half of whose 10 nearest groups in the data are among its 30 nearest on the map.
+        p.update(teleport=10, teleport_frac=0.5, teleport_win=3, teleport_group=1, teleport_at=(int(round(p['n_iter'] * 2 / 7)),))
+        if engine != 'cpu':
+            p['aff_top'] = 0
+        if gt == 'sheet':
+            p.update(geo_base=0.07)
+    if gt == 'sheet' and p['global_weight'] <= 0:
+        p['global_target'] = 'euclidean'
+    if pub['polish']:
+        p['polish'] = dict(POLISH)
     return p
 
 
@@ -82,6 +117,8 @@ def fit_to_n(p, n):
     p['n_neighbors'] = int(max(2, min(p['n_neighbors'], n - 1)))
     p['local_neighbors'] = int(max(2, min(p['local_neighbors'], p['n_neighbors'])))
     p['perplexity'] = float(min(p['perplexity'], max(1.5, (p['n_neighbors'] - 1) / 3.0)))
+    if n > 400_000 and p['aff_top'] == 0:
+        p['aff_top'] = 45        # large inputs: the nearest 45 neighbours (half the GPU memory, same quality)
     k = min(p['n_centers'], n // 4)
     p['n_centers'] = int(max(2, k))
     p['pool_kmax'] = int(max(2, min(p['pool_kmax'], p['n_centers'] // 2)))

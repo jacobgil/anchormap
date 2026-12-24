@@ -63,8 +63,7 @@ order):
 | PCA | 0.099 | 0.110 | 0.813 | 0.930 | 0.690 | 0.629 | 0.816 | 9.54 / 12.84 / 5.15 |
 
 Bold marks the best of the 14 methods; the highest continuity, 0.960, belongs to TorchDR UMAP, which is not listed
-here. These numbers are from the development version of AnchorMap that follows 0.2.0; it is not on PyPI yet, and the
-sections below describe 0.2.0. All scores, the scripts and the commands to reproduce them are in
+here. These numbers are from AnchorMap 0.3.0. All scores, the scripts and the commands to reproduce them are in
 [`bench/`](bench/README.md).
 
 Speed, warm (the second fit in a process), median over 10 datasets of 1,440 to 100,000 points: AnchorMap 0.27 s on a GPU
@@ -81,14 +80,20 @@ AnchorMap is t-SNE at its core, plus anchors that hold the large-scale layout:
    UMAP-style weights over the closest 15, half and half.
 2. **t-SNE forces.** Attraction along the graph, repulsion between all pairs through an FFT grid (exact pairs for small
    data), openTSNE's optimiser.
-3. **Micro-centres.** E-means places about 1,000 micro-centres in the data. Each point's global pull is half its own and
-   half its micro-centre's, so patches move together, and the cluster-level term groups the micro-centres at 16 scales.
+3. **Groups.** E-means places about 1,000 micro-centres in the data and gathers them into groups of four sizes, which take
+   turns during the run. 80% of a point's global pull is the mean over its group, so patches move together; the
+   few points far outside the bulk of the map follow their own pull instead, so they do not drift away. The
+   cluster-level term groups the micro-centres at 16 scales.
 4. **Anchors.** Each step, map distances from half the points to 64 random landmarks are pulled toward the
-   straight-line data distances (as ranks); the same holds for the means of the micro-centre clusters (MiCS).
-5. **Ramp in, then hold.** The anchors are off for the first 50 iterations while clusters form, ramp in over the next
-   50, and stay on to the end of the 800 iterations.
+   data distances (straight-line, with a small share measured along the data; more for a rolled-up sheet); the same holds for the means of the micro-centre clusters (MiCS).
+5. **Ramp in, then hold.** The anchors are off for the first 25 iterations while clusters form, ramp in over the next
+   50, and stay on to the end of the 375 iterations.
+6. **Local refinement.** The finished map is refined in small overlapping windows. Points that are far apart in the data
+   repel each other more, which clears false neighbours.
 
-Each part stayed only because removing it made the benchmark worse. The GPU engine is PyTorch with Triton
+Each part was tested by removing it on the 71 datasets of the earlier benchmark; the
+[project page](https://jacobgil.github.io/anchormap/) has the table. Some parts are trade-offs: without the anchors the
+map ranks higher on neighbour recall and much lower on global distances. The GPU engine is PyTorch with Triton
 kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
 
 ## Parameters
@@ -99,12 +104,12 @@ kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
 | `n_components` | 2 | 2 or 3 |
 | `device` | `'auto'` | `'cuda'`, `'cpu'` or `'auto'` (GPU when PyTorch with CUDA and Triton is available) |
 | `perplexity`, `n_neighbors` | 30, 90 | neighbourhood scale and neighbours per point |
-| `global_weight` | 6 | strength of the anchors (10 in the `'global'` preset, 0 = off) |
+| `global_weight` | 12 | strength of the anchors (21 in the `'global'` preset, 0 = off) |
 | `global_fade` | 0 | optional fade of the anchors over the end of the run |
-| `global_target` | `'euclidean'` | `'euclidean'`, `'geodesic'`, `'test'` or `'auto'` |
+| `global_target` | `'sheet'` | `'sheet'`, `'euclidean'`, `'geodesic'`, `'test'` or `'auto'` |
 | `cluster_weight` | 0.5 | cluster-level anchors (0 = off) |
 | `rigid`, `heads` | 0, 0 | optional rigid cluster moves and MiCS heads (heads are GPU only) |
-| `n_iter`, `early_iters` | 750, 50 | main and early-exaggeration iterations |
+| `n_iter`, `early_iters` | 350, 25 | main and early-exaggeration iterations |
 | `random_state` | 0 | the CPU engine is deterministic for a given seed and thread count |
 
 ## Platforms

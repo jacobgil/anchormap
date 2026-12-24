@@ -5,8 +5,7 @@ Every number on the [project page](https://jacobgil.github.io/anchormap/) and in
 library at its defaults, one run per dataset (seed 0), and all maps scored by the same code. The 180 are the 71 of the
 earlier benchmark (`datasets71.txt`) and 109 added since.
 
-The `anchormap` rows were produced with the development version of AnchorMap that follows 0.2.0. It is not on PyPI
-yet, so `pip install anchormap` (0.2.0) gives somewhat different numbers.
+The `anchormap` rows were produced with AnchorMap 0.3.0.
 
 - `results/scores.csv`: one row per dataset and method, the 7 scores below. `anchormap` is AnchorMap at its defaults
   (GPU engine).
