@@ -2,8 +2,11 @@
 
 **Keep local neighbourhoods. Preserve more of the global layout.** [Project page and interactive demo](https://jacobgil.github.io/anchormap/)
 
-Across 71 public datasets at default settings, AnchorMap ranks first of 15 methods: first on global structure, and
-second only to t-SNE on local structure. Dimensionality reduction for 2-D and 3-D maps, fast on GPU or CPU.
+Across 180 public datasets at default settings, AnchorMap ranks first of 14 methods and moves the Pareto frontier of
+dimensionality reduction: on average it keeps more of the neighbours and more of the distances than any other method.
+Dimensionality reduction for 2-D and 3-D maps, fast on GPU or CPU.
+
+[Watch the film](https://jacobgil.github.io/mapping-high-dimensional-data/) (7 min) on the history of these methods, from PCA to AnchorMap.
 
 By Jacob Gildenblat and Jens Pahnke.
 
@@ -30,11 +33,10 @@ clusters side by side on the map can be far apart in the data, so you can't reas
 
 AnchorMap keeps both: neighbourhoods as sharp as t-SNE, and a layout you can read like PCA.
 
-<img src="docs/images/local_vs_global.png" width="640" alt="Local against global structure, mean of 71 datasets">
+<img src="docs/images/local_vs_global.png" width="640" alt="Local against global structure, mean of 179 datasets">
 
-<sub>Mean over 71 public datasets, every method at its defaults. Local: LCMC, the share of each point's 10 nearest
-neighbours kept. Global: Spearman correlation of pairwise distances, data against map. The two AnchorMap points are
-the GPU and CPU engines.</sub>
+<sub>Mean over 179 of 180 public datasets, every method at its defaults, one run each. Local: LCMC, the share of each
+point's 10 nearest neighbours kept. Global: Spearman correlation of pairwise distances, data against map.</sub>
 
 **Can you trust which groups look close?** Below, lines run from CD4 T cells to every other cell type (PBMC 3k), coloured
 by true distance in the data. Under each map, the lines are sorted by their length on the map. On a faithful map the
@@ -44,30 +46,31 @@ colours come out in order.
 
 ## Benchmark
 
-71 public datasets (images, text and LLM embeddings, single-cell RNA, tabular data, synthetic shapes), seed 0, every
-library at its defaults, all maps scored by the same code. Means over the datasets, and the average rank among the 15
-methods (1 is best; local: LCMC, 10-NN recall, trustworthiness, continuity; global: distance Spearman, DEMaP,
-class-centre order):
+180 public datasets (images, text and LLM embeddings, single-cell RNA, tabular data, synthetic shapes): the 71 of the
+earlier benchmark and 109 added since. One run per dataset (seed 0), every library at its defaults, all maps scored by
+the same code. Means over the 179 datasets on which every method finished, and the average rank among the 14 methods
+(1 is best; local: LCMC, 10-NN recall, trustworthiness, continuity; global: distance Spearman, DEMaP, class-centre
+order):
 
 | method | LCMC | 10-NN recall | trust | continuity | distance Spearman | DEMaP | class-centre order | rank: all / local / global |
 |---|---|---|---|---|---|---|---|---|
-| **AnchorMap** | **0.483** | **0.477** | 0.958 | 0.960 | **0.770** | **0.722** | 0.838 | **3.97** / 4.12 / **3.77** |
-| MERIDIAN | 0.412 | 0.425 | 0.952 | **0.967** | 0.632 | 0.692 | 0.808 | 4.98 / 4.61 / 5.48 |
-| NCVis+ | 0.418 | 0.433 | 0.960 | 0.959 | 0.743 | 0.698 | **0.845** | 5.01 / 5.85 / 3.88 |
-| DREAMS | 0.455 | 0.463 | 0.961 | 0.957 | 0.617 | 0.629 | 0.808 | 5.57 / 4.68 / 6.76 |
-| t-SNE (openTSNE) | 0.470 | 0.471 | **0.962** | 0.959 | 0.501 | 0.589 | 0.685 | 6.25 / **3.32** / 10.16 |
-| UMAP | 0.329 | 0.354 | 0.938 | 0.962 | 0.446 | 0.586 | 0.585 | 9.52 / 8.50 / 10.89 |
-| PaCMAP | 0.303 | 0.328 | 0.932 | 0.955 | 0.519 | 0.593 | 0.732 | 10.00 / 10.38 / 9.48 |
-| PCA | 0.122 | 0.132 | 0.824 | 0.937 | 0.695 | 0.628 | 0.812 | 10.25 / 13.86 / 5.45 |
+| **AnchorMap** | **0.448** | **0.435** | 0.956 | 0.952 | **0.775** | **0.742** | **0.844** | **3.29** / 3.53 / **2.98** |
+| NCVis+ | 0.379 | 0.391 | 0.956 | 0.951 | 0.739 | 0.704 | 0.837 | 4.61 / 5.34 / 3.64 |
+| DREAMS | 0.415 | 0.418 | 0.957 | 0.948 | 0.613 | 0.625 | 0.802 | 5.31 / 4.37 / 6.56 |
+| t-SNE (openTSNE) | 0.428 | 0.424 | **0.959** | 0.949 | 0.502 | 0.581 | 0.687 | 6.07 / **3.30** / 9.75 |
+| UMAP | 0.280 | 0.303 | 0.925 | 0.958 | 0.478 | 0.614 | 0.633 | 8.24 / 7.26 / 9.53 |
+| PaCMAP | 0.256 | 0.276 | 0.917 | 0.947 | 0.526 | 0.595 | 0.721 | 9.22 / 9.42 / 8.96 |
+| PCA | 0.099 | 0.110 | 0.813 | 0.930 | 0.690 | 0.629 | 0.816 | 9.54 / 12.84 / 5.15 |
 
-The GPU and CPU engines run the same recipe; their means agree to the third decimal (the table shows the GPU engine).
-All scores, the scripts and the commands to reproduce them are in [`bench/`](bench/README.md).
+Bold marks the best of the 14 methods; the highest continuity, 0.960, belongs to TorchDR UMAP, which is not listed
+here. These numbers are from AnchorMap 0.3.0. All scores, the scripts and the commands to reproduce them are in
+[`bench/`](bench/README.md).
 
-Speed, warm (the second fit in a process), median over 10 datasets of 1,440 to 100,000 points: AnchorMap 0.29 s on a GPU
-(RTX 5070 Ti; cuML UMAP 0.34 s, cuML t-SNE 0.61 s, MERIDIAN 1.67 s) and 2.4 s on 6 CPU cores (MERIDIAN 1.7 s, NCVis+
-1.9 s, UMAP 12 s, openTSNE 38 s). MNIST (70,000 points): 0.84 s on the GPU, 7.6 s on the CPU.
+Speed, warm (the second fit in a process), median over 10 datasets of 1,440 to 100,000 points: AnchorMap 0.27 s on a GPU
+(RTX 5070 Ti; cuML UMAP 0.34 s, cuML t-SNE 0.61 s) and 2.3 s on 4 CPU threads (NCVis+ 1.9 s, UMAP 12 s and openTSNE
+38 s on 6 threads). MNIST (70,000 points): 0.76 s on the GPU, 8.3 s on the CPU.
 
-The [project page](https://jacobgil.github.io/anchormap/) has the full tables, an 18-dataset gallery and the ablations.
+The [project page](https://jacobgil.github.io/anchormap/) has the full tables and a 17-dataset gallery.
 
 ## How it works
 
@@ -88,9 +91,9 @@ AnchorMap is t-SNE at its core, plus anchors that hold the large-scale layout:
 6. **Local refinement.** The finished map is refined in small overlapping windows. Points that are far apart in the data
    repel each other more, which clears false neighbours.
 
-Each part was tested by removing it on the 71 datasets. Every one improves at least one measure; some are trade-offs: the
-groups protect neighbourhoods at some cost in global distances, and the distances along the data improve geodesic structure
-at some cost in straight-line distances. The GPU engine is PyTorch with Triton
+Each part was tested by removing it on the 71 datasets of the earlier benchmark; the
+[project page](https://jacobgil.github.io/anchormap/) has the table. Some parts are trade-offs: without the anchors the
+map ranks higher on neighbour recall and much lower on global distances. The GPU engine is PyTorch with Triton
 kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
 
 ## Parameters

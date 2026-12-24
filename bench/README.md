@@ -1,8 +1,11 @@
 # Benchmark
 
 Every number on the [project page](https://jacobgil.github.io/anchormap/) and in the README comes from this folder.
-71 public datasets (images, text and LLM embeddings, single-cell RNA, tabular data, synthetic shapes), 15 methods, each
-library at its defaults, seed 0, and all maps scored by the same code.
+180 public datasets (images, text and LLM embeddings, single-cell RNA, tabular data, synthetic shapes), 14 methods, each
+library at its defaults, one run per dataset (seed 0), and all maps scored by the same code. The 180 are the 71 of the
+earlier benchmark (`datasets71.txt`) and 109 added since.
+
+The `anchormap` rows were produced with AnchorMap 0.3.0.
 
 - `results/scores.csv`: one row per dataset and method, the 7 scores below. `anchormap` is AnchorMap at its defaults
   (GPU engine).
@@ -33,15 +36,16 @@ more than 10,000 points).
 ## Ranks
 
 ```
-python bench/ranks71.py                  # reads results/scores.csv
+python bench/ranks180.py                 # reads results/scores.csv
 ```
 
-For each dataset and score, the 15 methods are ranked 1 (best) to 15, and the ranks are averaged over datasets. Local
+For each dataset and score, the 14 methods are ranked 1 (best) to 14, and the ranks are averaged over the 179 datasets
+on which every method finished. Local
 is the mean over the four local scores, global over the three global ones, overall over all seven.
 
 ## Reproduce
 
-Install the methods (CUDA GPU for AnchorMap's GPU engine, cuML, TorchDR and MERIDIAN on GPU):
+Install the methods (CUDA GPU for AnchorMap's GPU engine, cuML and TorchDR):
 
 ```
 bash bench/competitors.sh install
@@ -60,22 +64,23 @@ Run everything, then score and export:
 
 ```
 bash bench/competitors.sh run
-python bench/score_final.py --data 71 --methods '*'       # runs/final_scores.csv
+python bench/score_final.py --data 180 --methods '*'       # runs/final_scores.csv
 python bench/score_tc.py anchormap tsne umap ...          # runs/tc_scores.csv (trust, continuity)
 OURS=anchormap python bench/export_scores.py              # results/scores.csv
-python bench/ranks71.py
+python bench/ranks180.py
 ```
 
-`BENCH_RUNS=/some/folder` puts maps and score files elsewhere. The 71 datasets are listed in `datasets71.txt`.
+`BENCH_RUNS=/some/folder` puts maps and score files elsewhere. The 180 datasets are listed in `datasets180.txt`; the loaders are in `data.py` and, for names starting with `d2_`,
+`data_d2.py`.
 
 ## Speed
 
 `python bench/timing.py main <datasets>`: for each dataset and method, one warm-up run in the same process (compilation,
-CUDA context, caches), then the best of the timed runs. GPU: one NVIDIA RTX 5070 Ti. CPU: 6 cores. Times include the
+CUDA context, caches), then the best of the timed runs. GPU: one NVIDIA RTX 5070 Ti. CPU: 4 threads for AnchorMap, 6 for the other methods. Times include the
 neighbour search and moving the data to the GPU.
 
 ## Methods
 
 AnchorMap; openTSNE (t-SNE); DREAMS (berenslab/DREAMS, branch `tp`); UMAP; PaCMAP and LocalMAP (`pacmap`); TriMap;
-PHATE; UMATO; PCA; NCVis+ (SeanPedersen/ncvis-plus, commit `e2d6af1`); MERIDIAN 0.4.0 (GPU); cuML UMAP and cuML
+PHATE; UMATO; PCA; NCVis+ (SeanPedersen/ncvis-plus, commit `e2d6af1`); cuML UMAP and cuML
 t-SNE; TorchDR UMAP. Versions are pinned in `competitors.sh`.

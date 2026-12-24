@@ -10,7 +10,7 @@ Per dataset the data side is computed once and shared by every method (identical
   - centroid_spearman  class-mean distances (data vs map); only datasets with real classes
 Labels of scurve / swissroll / mammoth / torus are position bands, not classes: no cluster metrics there.
 
-    python bench/score_final.py [--data 71|core|ext|all|names...] [--methods glob ...]
+    python bench/score_final.py [--data 180|71|core|ext|all|names...] [--methods glob ...]
 """
 import argparse, fnmatch, glob, os, sys
 import numpy as np, pandas as pd, torch
@@ -101,7 +101,8 @@ def main():
     a = ap.parse_args()
     groups = {'core': list(tables.CORE), 'ext': list(tables.EXT)}
     groups['all'] = groups['core'] + groups['ext']
-    groups['71'] = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'datasets71.txt')).read().split()   # the published table
+    groups['71'] = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'datasets71.txt')).read().split()   # the earlier benchmark
+    groups['180'] = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'datasets180.txt')).read().split()   # the published table
     data = groups.get(a.data[0], a.data) if len(a.data) == 1 else a.data
     done = set()
     if os.path.exists(OUT):
