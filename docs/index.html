@@ -312,7 +312,7 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
 <section class="band" id="how"><div class="wrap">
  <div class="sec-head">
   <h2>t-SNE, plus anchors that hold the large-scale layout</h2>
-  <p>Five parts. Each step is linear in the number of points. Both engines run the same recipe: fused Triton kernels and CUDA graphs on the GPU, C++ with OpenMP on the CPU; their mean scores over the 180 datasets differ by 0.01 or less.</p>
+  <p>Five parts; the ablation table below shows what changing each one does on the 71 datasets of the earlier benchmark. Each step is linear in the number of points. Both engines run the same recipe: fused Triton kernels and CUDA graphs on the GPU, C++ with OpenMP on the CPU; their mean scores over the 180 datasets differ by 0.01 or less.</p>
   <p>New to dimensionality reduction? <a href="https://jacobgil.github.io/mapping-high-dimensional-data/">This short film</a> covers the history from PCA to AnchorMap.</p>
  </div>
  <div class="formbox" id="formBox">
@@ -330,7 +330,7 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
   <h3 style="font-size:24px;margin-bottom:6px" id="ablTitle">Ablations</h3>
   <p class="note" id="ablNote"></p>
   <div class="scroll"><table id="ablTab"></table></div>
-  
+  <p class="note" style="margin-top:10px">Without anchors the map ranks higher on neighbour recall and trustworthiness and becomes one of the weakest global methods (distance correlation rank 8.5 instead of 2.2). The cluster term alone recovers only part of that; removing it instead costs little except class-centre order. Switching the anchors on without a ramp, or starting from random positions, tears clusters: continuity falls from rank 7.7 to about 10. Fading the anchors out at the end buys neighbour recall and pays in distance correlation, and the geodesic target alone loses distance correlation. Two rows are trade-offs and not losses: a global weight of 21 and dropping the shared group updates both raise the global ranks and lower the local ones, which is why the first is offered as a preset and is not the default. Some choices are close calls, and we show them as such: a PCA start, perplexity weights alone and skipping the one-time group move rank within a few tenths of the full method, UMAP-style weights alone lose only continuity, and the final refinement mainly improves neighbour recall and trustworthiness.</p>
  </div>
 </div></section>
 
@@ -820,14 +820,14 @@ getJ('why/three.json').then(T3 => {
 getJ('why/ablation.json').then(A => {
   const full = A.rows.find(r => r.key === 'full');
   const C = [['knn', '10-NN recall'], ['trust', 'Trust'], ['cont', 'Continuity'], ['sp', 'Dist. Spearman'], ['demap', 'DEMaP'], ['centr', 'Class-centre order'], ['triplet', 'Group order']].filter(([k]) => full && full['rank_' + k] != null);
-  const NM = Array.isArray(A.methods) ? A.methods.length : (A.methods || 15);
-  $('#ablNote').textContent = `Average rank among ${NM} methods (AnchorMap with one part changed, against the other 14 methods; 1 is best) over ${A.datasets.length} datasets, GPU, seed 0. In brackets: the change from the full method; magenta is worse.`;
+  const NM = Array.isArray(A.methods) ? A.methods.length : (A.methods || 14);
+  $('#ablNote').textContent = `Average rank among ${NM} methods (AnchorMap with one part changed, against the other 13 methods; 1 is best) over ${A.datasets.length} datasets, GPU, seed 0. In brackets: the change from the full method; magenta is worse.`;
   const cell = (r, k) => { const rk = r['rank_' + k]; if (rk == null) return '<td>–</td>'; if (r.key === 'full') return `<td><b>${rk.toFixed(1)}</b></td>`;
     const d = r['d_rank_' + k], w = Math.min(50, Math.abs(d) / 2 * 50), z = Math.abs(d) < 0.05;
     return `<td>${rk.toFixed(1)} <span class="dr">(${z ? '±0' : (d > 0 ? '+' : '−') + Math.abs(d).toFixed(1)})</span><span class="db"><i style="${d > 0 ? `left:50%;width:${w}%;background:var(--route)` : `right:50%;width:${w}%;background:#3a8fbf`}"></i><b></b></span></td>`; };
   $('#ablTab').innerHTML = `<thead><tr><th></th>${C.map(([, l]) => `<th>${l}</th>`).join('')}</tr></thead><tbody>` +
     A.rows.map(r => `<tr class="${r.key === 'full' ? 'me' : ''}"><td>${esc(r.label)}</td>${C.map(([k]) => cell(r, k)).join('')}</tr>`).join('') + '</tbody>';
-}).catch(() => { $('#ablNote').textContent = 'The ablation runs for this version are still in progress.'; });
+}).catch(() => { $('#abl').hidden = true; });
 
 /* ---------- how it works ---------- */
 const STEPS = [
