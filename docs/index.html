@@ -193,7 +193,7 @@ svg text{paint-order:stroke;stroke:var(--land);stroke-width:4px;fill:var(--ink);
   <div class="instcol"><div class="inst"><code id="pipcmd">pip install anchormap</code><button id="copy" type="button">Copy</button></div>
    <div class="hlinks"><a href="#proof">Try the interactive demo ↓</a><a href="https://jacobgil.github.io/mapping-high-dimensional-data/">Watch the film (7 min)</a><a href="https://github.com/jacobgil/anchormap">GitHub</a></div></div>
  </div>
- <p class="sub"><span id="heroClaim">Across 180 public datasets at default settings, AnchorMap ranks <b>first of 14 methods</b> and moves the Pareto frontier of dimensionality reduction: on average it keeps more of the neighbours and more of the distances than any other method.</span> Dimensionality reduction for 2-D and 3-D maps, fast on GPU or CPU. <span class="by">By Jacob Gildenblat and Jens Pahnke.</span></p>
+ <p class="sub"><span id="heroClaim">Across 180 public datasets at default settings, AnchorMap ranks <b>first of 15 methods</b> and moves the Pareto frontier of dimensionality reduction: on average it keeps more of the neighbours and more of the distances than any other method.</span> Dimensionality reduction for 2-D and 3-D maps, fast on GPU or CPU. <span class="by">By Jacob Gildenblat and Jens Pahnke.</span></p>
  <div class="bigfig">
   <div class="bf"><canvas id="bf0" aria-label="Original data in 3-D"></canvas><span class="bfl">The data, in 3-D</span></div>
   <div class="bf me"><canvas id="bf1" aria-label="AnchorMap"></canvas><span class="bfl"><b>AnchorMap</b></span></div>
@@ -212,7 +212,7 @@ svg text{paint-order:stroke;stroke:var(--land);stroke-width:4px;fill:var(--ink);
  </div>
  <div>
   <div id="scat"></div>
-  <p class="note" style="margin-top:4px">Mean over 179 of 180 public datasets, every method at its defaults, one run each. One dataset on which one method did not finish is left out.</p>
+  <p class="note" style="margin-top:4px">Mean over 178 of 180 public datasets, every method at its defaults, one run each. Two datasets on which one method did not finish are left out.</p>
  </div>
 </div></section>
 
@@ -271,12 +271,12 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
 
 <section class="band sea" id="bench"><div class="wrap">
  <div class="sec-head">
-  <h2 id="benchTitle">First of 14 methods: first on global structure, second only to t-SNE on local structure</h2>
-  <p>180 public datasets: the 71 of the earlier benchmark and 109 added since. Every library at its defaults, one run per dataset (seed 0), all maps scored by the same code. Ranks and means use the 179 datasets on which all 14 methods finished. On each dataset and score the 14 methods are ranked 1 to 14; the ranks are then averaged. Local: LCMC, 10-NN recall, trustworthiness, continuity. Global: distance correlation, DEMaP, class-centre order.</p>
+  <h2 id="benchTitle">First of 15 methods: first on global structure, second only to t-SNE on local structure</h2>
+  <p>180 public datasets: the 71 of the earlier benchmark and 109 added since. Every library at its defaults, one run per dataset (seed 0), all maps scored by the same code. Ranks and means use the 178 datasets on which all 15 methods finished. On each dataset and score the 15 methods are ranked 1 to 15; the ranks are then averaged. Local: LCMC, 10-NN recall, trustworthiness, continuity. Global: distance correlation, DEMaP, class-centre order.</p>
  </div>
  <div class="two" id="rankBlock" style="margin-bottom:34px">
   <div><h3 style="margin-bottom:6px">Average rank, lower is better</h3><div class="lg"><span><i style="background:var(--route)"></i>overall</span><span><i style="background:var(--contour)"></i>local</span><span><i style="background:transparent;border:2px solid var(--ink)"></i>global</span></div><div id="rankPlot"></div></div>
-  <div><h3 style="margin-bottom:6px">Datasets won, of 179</h3><p class="note" style="margin:0 0 8px">How often AnchorMap scores higher than each method. Weak spots stay visible: continuity is where UMAP-style maps lead, t-SNE is more trustworthy on most datasets, and NCVis+ scores higher on distance correlation on a little over half of them (98 of 179), although AnchorMap's mean is higher.</p><div class="scroll"><table id="winTab" class="wt"></table></div></div>
+  <div><h3 style="margin-bottom:6px">Datasets won, of 178</h3><p class="note" style="margin:0 0 8px">How often AnchorMap scores higher than each method. Weak spots stay visible: continuity is where UMAP-style maps and MERIDIAN lead, t-SNE is more trustworthy on most datasets, and two methods score higher on distance correlation on a little over half of the datasets (NCVis+ on 98 of 178, MERIDIAN on 92), although AnchorMap's mean is higher. MERIDIAN also places the class centres better on 106 of 178.</p><div class="scroll"><table id="winTab" class="wt"></table></div></div>
  </div>
  <div class="rows" id="wins" style="display:none;align-content:start;max-width:760px;margin-bottom:28px"></div>
  <div class="scroll"><table id="qtab"></table></div>
@@ -367,6 +367,7 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
    <p><b>UMATO</b>: Jeon, Ko, Lee, Jo and Seo, <i>Uniform manifold approximation with two-phase optimization</i>, IEEE VIS (2022).</p>
    <p><b>DREAMS</b>: Kury, Kobak and Damrich, <i>DREAMS: Preserving both local and global structure in dimensionality reduction</i>, TMLR (2026).</p>
    <p><b>NCVis+</b>: <a href="https://github.com/SeanPedersen/ncvis-plus">github.com/SeanPedersen/ncvis-plus</a>, building on NCVis: Artemenkov and Panov, <i>NCVis: Noise contrastive approach for scalable visualization</i>, The Web Conference (2020).</p>
+   <p><b>MERIDIAN</b>: Tarashansky, <i>MERIDIAN: Multi-scale particle-mesh manifold embedding</i>, software v0.7.0 (2026), <a href="https://github.com/openevidence/meridian">github.com/openevidence/meridian</a>.</p>
    <p><b>cuML UMAP and t-SNE</b> (RAPIDS): Nolet et al., <i>Bringing UMAP closer to the speed of light with GPU acceleration</i>, AAAI 35 (2021). <b>TorchDR</b>: Van Assel et al., <a href="https://github.com/TorchDR/TorchDR">github.com/TorchDR/TorchDR</a> (2024). <b>PCA</b>: scikit-learn, Pedregosa et al., JMLR 12 (2011).</p>
   </div>
   <div>
@@ -395,7 +396,7 @@ const dec = (b, T) => { const s = atob(b), u = new Uint8Array(s.length); for (le
 const RAMP = ['#d6127e','#e2506a','#e07f4a','#c9a23f','#9fb653','#6fb38f','#7ab4c9','#b9d3dc'];
 const PAL = ['#1f6fb4','#e07b1a','#2c9a4a','#c9302c','#8a5bb5','#8c564b','#d6127e','#5f6b73','#a7a12a','#17a2b8','#0b3d6b','#b5651d','#5a8f29','#7a1f1f','#4b2e83','#c07a9b','#3e7f7a','#9c8a2e','#2a4d14','#6e3b1f'];
 const pal = (k, n) => n <= PAL.length ? PAL[k % PAL.length] : `hsl(${(k * 137.5) % 360} 55% 45%)`;
-const NAMES = {AnchorMap:'AnchorMap','AnchorMap CPU':'AnchorMap (CPU)',tsne:'t-SNE',umap:'UMAP',pacmap:'PaCMAP',localmap:'LocalMAP',trimap:'TriMap',phate:'PHATE',umato:'UMATO',dreams:'DREAMS',cuml_umap:'cuML UMAP',cuml_tsne:'cuML t-SNE',torchdr_umap:'TorchDR UMAP',pca:'PCA',ncvisplus:'NCVis+','NCVis+':'NCVis+'};
+const NAMES = {AnchorMap:'AnchorMap','AnchorMap CPU':'AnchorMap (CPU)',tsne:'t-SNE',umap:'UMAP',pacmap:'PaCMAP',localmap:'LocalMAP',trimap:'TriMap',phate:'PHATE',umato:'UMATO',dreams:'DREAMS',cuml_umap:'cuML UMAP',cuml_tsne:'cuML t-SNE',torchdr_umap:'TorchDR UMAP',pca:'PCA',ncvisplus:'NCVis+',meridian:'MERIDIAN','NCVis+':'NCVis+',MERIDIAN:'MERIDIAN'};
 const cache = {};
 const getJ = async u => cache[u] || (cache[u] = fetch(u).then(r => { if (!r.ok) throw new Error(u); return r.json(); }));
 
@@ -677,7 +678,7 @@ getJ('results.json').then(R => {
     $('#rankPlot').innerHTML = `<svg viewBox="0 0 ${W} ${Hh}" role="img" aria-label="Average ranks of ${ms.length} methods">${g}</svg>`;
   } else $('#rankBlock').hidden = true; } catch (e) { console.error(e); $('#rankBlock').hidden = true; }
   try { const WN = R.wins || (R.ranks && R.ranks.wins); if (WN) { R.wins = WN;
-    const comp = ['tsne', 'umap', 'ncvisplus', 'dreams'].filter(k => R.wins[k]), n = R.n_datasets || 71;
+    const comp = ['tsne', 'umap', 'ncvisplus', 'meridian', 'dreams'].filter(k => R.wins[k]), n = R.n_datasets || 71;
     const LB = {LCMC: 'LCMC', kNN10: '10-NN recall', trust: 'Trustworthiness', cont: 'Continuity', Spear: 'Distance correlation', DEMaP: 'DEMaP', centr: 'Class-centre order'};
     const grp = [['Local', ['LCMC', 'kNN10', 'trust', 'cont']], ['Global', ['Spear', 'DEMaP', 'centr']]];
     $('#winTab').innerHTML = `<thead><tr><th></th>${comp.map(k => `<th>vs ${esc(NAMES[k] || k)}</th>`).join('')}</tr></thead><tbody>` + grp.map(([gname, ks]) => `<tr><td class="gl" colspan="${comp.length + 1}">${gname}</td></tr>` + ks.map(k => `<tr><td>${LB[k]}</td>${comp.map(c => { const w = R.wins[c][k]; if (w == null) return '<td>–</td>'; const f = w / n;
@@ -698,8 +699,8 @@ getJ('results.json').then(R => {
     ms.forEach((m, i) => { const me = m.startsWith('AnchorMap'), cx = X(Math.max(x0, xs[i])), cy = Y(Math.max(y0, ys[i]));
       s += `<circle cx="${cx}" cy="${cy}" r="${me ? 7 : 5}" fill="${me ? 'var(--route)' : 'var(--muted)'}"/>`;
       const OFF = {AnchorMap: [-14, -3, 'end'], tsne: [-10, 18, 'end'], localmap: [9, 1, 'start'], torchdr_umap: [8, -9, 'start'], umap: [-8, 18, 'end'],
-        cuml_umap: [9, 5, 'start'], cuml_tsne: [9, 5, 'start'], dreams: [10, 17, 'start'], ncvisplus: [-10, 18, 'end'], 'NCVis+': [-10, 18, 'end']}, o = OFF[m] || [10, -8, 'start'];
-      if (W > 520 || me || ['tsne', 'umap', 'pca', 'dreams', 'ncvisplus', 'NCVis+'].includes(m))
+        cuml_umap: [9, 5, 'start'], cuml_tsne: [9, 5, 'start'], dreams: [10, 17, 'start'], ncvisplus: [-10, 18, 'end'], 'NCVis+': [-10, 18, 'end'], meridian: [-10, 21, 'end'], MERIDIAN: [-10, 21, 'end']}, o = OFF[m] || [10, -8, 'start'];
+      if (W > 520 || me || ['tsne', 'umap', 'pca', 'dreams', 'ncvisplus', 'meridian', 'NCVis+', 'MERIDIAN'].includes(m))
         s += `<text x="${cx + o[0]}" y="${cy + o[1]}" text-anchor="${o[2]}"${me ? ' style="font-weight:800;font-size:16px"' : ''}>${esc(NAMES[m] || m)}</text>`; });
     box.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${s}</svg>`;
   };
@@ -819,8 +820,8 @@ getJ('why/three.json').then(T3 => {
 getJ('why/ablation.json').then(A => {
   const full = A.rows.find(r => r.key === 'full');
   const C = [['knn', '10-NN recall'], ['trust', 'Trust'], ['cont', 'Continuity'], ['sp', 'Dist. Spearman'], ['demap', 'DEMaP'], ['centr', 'Class-centre order'], ['triplet', 'Group order']].filter(([k]) => full && full['rank_' + k] != null);
-  const NM = Array.isArray(A.methods) ? A.methods.length : (A.methods || 14);
-  $('#ablNote').textContent = `Average rank among ${NM} methods (AnchorMap with one part changed, against the other 13 methods; 1 is best) over ${A.datasets.length} datasets, GPU, seed 0. In brackets: the change from the full method; magenta is worse.`;
+  const NM = Array.isArray(A.methods) ? A.methods.length : (A.methods || 15);
+  $('#ablNote').textContent = `Average rank among ${NM} methods (AnchorMap with one part changed, against the other 14 methods; 1 is best) over ${A.datasets.length} datasets, GPU, seed 0. In brackets: the change from the full method; magenta is worse.`;
   const cell = (r, k) => { const rk = r['rank_' + k]; if (rk == null) return '<td>–</td>'; if (r.key === 'full') return `<td><b>${rk.toFixed(1)}</b></td>`;
     const d = r['d_rank_' + k], w = Math.min(50, Math.abs(d) / 2 * 50), z = Math.abs(d) < 0.05;
     return `<td>${rk.toFixed(1)} <span class="dr">(${z ? '±0' : (d > 0 ? '+' : '−') + Math.abs(d).toFixed(1)})</span><span class="db"><i style="${d > 0 ? `left:50%;width:${w}%;background:var(--route)` : `right:50%;width:${w}%;background:#3a8fbf`}"></i><b></b></span></td>`; };
