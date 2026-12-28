@@ -28,7 +28,7 @@ LR = 0.5               # step on the gradient of a row whose affinities sum to 1
 MOMENTUM = 0.8
 MAX_STEP = 1.0         # largest move per iteration (map units)
 SAME_ROW = 1e-3        # a row closer to a fitted row than this share of that row's neighbour distance takes its place
-FLAT_MAX = 100_000     # CPU search: exact up to this many fitted points, inverted lists above
+FLAT_MAX = 30_000      # CPU search: exact up to this many fitted points, inverted lists above
 CHUNK = 4096           # rows placed together (memory only: rows do not interact)
 GRID = {2: (0.25, 1024), 3: (0.5, 128)}        # dim: (smallest cell in map units, most nodes per axis)
 
