@@ -11,11 +11,11 @@ if _sys.platform == 'darwin':
     # process abort with "OMP: Error #15" unless this is set. They are not used concurrently here.
     _os.environ.setdefault('KMP_DUPLICATE_LIB_OK', 'TRUE')
 
-from anchormap._api import AnchorMap
+from anchormap._api import AnchorMap, NotFittedError
 from anchormap._params import PRESETS
 
 __version__ = "0.3.0"
-__all__ = ['AnchorMap', 'PRESETS', 'embed']
+__all__ = ['AnchorMap', 'NotFittedError', 'PRESETS', 'embed']
 
 
 def embed(X, **params):
