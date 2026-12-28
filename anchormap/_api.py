@@ -235,7 +235,8 @@ class AnchorMap:
 
         Each row gets its nearest fitted points (same preparation, PCA and neighbour weights as in fit), starts at
         their weighted mean position and is then moved by the attraction to them and the repulsion from the fitted
-        points. Rows do not act on each other: the position of a row is the same whatever else is in X. Rows that
+        points; on 2-D maps it is finally placed at the densest spot of its closest neighbours' positions and
+        refined as fit's polish refines a fitted point. Rows do not act on each other: the position of a row is the same whatever else is in X. Rows that
         equal a fitted row (to rounding) get that row's position, so `transform` of the fitted data returns
         `embedding_`. Nothing is random.
 

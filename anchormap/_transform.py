@@ -10,7 +10,14 @@ A new row
  2. starts at the affinity-weighted mean of its neighbours' positions;
  3. is then moved by the forces of the fit's local (t-SNE) objective against the fitted points, which stay where they
     are: attraction to its neighbours, repulsion from all fitted points (read from a grid that is computed once from
-    the fitted map, so no n x m matrix is built), with the normalisation of the fitted map.
+    the fitted map, so no n x m matrix is built), with the normalisation of the fitted map;
+ 4. (2-D maps) is then placed at the local scale of the map. Where the fitted points lie much closer together than the
+    kernel's width (1 map unit; dense clusters), step 3 cannot tell a row's neighbours apart: its attraction is a
+    spring to their mean position, which can lie between the groups the neighbours sit in. So the row goes to the
+    densest spot of its closest neighbours' positions (the same attraction with the kernel's width set to the local
+    spacing of the map, started from the best of the neighbours' positions and of step 3's result), and, when fit ended
+    with the window polish, is refined as the polish refines a fitted point: inside its window of the fitted map,
+    pulled to its nearest data neighbours among the window's members, pushed from every member, held near its start.
 New rows do not act on each other, so the position of a row does not depend on what else is in the batch. A row that
 equals a fitted row (to rounding) takes that row's position. Nothing is random.
 
@@ -31,6 +38,12 @@ SAME_ROW = 1e-3        # a row closer to a fitted row than this share of that ro
 FLAT_MAX = 30_000      # CPU search: exact up to this many fitted points, inverted lists above
 CHUNK = 4096           # rows placed together (memory only: rows do not interact)
 GRID = {2: (0.25, 1024), 3: (0.5, 128)}        # dim: (smallest cell in map units, most nodes per axis)
+WINDOW = 512           # step 4: points per window of the fitted map (the window polish of fit: size)
+PASSES = 4             # rotations of the windows (the window polish of fit: passes)
+LOCAL_K = 15           # nearest data neighbours of a row in step 4 (the window polish of fit: k)
+SHIFT = 5              # mean-shift steps toward the densest spot of the neighbours' positions
+SCALE_SAMPLE = 64      # members per window whose kernel mass sets the window's scale
+LOCAL_CHUNK = 1024     # rows of step 4 handled together on the CPU (memory only)
 
 
 def compose(steps):
@@ -58,7 +71,7 @@ def make_reference(engine_ref, prep_basis, Y, p, exaggeration, n_features):
                 scale=np.ascontiguousarray(engine_ref['scale'], np.float32), W=W, b=b, k=k,
                 close=int(min(p['local_neighbors'], k)), perplexity=float(p['perplexity']),
                 local_mix=float(p['local_mix']), top=int(p['aff_top'] or 0), exaggeration=float(exaggeration),
-                n_features=int(n_features))
+                n_features=int(n_features), polish=dict(p['polish']) if p.get('polish') and Y.shape[1] == 2 else None)
 
 
 def project(X, ref):
@@ -135,6 +148,181 @@ class Field:
 
     def clamp(self, Y):
         return np.minimum(np.maximum(Y, self.lo), self.lo + (self.G - 1) * self.h)
+
+
+# ---- step 4: windows of the fitted map (2-D) ----
+
+class Windows:
+    """The fitted 2-D map cut into windows the way fit's final polish cuts it: the leaves of a balanced k-d split
+    (median cuts, alternating axes) into at most WINDOW points, once per rotation of the map. Built once per model from
+    the fitted positions only. Per rotation p: R[p] the rotation, thr[p] the cuts (heap order), leaf[p] the window of
+    every fitted point, members[p] [windows, most members] the fitted points of every window (-1: none), h[p] the
+    window's scale (NaN until `scale` computes it): the kernel width at which a member has a Cauchy mass of LOCAL_K."""
+
+    def __init__(self, Y, size=WINDOW, passes=PASSES):
+        Y = np.asarray(Y, np.float32)
+        n = len(Y)
+        self.Y = Y
+        self.levels = 0 if n < 2 * size else int(np.ceil(np.log2(n / size)))
+        self.R, self.thr, self.leaf, self.members, self.h = [], [], [], [], []
+        L = 2 ** self.levels
+        for p in range(passes):
+            a = np.pi * p / (2 * passes)
+            R = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]], np.float32)
+            Yp = Y @ R
+            thr = np.zeros(max(L - 1, 1), np.float32); node = np.zeros(n, np.int64)
+            rank = []                                               # rank / n of every point along each axis
+            for a_ in range(2 if self.levels else 0):
+                r_ = np.empty(n); r_[np.argsort(Yp[:, a_], kind='stable')] = np.arange(n) / n
+                rank.append(r_)
+            for lev in range(self.levels):
+                v = Yp[:, lev % 2]
+                o = np.argsort(node + rank[lev % 2])                # by node, then by coordinate
+                cnt = np.bincount(node, minlength=2 ** lev); start = np.cumsum(cnt) - cnt
+                half = (cnt + 1) // 2                               # the first half takes the extra point
+                so = node[o]; pos = np.arange(n) - start[so]
+                last = start + half - 1
+                thr[2 ** lev - 1 + np.arange(2 ** lev)] = v[o[np.minimum(last, n - 1)]]
+                node[o] = 2 * so + (pos >= half[so])
+            cnt = np.bincount(node, minlength=L); start = np.cumsum(cnt) - cnt
+            o = np.argsort(node, kind='stable')
+            mem = np.full((L, int(cnt.max())), -1, np.int32)
+            mem[node[o], np.arange(n) - start[node[o]]] = o
+            self.R.append(R); self.thr.append(thr); self.leaf.append(node.astype(np.int32)); self.members.append(mem)
+            self.h.append(np.full(L, np.nan, np.float32))
+
+    def find(self, p, Yq):
+        """Window of every position in Yq under rotation p."""
+        Yp = Yq @ self.R[p]
+        node = np.zeros(len(Yq), np.int64)
+        for lev in range(self.levels):
+            node = 2 * node + (Yp[:, lev % 2] > self.thr[p][2 ** lev - 1 + node])
+        return node
+
+    def scale(self, p, leaves):
+        """Scales of the windows `leaves` of rotation p (computed on first use, then kept)."""
+        h = self.h[p]
+        todo = np.unique(leaves[np.isnan(h[leaves])])
+        for s in range(0, len(todo), 64):
+            lv = todo[s:s + 64]
+            mem = self.members[p][lv]; ok = mem >= 0; cnt = ok.sum(1)
+            yw = self.Y[np.maximum(mem, 0)].astype(np.float64)                        # [b, W, 2]
+            c = (yw * ok[:, :, None]).sum(1) / cnt[:, None]
+            spread = (((yw - c[:, None]) ** 2).sum(2) * ok).sum(1) / cnt
+            h0 = np.sqrt(np.maximum(spread * (LOCAL_K / cnt), 1e-12))
+            pick = (np.arange(SCALE_SAMPLE)[None, :] * cnt[:, None]) // SCALE_SAMPLE  # members spread over the window
+            ys = np.take_along_axis(yw, pick[:, :, None], 1)                         # [b, S, 2]
+            r2 = ((ys[:, :, None, :] - yw[:, None, :, :]) ** 2).sum(3)                # [b, S, W]
+            lo, hi = np.log(h0) - 3, np.log(h0) + 3
+            for _ in range(8):
+                mid = (lo + hi) / 2
+                mass = ((ok[:, None, :] / (1.0 + r2 * np.exp(-2 * mid)[:, None, None])).sum(2) - 1.0).mean(1)
+                big = mass > LOCAL_K
+                hi = np.where(big, mid, hi); lo = np.where(big, lo, mid)
+            h[lv] = np.exp((lo + hi) / 2)
+        return h[leaves]
+
+
+def fuzzy_np(d, ok):
+    """Row-normalised UMAP-style weights from sorted neighbour distances d [m, k] (as the polish of fit); entries
+    with ok False get weight 0."""
+    k = d.shape[1]
+    ds = np.where(ok, np.maximum(d - d[:, :1], 0.0), 0.0)
+    lo = np.full((len(d), 1), 1e-6); hi = np.maximum(ds.max(1, keepdims=True), 1e-3) * 8
+    tgt = np.log2(np.maximum(ok.sum(1, keepdims=True), 2))
+    for _ in range(16):
+        mid = (lo + hi) / 2
+        val = (np.exp(-ds / mid) * ok).sum(1, keepdims=True)
+        lo = np.where(val < tgt, mid, lo); hi = np.where(val >= tgt, mid, hi)
+    w = np.exp(-ds / ((lo + hi) / 2)) * ok
+    return w / np.maximum(w.sum(1, keepdims=True), 1e-30)
+
+
+def densest_np(y, I, D, ref, win):
+    """Step 4, first part: from the positions y [m, 2] of step 3 to the densest spot of the closest neighbours'
+    positions. Energy of a position: sum_j w_j log(1 + d_j^2 / h^2) over the LOCAL_K nearest fitted points (fuzzy
+    weights w), h the scale of the map around them. The best of y and the neighbours' positions, then SHIFT
+    mean-shift steps."""
+    k = min(LOCAL_K, I.shape[1])
+    nb = I[:, :k]
+    w = fuzzy_np(D[:, :k].astype(np.float64), np.ones((len(I), k), bool))
+    yn = ref['Y'][nb].astype(np.float64)
+    h = np.median(win.scale(0, win.leaf[0][nb].reshape(-1)).reshape(nb.shape), 1).astype(np.float64)[:, None]
+    cand = np.concatenate([y[:, None, :].astype(np.float64), yn], 1)                   # [m, 1 + k, 2]
+    d2 = ((cand[:, :, None, :] - yn[:, None, :, :]) ** 2).sum(3)
+    E = (w[:, None, :] * np.log1p(d2 / (h * h)[:, :, None])).sum(2)
+    y = cand[np.arange(len(I)), E.argmin(1)]
+    for _ in range(SHIFT):
+        q = w / (1.0 + ((y[:, None, :] - yn) ** 2).sum(2) / (h * h))
+        y = (q[:, :, None] * yn).sum(1) / q.sum(1, keepdims=True)
+    return y.astype(np.float32)
+
+
+def window_neighbours(I, D, in_window):
+    """The LOCAL_K nearest of a row's neighbours that lie in its window: (indices [m, K], distances, found)."""
+    k = min(LOCAL_K, I.shape[1])
+    o = np.argsort(~in_window, axis=1, kind='stable')[:, :k]
+    return np.take_along_axis(I, o, 1), np.take_along_axis(D, o, 1), np.take_along_axis(in_window, o, 1)
+
+
+def kernel_power(dk, ok):
+    """Exponent nu of the kernel 1 / (1 + r^nu), r the squared distance (as the polish of fit): 1 in high dimension,
+    up to 2 where the data are a 2-D sheet; the dimension is estimated from the row's neighbour distances."""
+    last = np.take_along_axis(dk, np.maximum(ok.sum(1, keepdims=True) - 1, 0), 1)
+    use = ok & (dk > 2e-3 * last) & (dk < last)
+    lg = np.where(use, np.log(np.maximum(last, 1e-12) / np.maximum(dk, 1e-12)), 0.0)
+    dim = use.sum(1) / np.maximum(lg.sum(1), 1e-9)
+    return np.where(use.sum(1) >= 3, 1.0 + np.clip((2.0 / np.maximum(dim, 2.0)) ** 2, 0.0, 1.0), 1.0)[:, None]
+
+
+def refine_np(y, I, D, ref, win):
+    """Step 4, second part: the window polish of fit for new rows (the fitted points do not move)."""
+    pol = ref['polish']
+    Yr = ref['Y']
+    steps, lr, tether, rep_w = int(pol['steps']), float(pol['lr']), float(pol['tether']), float(pol['rep_w'])
+    y = y.astype(np.float32).copy()
+    for p in range(len(win.R)):
+        leaf = win.find(p, y)
+        h = win.scale(p, leaf)[:, None]
+        mem = win.members[p][leaf]; okm = mem >= 0
+        # window units, measured from the row's start (small numbers: float32 is enough)
+        zw = (Yr[np.maximum(mem, 0)] - y[:, None, :]) / h[:, :, None]                 # [m, W, 2]
+        nb, dk, ok = window_neighbours(I, D, win.leaf[p][I] == leaf[:, None])
+        w = fuzzy_np(dk.astype(np.float64), ok).astype(np.float32)
+        nu = kernel_power(dk.astype(np.float64), ok).astype(np.float32)
+        zn = (Yr[nb] - y[:, None, :]) / h[:, :, None]
+        z = np.zeros_like(y)
+        m = np.zeros_like(z); v = np.zeros((len(z), 1), np.float32)
+        for t in range(steps):
+            dd = z[:, None, :] - zw
+            r = np.maximum((dd * dd).sum(2), 1e-12)
+            rp = r ** nu                                    # r^nu once; r^(nu - 1) = r^nu / r
+            q = okm / (1.0 + rp)
+            rs = ((nu * rp / r * q * q)[:, :, None] * dd).sum(1)
+            dn = z[:, None, :] - zn
+            rn = np.maximum((dn * dn).sum(2), 1e-12)
+            rp = rn ** nu
+            qn = nu * rp / rn / (1.0 + rp)
+            f = ((w * qn)[:, :, None] * dn).sum(1) - (rep_w / LOCAL_K) * rs + tether * z
+            m = 0.8 * m + 0.2 * f
+            v = 0.95 * v + 0.05 * (f * f).sum(1, keepdims=True)
+            z = z - lr * (1.0 - (t / steps) ** 2) * m / (np.sqrt(v) + 1e-6)
+        y = (y + z * h).astype(np.float32)
+    return y
+
+
+def local_np(y, I, D, ref, cache):
+    """Step 4 for the positions y of step 3."""
+    win = cache.get('windows')
+    if win is None:
+        win = cache['windows'] = Windows(ref['Y'])
+    out = np.empty_like(y)
+    for s in range(0, len(y), LOCAL_CHUNK):
+        e = s + LOCAL_CHUNK
+        out[s:e] = densest_np(y[s:e], I[s:e], D[s:e], ref, win)
+        if ref.get('polish'):
+            out[s:e] = refine_np(out[s:e], I[s:e], D[s:e], ref, win)
+    return out
 
 
 # ---- CPU search and iterations ----
@@ -243,7 +431,7 @@ def place_np(I, P, ref, field, n_iter=N_ITER):
     return out
 
 
-def transform(X, ref, device, cache, threads=None, n_iter=N_ITER):
+def transform(X, ref, device, cache, threads=None, n_iter=N_ITER, local=True):
     """(positions [m, dim] float32, novelty [m] float32) of the rows X (validated, float32)."""
     Z = project(X, ref)
     field = cache.get('field')
@@ -251,12 +439,14 @@ def transform(X, ref, device, cache, threads=None, n_iter=N_ITER):
         field = cache['field'] = Field(ref['Y'])
     if device == 'cuda':
         from anchormap import _transform_gpu as TG
-        I, D, Y = TG.place(Z, ref, field, cache, n_iter)
+        I, D, Y = TG.place(Z, ref, field, cache, n_iter, local)
     else:
         from anchormap import _cpu_kernels as CK
         threads = int(threads or CK.default_threads())
         I, D = neighbours_np(Z, ref, cache, threads)
         Y = place_np(I, affinities_np(D, ref, threads), ref, field, n_iter)
+        if Y.shape[1] == 2 and local:
+            Y = local_np(Y, I, D, ref, cache)
     same = D[:, 0] <= SAME_ROW * ref['scale'][I[:, 0]]
     Y[same] = ref['Y'][I[same, 0]]
     return Y, novelty(I, D, ref)

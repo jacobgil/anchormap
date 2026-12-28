@@ -61,7 +61,105 @@ class _Field:
         return (w[:, :, None] * v).sum(1)
 
 
-def place(Z, ref, field, cache, n_iter):
+def _windows(ref, cache, dev):
+    """The windows of step 4 (_transform.Windows, built on the CPU once per model) and their arrays on the device."""
+    win = cache.get('windows')
+    if win is None:
+        win = cache['windows'] = T.Windows(ref['Y'])
+    wd = cache.get('windows_dev')
+    if wd is None:
+        wd = cache['windows_dev'] = dict(R=[torch.as_tensor(r, device=dev) for r in win.R],
+                                         thr=[torch.as_tensor(t, device=dev) for t in win.thr],
+                                         leaf=[torch.as_tensor(l, device=dev).long() for l in win.leaf],
+                                         members=[torch.as_tensor(m, device=dev).long() for m in win.members])
+    return win, wd
+
+
+def _find(win, wd, p, y):
+    yp = y @ wd['R'][p]
+    node = torch.zeros(len(y), dtype=torch.long, device=y.device)
+    for lev in range(win.levels):
+        node = 2 * node + (yp[:, lev % 2] > wd['thr'][p][2 ** lev - 1 + node]).long()
+    return node
+
+
+def _scale(win, p, leaves):
+    """Window scales (kept by `win`, computed on the CPU on first use) for a tensor of windows."""
+    return torch.as_tensor(win.scale(p, leaves.cpu().numpy()), device=leaves.device)
+
+
+def _fuzzy(d, ok):
+    ds = torch.where(ok, (d - d[:, :1]).clamp_min(0.0), torch.zeros_like(d))
+    lo = torch.full_like(ds[:, :1], 1e-6); hi = ds.max(1, keepdim=True).values.clamp_min(1e-3) * 8
+    tgt = torch.log2(ok.sum(1, keepdim=True).clamp_min(2).to(d.dtype))
+    for _ in range(16):
+        mid = (lo + hi) / 2
+        val = (torch.exp(-ds / mid) * ok).sum(1, keepdim=True)
+        lo = torch.where(val < tgt, mid, lo); hi = torch.where(val >= tgt, mid, hi)
+    w = torch.exp(-ds / ((lo + hi) / 2)) * ok
+    return w / w.sum(1, keepdim=True).clamp_min(1e-30)
+
+
+def densest(y, idx, dist, yr, win, wd):
+    """_transform.densest_np on the device (float64 for the energies, as there)."""
+    k = min(T.LOCAL_K, idx.shape[1])
+    nb = idx[:, :k]
+    w = _fuzzy(dist[:, :k].double(), torch.ones_like(nb, dtype=torch.bool))
+    yn = yr[nb].double()
+    hs = _scale(win, 0, wd['leaf'][0][nb].reshape(-1)).reshape(nb.shape).double().sort(1).values
+    h = (hs[:, (k - 1) // 2:(k - 1) // 2 + 1] + hs[:, k // 2:k // 2 + 1]) / 2          # the median, as NumPy's
+    cand = torch.cat([y[:, None, :].double(), yn], 1)
+    d2 = ((cand[:, :, None, :] - yn[:, None, :, :]) ** 2).sum(3)
+    E = (w[:, None, :] * torch.log1p(d2 / (h * h)[:, :, None])).sum(2)
+    y = cand[torch.arange(len(y), device=y.device), E.argmin(1)]
+    for _ in range(T.SHIFT):
+        q = w / (1.0 + ((y[:, None, :] - yn) ** 2).sum(2) / (h * h))
+        y = (q[:, :, None] * yn).sum(1) / q.sum(1, keepdim=True)
+    return y.float()
+
+
+def refine(y, idx, dist, yr, pol, win, wd):
+    """_transform.refine_np on the device."""
+    steps, lr, tether, rep_w = int(pol['steps']), float(pol['lr']), float(pol['tether']), float(pol['rep_w'])
+    k = min(T.LOCAL_K, idx.shape[1])
+    for p in range(len(win.R)):
+        leaf = _find(win, wd, p, y)
+        h = _scale(win, p, leaf)[:, None]
+        mem = wd['members'][p][leaf]; okm = mem >= 0
+        zw = (yr[mem.clamp_min(0)] - y[:, None, :]) / h[:, :, None]
+        inw = wd['leaf'][p][idx] == leaf[:, None]
+        o = torch.sort((~inw).to(torch.uint8), dim=1, stable=True).indices[:, :k]
+        nb = idx.gather(1, o); dk = dist.gather(1, o).double(); ok = inw.gather(1, o)
+        w = _fuzzy(dk, ok).float()
+        last = dk.gather(1, (ok.sum(1, keepdim=True) - 1).clamp_min(0))
+        use = ok & (dk > 2e-3 * last) & (dk < last)
+        lg = torch.where(use, torch.log(last.clamp_min(1e-12) / dk.clamp_min(1e-12)), torch.zeros_like(dk))
+        dim = use.sum(1) / lg.sum(1).clamp_min(1e-9)
+        nu = torch.where(use.sum(1) >= 3, 1.0 + (2.0 / dim.clamp_min(2.0)).square().clamp(0.0, 1.0), torch.ones_like(dim)).float()[:, None]
+        zn = (yr[nb] - y[:, None, :]) / h[:, :, None]
+        z = torch.zeros_like(y); m = torch.zeros_like(y); v = torch.zeros(len(y), 1, device=y.device)
+        for t in range(steps):
+            dd = z[:, None, :] - zw
+            r = (dd * dd).sum(2).clamp_min(1e-12)
+            rp = r ** nu                                    # r^nu once; r^(nu - 1) = r^nu / r
+            q = okm / (1.0 + rp)
+            rs = ((nu * rp / r * q * q)[:, :, None] * dd).sum(1)
+            dn = z[:, None, :] - zn
+            rn = (dn * dn).sum(2).clamp_min(1e-12)
+            rp = rn ** nu
+            qn = nu * rp / rn / (1.0 + rp)
+            f = ((w * qn)[:, :, None] * dn).sum(1) - (rep_w / T.LOCAL_K) * rs + tether * z
+            m = 0.8 * m + 0.2 * f
+            v = 0.95 * v + 0.05 * (f * f).sum(1, keepdim=True)
+            z = z - lr * (1.0 - (t / steps) ** 2) * m / (v.sqrt() + 1e-6)
+        y = y + z * h
+    return y
+
+
+LOCAL_CHUNK = 8192     # rows of step 4 handled together (memory only)
+
+
+def place(Z, ref, field, cache, n_iter, local=True):
     """(neighbour indices, distances, positions) as NumPy arrays."""
     dev = 'cuda'
     with torch.no_grad():
@@ -85,5 +183,12 @@ def place(Z, ref, field, cache, n_iter):
                 v = T.MOMENTUM * v - T.LR * gains * g
                 v = v * (T.MAX_STEP / v.norm(dim=1, keepdim=True).clamp_min(1e-12)).clamp_max(1.0)
                 y = (y + v).maximum(fd.lo).minimum(fd.hi)
+            if local and yr.shape[1] == 2:
+                win, wd = _windows(ref, cache, dev)
+                for t in range(0, len(y), LOCAL_CHUNK):
+                    e = t + LOCAL_CHUNK
+                    y[t:e] = densest(y[t:e], idx[t:e], dist[t:e], yr, win, wd)
+                    if ref.get('polish'):
+                        y[t:e] = refine(y[t:e], idx[t:e], dist[t:e], yr, ref['polish'], win, wd)
             I[s:s + CHUNK] = idx.cpu().numpy(); D[s:s + CHUNK] = dist.cpu().numpy(); Y[s:s + CHUNK] = y.cpu().numpy()
     return I, D, Y

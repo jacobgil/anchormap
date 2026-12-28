@@ -219,3 +219,75 @@ def test_field_matches_direct_sums():
         d = Y[:, None, :].astype(np.float64) - Y[None]
         z = ((1.0 / (1.0 + (d ** 2).sum(2))).sum(1) - 1.0).mean()
         assert abs(f.z - z) < 0.05 * z
+
+
+def nested_clusters(n, d=50, seed=0):
+    """Dense Gaussian clusters in groups (4 families of 3): the map packs each far tighter than the kernel's width."""
+    r = np.random.default_rng(seed)
+    c = np.concatenate([f + r.normal(0, 3, (3, d)) for f in r.normal(0, 10, (4, d))])
+    return (c[r.integers(0, len(c), n)] + r.normal(size=(n, d))).astype(np.float32)
+
+
+def shared_neighbours(Q, R, Yq, Yr, k=10):
+    """Mean share of each row's k nearest rows of R (data) among its k nearest on the map."""
+    def nearest(A, B):
+        A, B = A.astype(np.float64), B.astype(np.float64)
+        return np.argsort((A ** 2).sum(1)[:, None] + (B ** 2).sum(1)[None] - 2 * A @ B.T, 1)[:, :k]
+    return float(np.mean([len(np.intersect1d(a, b)) / k for a, b in zip(nearest(Q, R), nearest(Yq, Yr))]))
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_dense_clusters_keep_neighbours(device):
+    # where the fitted points lie closer together than the kernel's width, the forces of step 3 leave a new row at the
+    # mean of its neighbours' positions; step 4 puts it among them
+    X = nested_clusters(6400)
+    Xtr, Xte = X[:6000], X[6000:]
+    m = AnchorMap(device=device, n_jobs=2).fit(Xtr)
+    Y = m.transform(Xte)
+    plain, _ = T.transform(Xte, m._ref, device, m._cache, threads=2, local=False)
+    with_local = shared_neighbours(Xte, Xtr, Y, m.embedding_)
+    without = shared_neighbours(Xte, Xtr, plain, m.embedding_)
+    fitted_rows = shared_neighbours(Xtr[:400], Xtr[400:], m.embedding_[:400], m.embedding_[400:])
+    assert with_local > without + 0.015
+    assert with_local > 0.6 * fitted_rows
+    # placed rows are spaced like fitted ones, not stacked on them
+    from scipy.spatial import cKDTree
+    tree = cKDTree(m.embedding_)
+    assert np.median(tree.query(Y, 1)[0]) > 0.3 * np.median(tree.query(m.embedding_, 2)[0][:, 1])
+
+
+def test_windows_partition_the_map():
+    rng = np.random.default_rng(0)
+    Y = (rng.normal(size=(5000, 2)) * [30, 8]).astype(np.float32)
+    w = T.Windows(Y)
+    assert w.levels == 4 and len(w.R) == T.PASSES
+    for p in range(T.PASSES):
+        mem = w.members[p]
+        assert mem.shape[0] == 16 and mem.shape[1] <= T.WINDOW
+        assert np.array_equal(np.sort(mem[mem >= 0]), np.arange(5000))          # every point in exactly one window
+        assert ((mem >= 0).sum(1) >= 5000 // 16).all()                           # balanced
+        assert (w.leaf[p][mem[3, :10]] == 3).all()
+        # a position is sent to the window that holds the fitted points around it
+        assert (w.find(p, Y) == w.leaf[p]).mean() > 0.99
+        h = w.scale(p, np.arange(16))
+        assert np.isfinite(h).all() and (h > 0).all() and np.array_equal(h, w.scale(p, np.arange(16)))
+    small = T.Windows(Y[:600])                                                   # few points: one window
+    assert small.levels == 0 and small.members[0].shape == (1, 600) and (small.find(2, Y[:50]) == 0).all()
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_local_step_only_reads_the_fit(device):
+    # step 4 keeps the guarantees: the fitted map is untouched, a row's position does not depend on the batch, and
+    # models fitted without the final polish skip the refinement (the densest-spot step still runs)
+    X = nested_clusters(3300, seed=3)
+    Xtr, Xte = X[:3000], X[3000:]
+    m = AnchorMap(device=device, n_jobs=2).fit(Xtr)
+    before = m.embedding_.copy()
+    full = m.transform(Xte)
+    assert np.array_equal(m.embedding_, before) and np.array_equal(m._ref['Y'], before)
+    assert m._ref['polish'] is not None and np.isfinite(full).all()
+    np.testing.assert_allclose(m.transform(Xte[40:55]), full[40:55], atol=1e-4)
+    np.testing.assert_allclose(m.transform(np.concatenate([Xte[200:], Xtr[:5], Xte[:7]]))[-7:], full[:7], atol=1e-4)
+    assert np.array_equal(m.transform(Xtr), m.embedding_)
+    raw = AnchorMap(device=device, n_jobs=2, polish=False).fit(Xtr)
+    assert raw._ref['polish'] is None and np.isfinite(raw.transform(Xte)).all()
