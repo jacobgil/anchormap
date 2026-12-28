@@ -545,30 +545,97 @@ if HAVE_TRITON:
         tl.atomic_add(Zp, tl.sum(tl.where(m, a0 - s, 0.0), 0))
 
 
+if HAVE_TRITON:
+    @fast
+    @triton.jit
+    def _near2_kernel(ys, cid, order, start, out, Zp, n, SZ, r0sq, idr, r1sq, BI: tl.constexpr, BJ: tl.constexpr):
+        # the 2-D near field of the near/far split (as _near3_kernel): ys [n, 2] the points in cell order, cid [n] their
+        # cells, order [n] their rows, start [cells + 1]. The 5 x 5 cells around a point are 5 contiguous runs of 5 cells.
+        # Adds to out [4, n] (rows in the original order) the sums over pairs closer than r1 of k (1 - S), k^2 (1 - S)
+        # and k^2 (1 - S) y_j; Zp += sum of the first.
+        pid = tl.program_id(0)
+        i = pid * BI + tl.arange(0, BI)
+        mi = i < n
+        yi0 = tl.load(ys + 2 * i, mask=mi, other=0.0)
+        yi1 = tl.load(ys + 2 * i + 1, mask=mi, other=0.0)
+        c = tl.load(cid + i, mask=mi, other=0)
+        z = tl.zeros([BI], dtype=tl.float32); s1 = tl.zeros([BI], dtype=tl.float32)
+        s2 = tl.zeros([BI], dtype=tl.float32); s3 = tl.zeros([BI], dtype=tl.float32)
+        for dx in tl.static_range(5):
+            cc = c + (dx - 2) * SZ
+            rs = tl.load(start + cc - 2, mask=mi, other=0)
+            re = tl.load(start + cc + 3, mask=mi, other=0)
+            longest = tl.max(re - rs, 0)
+            for s in range(0, longest, BJ):
+                j = rs[:, None] + s + tl.arange(0, BJ)[None, :]
+                mj = j < re[:, None]
+                yj0 = tl.load(ys + 2 * j, mask=mj, other=0.0)
+                yj1 = tl.load(ys + 2 * j + 1, mask=mj, other=0.0)
+                d0 = yi0[:, None] - yj0; d1 = yi1[:, None] - yj1
+                r2 = d0 * d0 + d1 * d1
+                k = 1.0 / (1.0 + r2)
+                u = tl.minimum(tl.maximum((r2 - r0sq) * idr, 0.0), 1.0)
+                kw = k * (1.0 - u * u * u * (u * (6.0 * u - 15.0) + 10.0))
+                kw = tl.where(mj & (r2 < r1sq) & (j != i[:, None]), kw, 0.0)
+                kk = kw * k
+                z += tl.sum(kw, 1); s1 += tl.sum(kk, 1)
+                s2 += tl.sum(kk * yj0, 1); s3 += tl.sum(kk * yj1, 1)
+        o = tl.load(order + i, mask=mi, other=0)
+        tl.store(out + o, tl.load(out + o, mask=mi, other=0.0) + z, mask=mi)
+        tl.store(out + n + o, tl.load(out + n + o, mask=mi, other=0.0) + s1, mask=mi)
+        tl.store(out + 2 * n + o, tl.load(out + 2 * n + o, mask=mi, other=0.0) + s2, mask=mi)
+        tl.store(out + 3 * n + o, tl.load(out + 3 * n + o, mask=mi, other=0.0) + s3, mask=mi)
+        tl.atomic_add(Zp, tl.sum(tl.where(mi, z, 0.0), 0))
+
+
+def _smoothstep(d2, r0, r1):
+    """0 below r0, 1 above r1, quintic in d^2 between (the near/far split weight, as the CPU engine's p3m_S)."""
+    t = ((d2 - r0 * r0) / (r1 * r1 - r0 * r0)).clamp(0.0, 1.0)
+    return t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+
+
 class FFTRepulsionQuad:
     """FFT t-SNE repulsion (Cauchy kernel) with quadratic spreading / interpolation (anchormap CPU engine's
-    estimator on the GPU). call_planned(y, lo0, lo1, extent) -> (Z [1] device tensor, out [4, n])."""
+    estimator on the GPU). call_planned(y, lo0, lo1, extent) -> (Z [1] device tensor, out [4, n]).
 
-    def __init__(self, cell=0.75, max_n=2048):
+    The grid has at most max_n nodes per axis (half of them padding): on a map wider than about cell * max_n / 2 its
+    cell is larger than `cell` and approaches the kernel's width (1 map unit). `split=(a, b)` (in grid cells) keeps
+    the sums accurate then, as in FFTRepulsionQuad3D: the grid carries the kernels times the smoothstep S from a to b
+    cells, and kernels times (1 - S) are summed exactly over the pairs closer than b cells. It is used only when the
+    cell is larger than `cell`; maps the grid resolves are computed as without it."""
+
+    def __init__(self, cell=0.75, max_n=2048, split=None):
         self.cell, self.max_n = cell, max_n
+        self.split = None if split is None else (float(split[0]), float(split[1]))
         self._kern = {}
         self._n_grow = 0
 
-    def _kernels(self, N, h, dev):
-        key = (N, round(h, 9))
+    def _kernels(self, N, h, dev, split=False):
+        """(spectrum of k, spectrum of k^2, k at the node offsets (0,0) (0,1) (0,2) (1,1) (1,2) (2,2) for the self term)."""
+        key = (N, round(h, 9), split)
         if key not in self._kern:
             if len(self._kern) > 16:
                 self._kern.clear()
             off = torch.arange(N, device=dev)
             off = torch.where(off <= N // 2, off, off - N).double() * h
             o2 = off * off
-            w1 = (1.0 / (1.0 + (o2[:, None] + o2[None, :]))).float()       # two transforms, float32 after the division
-            K = torch.fft.rfft2(torch.stack([w1, w1 * w1]))
-            self._kern[key] = (K[0], K[1])
+            ks = [1.0 / (1.0 + d2 * h * h) for d2 in (0, 1, 4, 2, 5, 8)]
+            if split:
+                r2 = o2[:, None] + o2[None, :]
+                far = _smoothstep(r2, self.split[0] * h, self.split[1] * h)
+                w1 = (far / (1.0 + r2)).float()
+                w2 = (far / (1.0 + r2) ** 2).float()
+                ks = [k_ * float(_smoothstep(torch.tensor(d2 * h * h, dtype=torch.float64), self.split[0] * h, self.split[1] * h))
+                      for k_, d2 in zip(ks, (0, 1, 4, 2, 5, 8))]
+            else:
+                w1 = (1.0 / (1.0 + (o2[:, None] + o2[None, :]))).float()   # two transforms, float32 after the division
+                w2 = w1 * w1
+            K = torch.fft.rfft2(torch.stack([w1, w2]))
+            self._kern[key] = (K[0], K[1], ks)
         return self._kern[key]
 
-    def call_planned(self, y, lo0, lo1, extent):
-        n = y.shape[0]
+    def grid(self, extent):
+        """(nodes per axis N, cells that hold points G, cell h, split in use) for a box of this extent."""
         need = 2 * (min(self.max_n // 2 - 3, max(30, int(extent / self.cell) + 2)) + 3)
         ladder = _COARSE_N
         N = next(v for v in ladder if v >= need) if need <= ladder[-1] else ladder[-1]
@@ -577,8 +644,31 @@ class FFTRepulsionQuad:
         h_need = extent / (G - 3)
         rung = math.ceil(math.log(h_need / 1e-4) / math.log(1.05))
         h = 1e-4 * 1.05 ** rung                                    # >= h_need: the grid still covers the box
+        # the split only when the grid is coarser than asked for (a grid at `cell` is accurate without the near field)
+        return N, G, h, self.split is not None and h > 1.06 * self.cell
+
+    def near(self, y, lo0, lo1, extent, h, out, Z):
+        """Adds the near field (pairs closer than split[1] cells) to out and Z."""
+        n = y.shape[0]
+        r0, r1 = self.split[0] * h, self.split[1] * h
+        cs = 0.5 * r1                                   # list cells of r1 / 2: the pairs of a point lie in 5 x 5 cells
+        nc = int(extent / cs) + 2
+        SZ = nc + 4                                     # two empty cells on every side: no bounds tests in the kernel
+        ci = ((y - torch.tensor([lo0, lo1], device=y.device, dtype=y.dtype)) / cs).floor().clamp_(0, nc - 1).to(torch.int64) + 2
+        cid = ci[:, 0] * SZ + ci[:, 1]
+        cid, order = torch.sort(cid)
+        start = torch.zeros(SZ * SZ + 1, dtype=torch.int32, device=y.device)
+        start[1:] = torch.cumsum(torch.bincount(cid, minlength=SZ * SZ), 0)
+        ys = y[order].contiguous()
+        BI = 32
+        _near2_kernel[((n + BI - 1) // BI,)](ys, cid.to(torch.int32), order.to(torch.int32), start, out, Z, n, SZ,
+                                              r0 * r0, 1.0 / (r1 * r1 - r0 * r0), r1 * r1, BI=BI, BJ=32, num_warps=4)
+
+    def call_planned(self, y, lo0, lo1, extent):
+        n = y.shape[0]
+        N, G, h, split = self.grid(extent)
         L0, L1 = lo0 - h, lo1 - h
-        f1, f2 = self._kernels(N, h, y.device)
+        f1, f2, ks = self._kernels(N, h, y.device, split)
         y = y.contiguous()
         grid = torch.zeros(3, N * N, device=y.device)
         BLOCK = 256
@@ -590,9 +680,10 @@ class FFTRepulsionQuad:
         phi = torch.fft.irfft2(T, s=(N, N))
         out = torch.empty(4, n, device=y.device)
         Z = torch.zeros(1, device=y.device)
-        kk = lambda d2: 1.0 / (1.0 + d2 * h * h)
-        _interp3_kernel[(nb,)](y, phi, out, Z, n, L0, L1, 1.0 / h, float(G), N, kk(0), kk(1), kk(4), kk(2), kk(5), kk(8),
-                               BLOCK=BLOCK)
+        _interp3_kernel[(nb,)](y, phi, out, Z, n, L0, L1, 1.0 / h, float(G), N, *ks, BLOCK=BLOCK)
+        if split:
+            del phi
+            self.near(y, lo0, lo1, extent, h, out, Z)
         return Z, out
 
 
@@ -733,12 +824,6 @@ if HAVE_TRITON:
         tl.store(out + 3 * n + o, tl.load(out + 3 * n + o, mask=mi, other=0.0) + s3, mask=mi)
         tl.store(out + 4 * n + o, tl.load(out + 4 * n + o, mask=mi, other=0.0) + s4, mask=mi)
         tl.atomic_add(Zp, tl.sum(tl.where(mi, z, 0.0), 0))
-
-
-def _smoothstep(d2, r0, r1):
-    """0 below r0, 1 above r1, quintic in d^2 between (the near/far split weight, as the CPU engine's p3m_S)."""
-    t = ((d2 - r0 * r0) / (r1 * r1 - r0 * r0)).clamp(0.0, 1.0)
-    return t * t * t * (t * (6.0 * t - 15.0) + 10.0)
 
 
 class FFTRepulsionQuad3D:
@@ -999,32 +1084,32 @@ class RepulsionDev:
         self.q, self.n, self.dev, self.exact = quad, n, dev, exact
         self.wcol = {}
         self.prm, self.spec, self.h = {}, {}, {}
-        self.N = None
+        self.N = None; self.split = None
 
     def plan(self, lo0, lo1, extent):
         q = self.q
-        need = 2 * (min(q.max_n // 2 - 3, max(30, int(extent / q.cell) + 2)) + 3)
-        ladder = _COARSE_N
-        N = next(v for v in ladder if v >= need) if need <= ladder[-1] else ladder[-1]
-        N = max(min(N, q.max_n), q._n_grow); q._n_grow = N
-        G = N // 2 - 2
-        h_need = extent / (G - 3)
-        rung = math.ceil(math.log(h_need / 1e-4) / math.log(1.05))
-        h = 1e-4 * 1.05 ** rung
-        kk = lambda d2: 1.0 / (1.0 + d2 * h * h)
-        vals = torch.tensor([lo0 - h, lo1 - h, 1.0 / h, kk(0), kk(1), kk(4), kk(2), kk(5), kk(8)], dtype=torch.float32)
+        N, G, h, split = q.grid(extent)
+        f1, f2, ks = q._kernels(N, h, self.dev, split)
+        vals = torch.tensor([lo0 - h, lo1 - h, 1.0 / h, *ks], dtype=torch.float32)
         if N not in self.prm:
             self.prm[N] = torch.empty(9, device=self.dev)
         self.prm[N].copy_(vals)
-        if self.h.get(N) != h:
-            f1, f2 = q._kernels(N, h, self.dev)
+        if self.h.get(N) != (h, split):
             if N not in self.spec:
                 self.spec[N] = (f1.clone(), f2.clone())
             else:
                 self.spec[N][0].copy_(f1); self.spec[N][1].copy_(f2)
-            self.h[N] = h
+            self.h[N] = (h, split)
         self.N = N
+        # a grid coarser than asked for (very wide maps): the near field of the split is added after the graph (near)
+        self.split = (lo0, lo1, extent, h) if split else None
         return N
+
+    def near(self, y, Z, out):
+        """The near field of the split, added to Z and out in place (outside the CUDA graph: its cell list is rebuilt
+        from the positions on every call). Nothing to do on a grid that resolves the map."""
+        if self.split is not None:
+            self.q.near(y, *self.split, out, Z)
 
     def __call__(self, y):
         n = self.n

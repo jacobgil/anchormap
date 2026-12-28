@@ -55,7 +55,7 @@ struct FFTPlan {
     std::shared_ptr<FFT2> fft;
 };
 
-struct KernCache { int N; int64_t rung; int mode; fftwf_complex* KF; };
+struct KernCache { int N; int64_t rung; int mode; float e1; fftwf_complex* KF; };   // e1: outer radius of the split (mode 2)
 
 struct Rng {                  // xoshiro128+ style splitmix64 stream
     uint64_t s;
@@ -84,6 +84,7 @@ struct Ctx {
     std::vector<int32_t> prow, pord; std::vector<int64_t> rcnt;   // 2-D banded spreading
     // 2-D near/far split: far field on a coarse grid, near field (d < p3m_r1) exact over a cell list, when cheaper
     float p3m_r0 = 0.f, p3m_r1 = 0.f, p3m_cell = 3.f; int p3m_on = 0; int p3m_skip = 0;
+    float p3m_e0 = 0.f, p3m_e1 = 0.f;   // the radii in use: p3m_r0, p3m_r1, or larger when the far grid's cell is capped (very wide maps)
     double p3m_pair_ms = 2.7e-7;   // cost per near pair (measured 2.3e-7 ms on MNIST, 6 threads; margin toward the grid)
     std::vector<int32_t> nb_ord; std::vector<int64_t> nb_st; std::vector<float> nb_f;   // cell order, cell starts, near sums
     std::vector<float> interp;   // [n][5]
@@ -191,8 +192,9 @@ inline double p3m_S(double d, double r0, double r1) {   // smoothstep in d^2 (no
 // near/far split on, the far-field kernels (K S)
 const fftwf_complex* kernels_for(Ctx& c, FFTPlan& p, int N, int64_t rung, double h) {
     const int mode = c.p3m_on ? 2 : 0;
-    for (auto& k : c.kcache) if (k.N == N && k.rung == rung && k.mode == mode) return k.KF;
-    const double pr0 = std::fabs(c.p3m_r0), pr1 = c.p3m_r1;
+    const float e1 = mode == 2 ? c.p3m_e1 : 0.f;
+    for (auto& k : c.kcache) if (k.N == N && k.rung == rung && k.mode == mode && k.e1 == e1) return k.KF;
+    const double pr0 = c.p3m_e0, pr1 = c.p3m_e1;
     const int NC = N / 2 + 1; const int64_t NN = (int64_t)N * N; const double a = c.alpha;
 #pragma omp parallel for
     for (int r = 0; r < N; ++r) {
@@ -208,7 +210,7 @@ const fftwf_complex* kernels_for(Ctx& c, FFTPlan& p, int N, int64_t rung, double
     }
     p.fft->forward(p.kgrid, (std::complex<float>*)p.KF, 2, N);
     if (c.kcache.size() >= 8) { fftwf_free(c.kcache.front().KF); c.kcache.erase(c.kcache.begin()); }
-    KernCache k{N, rung, mode, fftwf_alloc_complex(2 * (int64_t)N * NC)};
+    KernCache k{N, rung, mode, e1, fftwf_alloc_complex(2 * (int64_t)N * NC)};
     std::memcpy(k.KF, p.KF, sizeof(fftwf_complex) * 2 * (int64_t)N * NC);
     c.kcache.push_back(k);
     return c.kcache.back().KF;
@@ -357,12 +359,30 @@ double repulsion(Ctx& c, const float* y, float* rep) {
     c.p3m_on = 0;
     // the split's cost model (a serial pass over the points and cells) re-evaluated every 8th call while it says
     // 'no split' (the map's occupancy changes slowly); a 'split' decision rebuilds its cell lists every call
-    const bool p3m_eval = c.p3m_skip <= 0;
+    // Very wide maps: the grid has at most max_n nodes per axis, so past extent = cell (max_n / 2 - 5) its cell is
+    // larger than asked for and approaches the kernel's width; the grid alone then cannot resolve the repulsion between
+    // map neighbours (the 3-D grid of 0.3.0 failed this way). The split is then used whatever it costs, with its radii
+    // kept at their size in far-grid cells if that grid is capped too.
+    const bool capped = c.p3m_r1 > 0.f && c.alpha == 1.0 && extent / (c.max_n / 2 - 5) > 1.06 * c.cell;
+    const bool p3m_eval = c.p3m_skip <= 0 || capped;
     if (!p3m_eval) c.p3m_skip--;
     if (c.p3m_r1 > 0.f && c.alpha == 1.0 && p3m_eval) {
         // near/far split: far field (K S) on a coarse grid, near field (K (1 - S), d < r1) exact over a cell list.
         // Chosen per call when cheaper (near pairs counted from the cell occupancy).
-        const double r1 = c.p3m_r1, cs = 0.5 * r1;       // cells of r1/2, 5 x 5 neighbourhood
+        const int need_f = 2 * (std::min(c.max_n / 2 - 3, std::max(30, (int)(extent / c.p3m_cell) + 2)) + 3);
+        int Nf = c.fastN.back();
+        for (int v : c.fastN) if (v >= need_f) { Nf = v; break; }
+        Nf = std::min(Nf, c.max_n);
+        double pr0 = std::fabs(c.p3m_r0), pr1 = c.p3m_r1;
+        if (capped) {
+            const double grow = extent / (Nf / 2 - 5) / c.p3m_cell;          // far cell over the cell the radii were set for
+            if (grow > 1.06) { const double g = std::pow(1.05, std::ceil(std::log(grow) / std::log(1.05))); pr0 *= g; pr1 *= g; }
+            const double cells = ((e0 - b0) / (0.5 * pr1) + 1) * ((e1 - b1) / (0.5 * pr1) + 1), room = 16.0 * n + 4096;
+            if (cells > room) {         // a sparse map: larger list cells (and radii with them), so that the list stays O(n)
+                const double g = std::pow(1.05, std::ceil(0.5 * std::log(cells / room) / std::log(1.05)) + 1); pr0 *= g; pr1 *= g;
+            }
+        }
+        const double r1 = pr1, cs = 0.5 * r1;       // cells of r1/2, 5 x 5 neighbourhood
         const int nx = (int)((e0 - b0) / cs) + 1, ny = (int)((e1 - b1) / cs) + 1;
         if ((int64_t)nx * ny <= 16 * n + 4096) {
             std::vector<int64_t>& st = c.nb_st; st.assign((size_t)nx * ny + 1, 0);
@@ -383,16 +403,14 @@ double repulsion(Ctx& c, const float* y, float* rep) {
                 }
                 pairs += (double)cc * nbc;
             }
-            const int need_f = 2 * (std::min(c.max_n / 2 - 3, std::max(30, (int)(extent / c.p3m_cell) + 2)) + 3);
-            int Nf = c.fastN.back();
-            for (int v : c.fastN) if (v >= need_f) { Nf = v; break; }
-            Nf = std::min(Nf, c.max_n);
             const double std_ms = 0.15 + 1.3e-6 * (double)N * N * std::log2((double)N) + 1.5e-5 * n;
             const double p3m_ms = 0.15 + 1.3e-6 * (double)Nf * Nf * std::log2((double)Nf) + 1.5e-5 * n + c.p3m_pair_ms * pairs;   // near pairs (measured ~3e-7 ms each, 6 threads)
             // exact pairs (n <= exact2) when cheaper than both grids: small maps
             const bool exact_cheaper = n <= c.exact2 && 1.5e-7 * (double)n * n < std::min(p3m_ms, std_ms);
-            if (!((p3m_ms < std_ms || c.p3m_r0 < 0.f) && !exact_cheaper)) c.p3m_skip = 7;
-            if ((p3m_ms < std_ms || c.p3m_r0 < 0.f) && !exact_cheaper) {
+            const bool use = (p3m_ms < std_ms || c.p3m_r0 < 0.f || capped) && !exact_cheaper;
+            if (!use) c.p3m_skip = 7;
+            if (use) {
+                c.p3m_e0 = (float)pr0; c.p3m_e1 = (float)pr1;
                 for (int64_t k = 1; k <= (int64_t)nx * ny; ++k) st[k] += st[k - 1];
                 std::vector<int64_t> fill(st.begin(), st.end() - 1);
                 for (int64_t i = 0; i < n; ++i) if (cid[i] >= 0) c.nb_ord[fill[cid[i]]++] = (int32_t)i;
@@ -403,7 +421,7 @@ double repulsion(Ctx& c, const float* y, float* rep) {
                 // points copied in cell order: the 3 cells (ax, cy-1..cy+1) are one contiguous run -> SIMD inner loop
                 std::vector<float> s0((size_t)used), s1((size_t)used);
                 for (int64_t q = 0; q < used; ++q) { s0[q] = y[2 * (int64_t)ord[q]]; s1[q] = y[2 * (int64_t)ord[q] + 1]; }
-                const float r0 = std::fabs(c.p3m_r0), r1f = (float)r1, r0sq = r0 * r0, r1sq = r1f * r1f, idr = 1.f / (r1sq - r0sq);
+                const float r0 = c.p3m_e0, r1f = c.p3m_e1, r0sq = r0 * r0, r1sq = r1f * r1f, idr = 1.f / (r1sq - r0sq);
                 const float* S0 = s0.data(); const float* S1 = s1.data();
 #pragma omp parallel for schedule(dynamic, 16)
                 for (int64_t cc = 0; cc < (int64_t)nx * ny; ++cc) {
@@ -578,7 +596,7 @@ double repulsion(Ctx& c, const float* y, float* rep) {
     zgrid /= (double)NN;
     p.fft->inverse((std::complex<float>*)p.T, p.phi, 3, G);          // only rows < G are read back
     float kself[3][3];
-    for (int aa = 0; aa < 3; ++aa) for (int cc = 0; cc < 3; ++cc) kself[aa][cc] = (float)(std::pow(1.0 + (aa * aa + cc * cc) * h * h / a, -a) * (c.p3m_on ? p3m_S(std::sqrt((double)(aa * aa + cc * cc)) * h, std::fabs(c.p3m_r0), c.p3m_r1) : 1.0));
+    for (int aa = 0; aa < 3; ++aa) for (int cc = 0; cc < 3; ++cc) kself[aa][cc] = (float)(std::pow(1.0 + (aa * aa + cc * cc) * h * h / a, -a) * (c.p3m_on ? p3m_S(std::sqrt((double)(aa * aa + cc * cc)) * h, c.p3m_e0, c.p3m_e1) : 1.0));
     double zs = 0.0;
     float* io = c.interp.data();
     const int64_t no = (int64_t)outl.size(); const int32_t* ol = outl.data();
@@ -1333,5 +1351,6 @@ void an_free(void* h) {
 
 #include "setup_kernels.inc"
 #include "polish.inc"
+#include "transform.inc"
 
 }  // extern "C"

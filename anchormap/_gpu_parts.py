@@ -21,7 +21,7 @@ class _Planner:
                 from anchormap._gpu_kernels import ExactRepulsion3D
                 self.f = ExactRepulsion3D()
         else:
-            self.f = FFTRepulsionQuad(cell=cell, max_n=max_n) if quad else FFTRepulsionFast(cell=cell, max_n=max_n, alpha=alpha, ab=ab)
+            self.f = FFTRepulsionQuad(cell=cell, max_n=max_n, split=split) if quad else FFTRepulsionFast(cell=cell, max_n=max_n, alpha=alpha, ab=ab)
         self.margin, self.cell, self.max_n = margin, cell, max_n
         self.plan = None; self.outl = self.isout = None
         self.robust = False      # robust box off on the GPU (slower and mixed on EMNIST, 2026-12-05)

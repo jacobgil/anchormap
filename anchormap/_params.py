@@ -85,7 +85,7 @@ def internal(pub, engine):
         p.update(knn_dim=256, exact_knn_max=200_000, rep_cell=0.4, rep_interp='quad', heads=float(pub['heads']), heads_until=0.6,
                  heads_k=4, heads_lr=0.05, heads_temp=1.0, heads_warm=200, heads_warm_points=8192, lmc_reuse=4,
                  lmc_points=16384, exact_n=10000, pool_iters=10,
-                 rep_cell3=0.75, rep_max_n3=192, rep_exact_n3=30000, rep_split3=(1.0, 3.0))
+                 rep_cell3=0.75, rep_max_n3=192, rep_exact_n3=30000, rep_split3=(1.0, 3.0), rep_split2=(1.0, 3.0))
     if p['test_iters'] > p['n_iter']:
         p['test_iters'] = p['n_iter']
     if p['global_weight'] > 0:

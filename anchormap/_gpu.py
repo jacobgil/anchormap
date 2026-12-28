@@ -355,7 +355,7 @@ def _loop(x, edges, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn_idx,
         rep = _Planner(1.0, cell=p.get('rep_cell3', 0.75), max_n=p.get('rep_max_n3', 256), quad=True, dim=3,
                        exact_n=int(n <= p.get('rep_exact_n3', 0)), split=p.get('rep_split3'))
     else:
-        rep = _Planner(1.0, cell=p['rep_cell'], quad=p['rep_interp'] == 'quad')
+        rep = _Planner(1.0, cell=p['rep_cell'], quad=p['rep_interp'] == 'quad', split=p.get('rep_split2'))
     rot = p.pop('_rot', []); rot_every = int(p.get('rot_every', 2))
     kc = max(int(a_.max()) for a_ in [assign] + rot) + 1
     cntc = torch.bincount(assign, minlength=kc).float().clamp_min(1)[:, None]
@@ -509,6 +509,7 @@ def _loop(x, edges, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn_idx,
                                    or early_iters <= it_ < early_iters + 10):
                 rep.replan(y); rdev.plan(*rep.plan)
             GR(('rep', rdev.N), g_rep)
+            rdev.near(y, Z_s, rout_s)       # very wide maps only (the grid coarser than asked for)
             if need_:
                 if gst['lut'] is None:            # first global step: rank table from this sample (eager)
                     pts_ = torch.randint(0, n, (m,), device=dev); lm_ = torch.randint(0, n, (L,), device=dev)
