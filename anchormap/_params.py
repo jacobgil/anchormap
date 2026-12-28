@@ -80,12 +80,12 @@ def internal(pub, engine):
     if engine == 'cpu':
         p.update(knn_dim=1024, knn_exact_flops=1e11, knn_approx_dim=100, knn_approx_max=256, fft_cell=0.75, lmc_reuse=4,
                  lmc_points=4096, pca_rows=32768, centres_small_n=16384, centres_small_k=1024, centres_dim=64, em_epochs=2,
-                 smacof_iters=100, exact_n2=20000, p3m=(2.0, 6.0, 2.0), lmc_bank=512, lmc_bank_mem=6.4e7)
+                 smacof_iters=100, exact_n2=20000, p3m=(2.0, 6.0, 2.0), split3=(0.0, 2.0), lmc_bank=512, lmc_bank_mem=6.4e7)
     else:
         p.update(knn_dim=256, exact_knn_max=200_000, rep_cell=0.4, rep_interp='quad', heads=float(pub['heads']), heads_until=0.6,
                  heads_k=4, heads_lr=0.05, heads_temp=1.0, heads_warm=200, heads_warm_points=8192, lmc_reuse=4,
                  lmc_points=16384, exact_n=10000, pool_iters=10,
-                 rep_cell3=0.75, rep_max_n3=192, rep_exact_n3=30000)
+                 rep_cell3=0.75, rep_max_n3=192, rep_exact_n3=30000, rep_split3=(1.0, 3.0))
     if p['test_iters'] > p['n_iter']:
         p['test_iters'] = p['n_iter']
     if p['global_weight'] > 0:

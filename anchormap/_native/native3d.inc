@@ -88,7 +88,7 @@ struct Plan3 {
     int N = 0; std::shared_ptr<FFT3> fft;
     std::vector<float> grid, phi;                       // [4][N^3], [5][N^3]
     std::vector<std::complex<float>> F, T, KF;          // [4][N^2 NC], [5][N^2 NC], kernels [2][N^2 NC]
-    int64_t rung = INT64_MIN;
+    int64_t rung = INT64_MIN; int split = -1;           // the spacing and kind (near/far split or not) of KF
 };
 
 void attraction3(Ctx& c, const float* y, float* out) {
@@ -174,6 +174,12 @@ double repulsion3(Ctx& c, const float* y, float* rep) {
     const int64_t rung = (int64_t)std::ceil(std::log(h_need / 1e-4) / std::log(1.05));
     const double h = 1e-4 * std::pow(1.05, (double)rung);
     const double L0 = lo0 - h, L1 = lo1 - h, L2 = lo2 - h, inv_h = 1.0 / h;
+    // Near/far split (as the 2-D one, radii in grid cells): the grid cannot be finer than extent / (max_n3 / 2), which
+    // on most maps is several map units, wider than the kernel. The grid carries the kernels times S (smoothstep from
+    // sr0 to sr1, smooth at the grid's scale); the rest, kernels times (1 - S), is summed over the pairs closer than sr1.
+    // Only when the grid is coarser than asked for (cell3): a grid at cell3 is accurate without the near field.
+    const bool split = c.split3_r1 > 0.f && h > 1.06 * c.cell3;
+    const double sr0 = c.split3_r0 * h, sr1 = c.split3_r1 * h;
     if (!c.p3 || c.p3->N != N) {
         c.p3.reset(new Plan3()); c.p3->N = N; c.p3->fft = std::make_shared<FFT3>(N);
         const int64_t N3 = (int64_t)N * N * N, NC3 = (int64_t)N * N * (N / 2 + 1);
@@ -182,7 +188,7 @@ double repulsion3(Ctx& c, const float* y, float* rep) {
     }
     Plan3& p = *c.p3;
     const int64_t N3 = (int64_t)N * N * N, NC3 = (int64_t)N * N * (N / 2 + 1);
-    if (p.rung != rung) {           // kernel spectra for this spacing (Cauchy kernel; alpha = 1 in this engine)
+    if (p.rung != rung || p.split != (int)split) {           // kernel spectra for this spacing (Cauchy kernel; alpha = 1 in this engine)
         std::vector<float> kg((size_t)2 * N3);
 #pragma omp parallel for collapse(2)
         for (int a = 0; a < N; ++a)
@@ -191,12 +197,13 @@ double repulsion3(Ctx& c, const float* y, float* rep) {
                 for (int s = 0; s < N; ++s) {
                     const double o2 = (s <= N / 2 ? s : s - N) * h;
                     const double w1 = 1.0 / (1.0 + o0 * o0 + o1 * o1 + o2 * o2);
+                    const double sp = split ? p3m_S(std::sqrt(o0 * o0 + o1 * o1 + o2 * o2), sr0, sr1) : 1.0;   // far-field part
                     const int64_t k = ((int64_t)a * N + b) * N + s;
-                    kg[k] = (float)w1; kg[N3 + k] = (float)(w1 * w1);
+                    kg[k] = (float)(w1 * sp); kg[N3 + k] = (float)(w1 * w1 * sp);
                 }
             }
         p.fft->forward(kg.data(), p.KF.data(), 2, N);
-        p.rung = rung;
+        p.rung = rung; p.split = (int)split;
     }
     // spread (per-thread G^3 grids for 4 channels, then a parallel sum into the padded grid)
     const int T = c.nthreads;
@@ -249,7 +256,7 @@ double repulsion3(Ctx& c, const float* y, float* rep) {
     }
     p.fft->inverse(p.T.data(), p.phi.data(), 5, G);
     float kself[3][3][3];
-    for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) for (int d = 0; d < 3; ++d) kself[a][b][d] = (float)(1.0 / (1.0 + (a * a + b * b + d * d) * h * h));
+    for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) for (int d = 0; d < 3; ++d) kself[a][b][d] = (float)((split ? p3m_S(std::sqrt((double)(a * a + b * b + d * d)) * h, sr0, sr1) : 1.0) / (1.0 + (a * a + b * b + d * d) * h * h));
     double zs = 0.0;
     std::vector<float>& io = c.interp;
     if ((int64_t)io.size() < 5 * n) io.resize((size_t)5 * n);
@@ -280,11 +287,76 @@ double repulsion3(Ctx& c, const float* y, float* rep) {
         for (int ch = 0; ch < 5; ++ch) io[5 * i + ch] = acc[ch];
         zs += (double)acc[0] - (double)s;
     }
+    const float* nf = nullptr;
+    if (split) {
+        // near field: pairs closer than sr1, over a cell list with cells of sr1 / 2 (5 x 5 x 5 cells around a point;
+        // the 5 cells along the last axis are one contiguous run of the cell order)
+        const double cs = 0.5 * sr1;
+        const int nx = (int)((hi0 - lo0) / cs) + 1, ny = (int)((hi1 - lo1) / cs) + 1, nz = (int)((hi2 - lo2) / cs) + 1;
+        const int64_t ncell = (int64_t)nx * ny * nz;
+        std::vector<int64_t>& st = c.nb_st; st.assign((size_t)ncell + 1, 0);
+        if ((int64_t)c.nb_ord.size() < n) c.nb_ord.resize(n);
+        std::vector<int32_t> cid((size_t)n);
+        for (int64_t i = 0; i < n; ++i) {
+            const int cx = std::min(nx - 1, std::max(0, (int)((y[3 * i] - lo0) / cs))), cy = std::min(ny - 1, std::max(0, (int)((y[3 * i + 1] - lo1) / cs))),
+                      cz = std::min(nz - 1, std::max(0, (int)((y[3 * i + 2] - lo2) / cs)));
+            cid[i] = (int32_t)(((int64_t)cx * ny + cy) * nz + cz); st[cid[i] + 1]++;
+        }
+        for (int64_t k = 1; k <= ncell; ++k) st[k] += st[k - 1];
+        {
+            std::vector<int64_t> fill(st.begin(), st.end() - 1);
+            for (int64_t i = 0; i < n; ++i) c.nb_ord[fill[cid[i]]++] = (int32_t)i;
+        }
+        c.nb_f.assign((size_t)4 * n, 0.f);
+        const int32_t* ord = c.nb_ord.data(); const int64_t* stp = st.data(); float* nfw = c.nb_f.data();
+        std::vector<float> s0((size_t)n), s1((size_t)n), s2((size_t)n);
+        for (int64_t q = 0; q < n; ++q) { s0[q] = y[3 * (int64_t)ord[q]]; s1[q] = y[3 * (int64_t)ord[q] + 1]; s2[q] = y[3 * (int64_t)ord[q] + 2]; }
+        const float r0sq = (float)(sr0 * sr0), r1sq = (float)(sr1 * sr1), idr = 1.f / (r1sq - r0sq);
+        const float* S0 = s0.data(); const float* S1 = s1.data(); const float* S2 = s2.data();
+        double zn = 0.0;
+#pragma omp parallel for schedule(dynamic, 16) reduction(+ : zn)
+        for (int64_t cc = 0; cc < ncell; ++cc) {
+            if (stp[cc] == stp[cc + 1]) continue;
+            const int cx = (int)(cc / ((int64_t)ny * nz)), cy = (int)((cc / nz) % ny), cz = (int)(cc % nz);
+            int64_t rs[25], re[25]; int nr = 0;
+            const int zl = std::max(0, cz - 2), zh = std::min(nz - 1, cz + 2);
+            for (int dx = -2; dx <= 2; ++dx) {
+                const int ax = cx + dx; if (ax < 0 || ax >= nx) continue;
+                for (int dy = -2; dy <= 2; ++dy) {
+                    const int ay = cy + dy; if (ay < 0 || ay >= ny) continue;
+                    const int64_t row = ((int64_t)ax * ny + ay) * nz;
+                    rs[nr] = stp[row + zl]; re[nr] = stp[row + zh + 1];
+                    if (re[nr] > rs[nr]) ++nr;
+                }
+            }
+            for (int64_t qi = stp[cc]; qi < stp[cc + 1]; ++qi) {
+                const float yi0 = S0[qi], yi1 = S1[qi], yi2 = S2[qi];
+                float z = 0.f, f0 = 0.f, f1 = 0.f, f2 = 0.f;
+                for (int t = 0; t < nr; ++t) {
+#pragma omp simd reduction(+ : z, f0, f1, f2)
+                    for (int64_t q = rs[t]; q < re[t]; ++q) {
+                        const float d0 = yi0 - S0[q], d1 = yi1 - S1[q], d2 = yi2 - S2[q];
+                        const float r2 = d0 * d0 + d1 * d1 + d2 * d2;
+                        const float k = 1.f / (1.f + r2);
+                        const float u = std::min(std::max((r2 - r0sq) * idr, 0.f), 1.f);
+                        const float wn = 1.f - u * u * u * (u * (6.f * u - 15.f) + 10.f);   // 1 - smoothstep
+                        const float kw = r2 < r1sq ? k * wn : 0.f;
+                        const float kk = kw * k;
+                        z += kw; f0 += kk * d0; f1 += kk * d1; f2 += kk * d2;
+                    }
+                }
+                const int64_t i = ord[qi];
+                nfw[4 * i] = f0; nfw[4 * i + 1] = f1; nfw[4 * i + 2] = f2;
+                zn += (double)z - 1.0;       // minus the pair of the point with itself (d = 0)
+            }
+        }
+        zs += zn; nf = nfw;
+    }
     const double Z = std::max(zs, 1e-12);
     const float iz = (float)(1.0 / Z);
 #pragma omp parallel for
     for (int64_t i = 0; i < n; ++i)
-        for (int d = 0; d < 3; ++d) rep[3 * i + d] = (y[3 * i + d] * io[5 * i + 1] - io[5 * i + 2 + d]) * iz;
+        for (int d = 0; d < 3; ++d) rep[3 * i + d] = (y[3 * i + d] * io[5 * i + 1] - io[5 * i + 2 + d] + (nf ? nf[4 * i + d] : 0.f)) * iz;
     c.last_nout = 0;
     return Z;
 }

@@ -629,7 +629,7 @@ if HAVE_TRITON:
 
     @fast
     @triton.jit
-    def _interp3d_kernel(y, phi, out, Zp, n, lo0, lo1, lo2, inv_h, h2, G, N, BLOCK: tl.constexpr):
+    def _interp3d_kernel(y, phi, out, Zp, n, lo0, lo1, lo2, inv_h, ks, G, N, BLOCK: tl.constexpr):
         # out [5, n]: interpolated (w rho, w2 rho, w2 rho y0, w2 rho y1, w2 rho y2); Zp += sum_i (out0_i - self_i)
         pid = tl.program_id(0)
         i = pid * BLOCK + tl.arange(0, BLOCK)
@@ -665,7 +665,8 @@ if HAVE_TRITON:
         tl.store(out + 2 * n + i, a2, mask=m)
         tl.store(out + 3 * n + i, a3, mask=m)
         tl.store(out + 4 * n + i, a4, mask=m)
-        # self term: sum over node pairs of w_p w_q k(|p - q| h); per axis S[d] = sum of weight products at offset d
+        # self term: sum over node pairs of w_p w_q k(|p - q| h); per axis S[d] = sum of weight products at offset d;
+        # ks [27]: the grid kernel at node offsets (a, b, c), a, b, c in 0..2
         wx0 = _lag3_w(t0, 0); wx1 = _lag3_w(t0, 1); wx2 = _lag3_w(t0, 2)
         wy0 = _lag3_w(t1, 0); wy1 = _lag3_w(t1, 1); wy2 = _lag3_w(t1, 2)
         wz0 = _lag3_w(t2, 0); wz1 = _lag3_w(t2, 1); wz2 = _lag3_w(t2, 2)
@@ -679,24 +680,85 @@ if HAVE_TRITON:
                 sy = sy0 if bb == 0 else (sy1 if bb == 1 else sy2)
                 for cc in tl.static_range(3):
                     sz = sz0 if cc == 0 else (sz1 if cc == 1 else sz2)
-                    s += sx * sy * sz / (1.0 + (aa * aa + bb * bb + cc * cc) * h2)
+                    s += sx * sy * sz * tl.load(ks + (aa * 9 + bb * 3 + cc))
         tl.atomic_add(Zp, tl.sum(tl.where(m, a0 - s, 0.0), 0))
 
 
 _COARSE_N3 = sorted({b * 2 ** a for a in range(4, 10) for b in (2, 3) if 32 <= b * 2 ** a <= 512})
 
 
+# ---- near field of the 3-D near/far split: exact pairs within r1 over a cell list (cells of r1 / 2) ----
+if HAVE_TRITON:
+    @fast
+    @triton.jit
+    def _near3_kernel(ys, cid, order, start, out, Zp, n, SY, SZ, r0sq, idr, r1sq, BI: tl.constexpr, BJ: tl.constexpr):
+        # ys [n, 3]: the points in cell order; cid [n]: their cells; order [n]: their rows; start [cells + 1]: first
+        # point of every cell. The 5 x 5 x 5 cells around a point are 25 contiguous runs of 5 cells (last axis).
+        # Adds to out [5, n] (rows in the original order) the sums over pairs closer than r1 of k (1 - S), k^2 (1 - S)
+        # and k^2 (1 - S) y_j, k = 1 / (1 + d^2), S the smoothstep in d^2 from r0 to r1; Zp += sum of the first.
+        pid = tl.program_id(0)
+        i = pid * BI + tl.arange(0, BI)
+        mi = i < n
+        yi0 = tl.load(ys + 3 * i, mask=mi, other=0.0)
+        yi1 = tl.load(ys + 3 * i + 1, mask=mi, other=0.0)
+        yi2 = tl.load(ys + 3 * i + 2, mask=mi, other=0.0)
+        c = tl.load(cid + i, mask=mi, other=0)
+        z = tl.zeros([BI], dtype=tl.float32); s1 = tl.zeros([BI], dtype=tl.float32)
+        s2 = tl.zeros([BI], dtype=tl.float32); s3 = tl.zeros([BI], dtype=tl.float32); s4 = tl.zeros([BI], dtype=tl.float32)
+        for dx in tl.static_range(5):
+            for dy in tl.static_range(5):
+                cc = c + (dx - 2) * SY + (dy - 2) * SZ
+                rs = tl.load(start + cc - 2, mask=mi, other=0)
+                re = tl.load(start + cc + 3, mask=mi, other=0)
+                longest = tl.max(re - rs, 0)
+                for s in range(0, longest, BJ):
+                    j = rs[:, None] + s + tl.arange(0, BJ)[None, :]
+                    mj = j < re[:, None]
+                    yj0 = tl.load(ys + 3 * j, mask=mj, other=0.0)
+                    yj1 = tl.load(ys + 3 * j + 1, mask=mj, other=0.0)
+                    yj2 = tl.load(ys + 3 * j + 2, mask=mj, other=0.0)
+                    d0 = yi0[:, None] - yj0; d1 = yi1[:, None] - yj1; d2 = yi2[:, None] - yj2
+                    r2 = d0 * d0 + d1 * d1 + d2 * d2
+                    k = 1.0 / (1.0 + r2)
+                    u = tl.minimum(tl.maximum((r2 - r0sq) * idr, 0.0), 1.0)
+                    kw = k * (1.0 - u * u * u * (u * (6.0 * u - 15.0) + 10.0))
+                    kw = tl.where(mj & (r2 < r1sq) & (j != i[:, None]), kw, 0.0)
+                    kk = kw * k
+                    z += tl.sum(kw, 1); s1 += tl.sum(kk, 1)
+                    s2 += tl.sum(kk * yj0, 1); s3 += tl.sum(kk * yj1, 1); s4 += tl.sum(kk * yj2, 1)
+        o = tl.load(order + i, mask=mi, other=0)
+        tl.store(out + o, tl.load(out + o, mask=mi, other=0.0) + z, mask=mi)
+        tl.store(out + n + o, tl.load(out + n + o, mask=mi, other=0.0) + s1, mask=mi)
+        tl.store(out + 2 * n + o, tl.load(out + 2 * n + o, mask=mi, other=0.0) + s2, mask=mi)
+        tl.store(out + 3 * n + o, tl.load(out + 3 * n + o, mask=mi, other=0.0) + s3, mask=mi)
+        tl.store(out + 4 * n + o, tl.load(out + 4 * n + o, mask=mi, other=0.0) + s4, mask=mi)
+        tl.atomic_add(Zp, tl.sum(tl.where(mi, z, 0.0), 0))
+
+
+def _smoothstep(d2, r0, r1):
+    """0 below r0, 1 above r1, quintic in d^2 between (the near/far split weight, as the CPU engine's p3m_S)."""
+    t = ((d2 - r0 * r0) / (r1 * r1 - r0 * r0)).clamp(0.0, 1.0)
+    return t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+
+
 class FFTRepulsionQuad3D:
     """3-D FFT t-SNE repulsion (Cauchy kernel), quadratic spreading / interpolation. call_planned(y, lo, extent) ->
-    (Z [1] device tensor, out [5, n]): out = (w rho, w2 rho, w2 rho y0, w2 rho y1, w2 rho y2) at each point."""
+    (Z [1] device tensor, out [5, n]): out = (w rho, w2 rho, w2 rho y0, w2 rho y1, w2 rho y2) at each point.
 
-    def __init__(self, cell=0.75, max_n=256):
+    The grid has at most max_n nodes per axis (half of them padding), so on a map wider than about max_n / 2 cells
+    its cell is larger than `cell` and can exceed the kernel's width (1 map unit); the grid alone then cannot
+    resolve the repulsion between map neighbours. `split=(a, b)` (in grid cells) makes the sums accurate then (it is
+    used whenever the cell is larger than `cell`): the grid carries the kernels times S, S the smoothstep from a to b cells (smooth at the grid's scale), and
+    the rest, kernels times (1 - S), is summed exactly over the pairs closer than b cells (cell list)."""
+
+    def __init__(self, cell=0.75, max_n=256, split=None):
         self.cell, self.max_n = cell, max_n
+        self.split = None if split is None else (float(split[0]), float(split[1]))
         self._kern = {}
         self._n_grow = 0
 
-    def _kernels(self, N, h, dev):
-        key = (N, round(h, 9))
+    def _kernels(self, N, h, dev, split=False):
+        key = (N, round(h, 9), split)
         if key not in self._kern:
             if len(self._kern) > 8:
                 self._kern.clear()
@@ -704,13 +766,22 @@ class FFTRepulsionQuad3D:
             off = torch.where(off <= N // 2, off, off - N).double() * h
             r2 = off[:, None, None] ** 2 + off[None, :, None] ** 2 + off[None, None, :] ** 2
             w1 = 1.0 / (1.0 + r2)
+            a = torch.arange(3, device=dev).double() * h
+            s2 = (a[:, None, None] ** 2 + a[None, :, None] ** 2 + a[None, None, :] ** 2).reshape(-1)
+            ks = 1.0 / (1.0 + s2)                       # the grid kernel at the node offsets of the self term
+            if split:
+                w1 = w1 * _smoothstep(r2, self.split[0] * h, self.split[1] * h)
+                ks = ks * _smoothstep(s2, self.split[0] * h, self.split[1] * h)
+                w2 = w1 / (1.0 + r2)
+            else:
+                w2 = w1 * w1
             self._kern[key] = (torch.fft.rfftn(w1.float(), dim=(-3, -2, -1)),
-                               torch.fft.rfftn((w1 * w1).float(), dim=(-3, -2, -1)))
-            del r2, w1
+                               torch.fft.rfftn(w2.float(), dim=(-3, -2, -1)), ks.float().contiguous())
+            del r2, w1, w2
         return self._kern[key]
 
-    def call_planned(self, y, lo, extent):
-        n = y.shape[0]
+    def grid(self, extent):
+        """(nodes per axis N, cells that hold points G, cell h) for a box of this extent."""
         need = 2 * (min(self.max_n // 2 - 3, max(16, int(extent / self.cell) + 2)) + 3)
         ladder = _COARSE_N3
         N = next(v for v in ladder if v >= need) if need <= ladder[-1] else ladder[-1]
@@ -718,9 +789,15 @@ class FFTRepulsionQuad3D:
         G = N // 2 - 2
         h_need = extent / (G - 3)
         rung = math.ceil(math.log(h_need / 1e-4) / math.log(1.05))
-        h = 1e-4 * 1.05 ** rung
+        return N, G, 1e-4 * 1.05 ** rung
+
+    def call_planned(self, y, lo, extent):
+        n = y.shape[0]
+        N, G, h = self.grid(extent)
         L0, L1, L2 = lo[0] - h, lo[1] - h, lo[2] - h
-        f1, f2 = self._kernels(N, h, y.device)
+        # the split only when the grid is coarser than asked for: a grid at `cell` is accurate without the near field
+        split = self.split is not None and h > 1.06 * self.cell
+        f1, f2, ks = self._kernels(N, h, y.device, split)
         y = y.contiguous()
         grid = torch.zeros(4, N * N * N, device=y.device)
         BLOCK = 256
@@ -735,8 +812,28 @@ class FFTRepulsionQuad3D:
         del T
         out = torch.empty(5, n, device=y.device)
         Z = torch.zeros(1, device=y.device)
-        _interp3d_kernel[(nb,)](y, phi, out, Z, n, L0, L1, L2, 1.0 / h, h * h, float(G), N, BLOCK=BLOCK)
+        _interp3d_kernel[(nb,)](y, phi, out, Z, n, L0, L1, L2, 1.0 / h, ks, float(G), N, BLOCK=BLOCK)
+        if split:
+            del phi
+            self.near(y, lo, extent, h, out, Z)
         return Z, out
+
+    def near(self, y, lo, extent, h, out, Z):
+        """Adds the near field (pairs closer than split[1] cells) to out and Z."""
+        n = y.shape[0]
+        r0, r1 = self.split[0] * h, self.split[1] * h
+        cs = 0.5 * r1                                   # list cells of r1 / 2: the pairs of a point lie in 5 x 5 x 5 cells
+        nc = int(extent / cs) + 2
+        SZ = nc + 4; SY = SZ * SZ                       # two empty cells on every side: no bounds tests in the kernel
+        ci = ((y - torch.tensor(lo, device=y.device, dtype=y.dtype)) / cs).floor().clamp_(0, nc - 1).to(torch.int64) + 2
+        cid = (ci[:, 0] * SZ + ci[:, 1]) * SZ + ci[:, 2]
+        cid, order = torch.sort(cid)
+        start = torch.zeros(SZ * SY + 1, dtype=torch.int32, device=y.device)
+        start[1:] = torch.cumsum(torch.bincount(cid, minlength=SZ * SY), 0)
+        ys = y[order].contiguous()
+        BI = 32
+        _near3_kernel[((n + BI - 1) // BI,)](ys, cid.to(torch.int32), order.to(torch.int32), start, out, Z, n, SY, SZ,
+                                              r0 * r0, 1.0 / (r1 * r1 - r0 * r0), r1 * r1, BI=BI, BJ=32, num_warps=4)
 
 
 def exact_repulsion_ref(y, chunk=4096):
