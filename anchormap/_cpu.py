@@ -285,7 +285,9 @@ class _CPURun:
             nl.geodesics(*self._geo)
         nl.set(23, 1)                       # AVX2 reciprocal + one Newton step in the pair loops
         if y.shape[1] == 3:
-            nl.set(6, 3); nl.set(7, p.get('fft_cell3', 0.75)); nl.set(8, p.get('fft_max_n3', 128)); nl.set(9, p.get('exact_n3', 5000))
+            # all pairs up to exact_n3 points: exact, and faster than the grid with its near sums on 1 and on 2 threads
+            # up to 10,000 (mnist, 3-D fit: 41 s against 55 s on 1 thread, 21 s against 30 s on 2; equal at 12,000 on 1)
+            nl.set(6, 3); nl.set(7, p.get('fft_cell3', 0.75)); nl.set(8, p.get('fft_max_n3', 128)); nl.set(9, p.get('exact_n3', 10000))
             r0_, r1_ = p['split3']       # near (exact pairs) / far (grid) split, in grid cells
             nl.set(12, r0_); nl.set(13, r1_)
         nl.set(0, 1); nl.set(1, 1)          # tiled LMC pass, robust FFT box
