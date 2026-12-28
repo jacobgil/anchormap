@@ -170,7 +170,7 @@ def test_three_components_dense_clusters():
 
 
 @pytest.mark.parametrize('device', DEVICES)
-@pytest.mark.parametrize('n,d,kw', [(700, 20, {}), (900, 300, {}), (300, 1200, {}), (1500, 1100, {}),
+@pytest.mark.parametrize('n,d,kw', [(700, 20, {}), (900, 300, {}), (300, 1200, {}), (200, 3000, {}), (1500, 1100, {}),
                                     (300, 500, dict(denoise=True)), (900, 300, dict(denoise=True)), (700, 6, {})])
 def test_stored_preparation_reproduces_fit_space(device, n, d, kw):
     # fit keeps its preparation (noise reduction, PCA) as one matrix: applied to the fitted rows it gives the points

@@ -75,6 +75,7 @@ class _CPURun:
         rng = np.random.default_rng(seed)
         X = np.asarray(X, dtype=np.float32)
         n = len(X)
+        X_in = X if n < X.shape[1] else None      # see the reference for transform() below
         dk = min(X.shape[1], p['knn_dim'])
         exact = float(n) * n * dk <= p['knn_exact_flops']
         Xfull = None
@@ -145,6 +146,12 @@ class _CPURun:
             ref_x = X[inv]
         # what transform() needs of the neighbour space, in the order of the input rows: the points, the map of the
         # input onto it, and the mean distance of every point to its close neighbours
+        if X_in is not None and V_k is not None:
+            # fewer rows than features: the scores came from the eigenvectors of the Gram matrix, and in float32 the
+            # stored basis reproduces their smallest components only roughly. transform() must find the fitted rows
+            # exactly where the basis puts them, so the reference is the projection itself (input order).
+            ref_x = (X_in - mu_k) @ V_k
+        del X_in
         self.info['_ref'] = dict(X=np.ascontiguousarray(ref_x, np.float32), mean=mu_k, V=V_k,
                                  scale=dist[:, :p['local_neighbors']].mean(1)[inv].astype(np.float32))
         del ref_x
