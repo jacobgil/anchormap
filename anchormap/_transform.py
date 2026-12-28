@@ -130,11 +130,8 @@ class Field:
     def read(self, Y):
         """[m, 1 + dim]: the two sums at the positions Y (positions outside the grid read its edge)."""
         i0, w = self._cell(Y)
-        base = i0 @ self.strides
-        out = np.zeros((len(Y), self.values.shape[1]), Y.dtype)
-        for c, off in enumerate(self.corners @ self.strides):
-            out += w[:, c:c + 1] * self.values[base + off]
-        return out
+        v = self.values[(i0 @ self.strides)[:, None] + (self.corners @ self.strides)[None, :]]     # [m, 2^dim, 1 + dim]
+        return (w[:, :, None] * v).sum(1).astype(Y.dtype)
 
     def clamp(self, Y):
         return np.minimum(np.maximum(Y, self.lo), self.lo + (self.G - 1) * self.h)

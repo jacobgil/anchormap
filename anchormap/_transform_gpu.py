@@ -48,22 +48,17 @@ class _Field:
         self.G = torch.as_tensor(field.G, device=dev)
         self.hi = self.lo + (self.G - 1) * field.h
         self.h, self.dim, self.z = float(field.h), field.dim, float(field.z)
-        self.corners = torch.as_tensor(field.corners, device=dev)
+        self.upper = torch.as_tensor(field.corners == 1, device=dev)[None]             # [1, 2^dim, dim]
         self.offsets = torch.as_tensor(field.corners @ field.strides, device=dev)
         self.strides = torch.as_tensor(field.strides, device=dev)
 
     def read(self, y):
         u = ((y - self.lo) / self.h).clamp_min(0.0).minimum(self.G - 1.0)
         i0 = u.long().minimum(self.G - 2)
-        f = u - i0
-        base = (i0 * self.strides).sum(1)
-        out = torch.zeros(len(y), self.values.shape[1], device=y.device)
-        for c in range(len(self.corners)):
-            w = torch.ones(len(y), device=y.device)
-            for a in range(self.dim):
-                w = w * (f[:, a] if int(self.corners[c, a]) else 1.0 - f[:, a])
-            out += w[:, None] * self.values[base + self.offsets[c]]
-        return out
+        f = (u - i0)[:, None, :]
+        w = torch.where(self.upper, f, 1.0 - f).prod(2)                                # [m, 2^dim]
+        v = self.values[(i0 * self.strides).sum(1)[:, None] + self.offsets[None, :]]   # [m, 2^dim, 1 + dim]
+        return (w[:, :, None] * v).sum(1)
 
 
 def place(Z, ref, field, cache, n_iter):
