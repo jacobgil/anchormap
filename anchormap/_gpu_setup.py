@@ -6,17 +6,19 @@ import numpy as np
 import torch
 
 
-def _pca(x, dim):
-    x = x - x.mean(0, keepdim=True)
+def _pca(x, dim, basis=False):
+    """PCA scores. basis: also (mean, V) with scores = (x - mean) @ V (V None: no rotation), to project new rows."""
+    mu = x.mean(0, keepdim=True)
+    x = x - mu
     if x.shape[1] <= dim:
-        return x
+        return (x, mu[0], None) if basis else x
     if x.shape[0] <= dim:
         # fewer points than dimensions (e.g. Olivetti, 400 x 4096): exact rotation into the rows' span,
         # all pairwise distances unchanged
-        u, sv, _ = torch.linalg.svd(x, full_matrices=False)
-        return u * sv
+        u, sv, vh = torch.linalg.svd(x, full_matrices=False)
+        return (u * sv, mu[0], vh.T) if basis else u * sv
     _, _, v = torch.pca_lowrank(x, q=dim, center=False, niter=4)
-    return x @ v[:, :dim]
+    return (x @ v[:, :dim], mu[0], v[:, :dim]) if basis else x @ v[:, :dim]
 
 
 def knn(x, k, chunk=4096, fast=True, extra=16):

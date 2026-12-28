@@ -29,6 +29,10 @@ def _gpu_problem():
     return None
 
 
+class NotFittedError(ValueError, AttributeError):
+    """transform was called before fit (same base classes as scikit-learn's NotFittedError)."""
+
+
 def _cuda_available():
     return _gpu_problem() is None
 
@@ -91,9 +95,16 @@ class AnchorMap:
 
     Attributes after fit
     --------------------
-    embedding_ : (n, 2) array
+    embedding_ : (n, n_components) array
     device_ : 'cuda' or 'cpu'
     info_ : dict (intrinsic dimension, chosen global target, timing)
+    n_features_in_ : int
+
+    Methods
+    -------
+    fit(X), fit_transform(X) : embed X.
+    transform(X_new, return_novelty=False) : place new rows on the fitted map, which stays as it is. A fitted model
+        keeps its data in the space of the neighbour search (at most 256 numbers per row on the GPU engine) for this.
     """
 
     def __init__(self, preset='default', device='auto', perplexity=None, n_neighbors=None, local_neighbors=None,
@@ -168,7 +179,8 @@ class AnchorMap:
         pub = self.resolved_params()
         t0 = time.perf_counter()
         p = internal(pub, dev)
-        prep, inv = {}, None
+        prep, inv, basis = {}, None, {}
+        n_features = X.shape[1]
         if dev == 'cuda':
             import torch
             from anchormap._prep import dedupe, denoise
@@ -176,13 +188,13 @@ class AnchorMap:
                 X = torch.as_tensor(X, device='cuda')
                 X, inv = dedupe(X)
                 if p['denoise']:
-                    X, prep['hubness'], prep['noise_rank'] = denoise(X, p['denoise'])
+                    X, prep['hubness'], prep['noise_rank'] = denoise(X, p['denoise'], basis=basis)
                 prep['distinct'] = len(X)
         else:
             from anchormap._prep_cpu import dedupe_np, denoise_np
             X, inv = dedupe_np(X); prep['distinct'] = len(X)
             if p['denoise']:
-                X, prep['hubness'], prep['noise_rank'] = denoise_np(X, p['denoise'])
+                X, prep['hubness'], prep['noise_rank'] = denoise_np(X, p['denoise'], basis=basis)
         p = fit_to_n(p, len(X))
         p['dim'] = int(self.n_components)
         log = (lambda s: print(s, file=sys.stderr, flush=True)) if self.verbose else None
@@ -195,22 +207,83 @@ class AnchorMap:
                 with torch.no_grad():
                     Y = wpolish(torch.as_tensor(X, device='cuda'), torch.as_tensor(np.asarray(Y, np.float32), device='cuda'), **p['polish']).cpu().numpy()
             if inv is not None:
-                Y = np.asarray(Y)[inv.cpu().numpy()]
+                inv = inv.cpu().numpy()
         else:
             from anchormap._cpu import fit_cpu
             Y, info = fit_cpu(X, p, threads=self.n_jobs, log=log)
-            if inv is not None:
-                Y = np.asarray(Y)[inv]
+        from anchormap._transform import make_reference
+        Y = np.asarray(Y, dtype=np.float32)
+        # for transform: the distinct rows in the space of the neighbour search, their positions, the map onto that space
+        self._ref = make_reference(info.pop('_ref'), basis, Y, p, info['late_exaggeration'], n_features)
+        self._cache = {}
+        if inv is not None:
+            Y = Y[inv]
         info.update(prep)
         info['seconds'] = time.perf_counter() - t0
-        self.embedding_ = np.asarray(Y, dtype=np.float32)
+        self.embedding_ = Y
         self.device_ = dev
         self.info_ = info
+        self.n_features_in_ = n_features
         return self.embedding_
 
     def fit(self, X, y=None):
         self.fit_transform(X)
         return self
+
+    def transform(self, X, return_novelty=False):
+        """Positions of new rows on the fitted map. The fitted map does not move.
+
+        Each row gets its nearest fitted points (same preparation, PCA and neighbour weights as in fit), starts at
+        their weighted mean position and is then moved by the attraction to them and the repulsion from the fitted
+        points. Rows do not act on each other: the position of a row is the same whatever else is in X. Rows that
+        equal a fitted row (to rounding) get that row's position, so `transform` of the fitted data returns
+        `embedding_`. Nothing is random.
+
+        X must have the columns of the fitted data, prepared in the same way (scaling, normalisation).
+
+        return_novelty : bool, default False
+            Also return, per row, its mean distance to its `local_neighbors` nearest fitted points divided by the mean
+            of that same distance for those points within the fitted data. About 1 for rows like the fitted data;
+            large values mark rows that resemble nothing in the fit. Such rows are still placed beside their nearest
+            fitted points, so check this score before reading their position.
+
+        Returns (m, n_components) float32 positions, or (positions, novelty) with novelty an (m,) float32 array.
+        """
+        ref = getattr(self, '_ref', None)
+        if ref is None:
+            raise NotFittedError('this AnchorMap is not fitted yet: call fit or fit_transform before transform')
+        if hasattr(X, 'toarray'):
+            raise TypeError('sparse input: convert to a dense array, prepared like the fitted data')
+        X = np.ascontiguousarray(np.asarray(X, dtype=np.float32))
+        if X.ndim != 2:
+            raise ValueError(f'X must be 2-D (n_samples, n_features), got shape {X.shape}')
+        if X.shape[1] != ref['n_features']:
+            raise ValueError(f'X has {X.shape[1]} features, the fitted data had {ref["n_features"]}')
+        if not np.isfinite(X).all():
+            raise ValueError('X contains NaN or infinite values')
+        from anchormap import _transform as T
+        if len(X) == 0:
+            Y, nov = np.empty((0, ref['Y'].shape[1]), np.float32), np.empty(0, np.float32)
+        else:
+            if getattr(self, '_cache', None) is None:
+                self._cache = {}
+            Y, nov = T.transform(X, ref, self._transform_device(), self._cache, threads=self.n_jobs)
+        return (Y, nov) if return_novelty else Y
+
+    def _transform_device(self):
+        """The engine of the fit, or the CPU when the model was fitted on a GPU and none is available now."""
+        if self.device_ != 'cuda':
+            return 'cpu'
+        try:
+            import torch
+            return 'cuda' if torch.cuda.is_available() else 'cpu'
+        except Exception:
+            return 'cpu'
+
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state.pop('_cache', None)          # search structure and repulsion grid: rebuilt on the first transform
+        return state
 
 
 def _check_array(X):

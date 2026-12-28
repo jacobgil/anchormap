@@ -1,0 +1,221 @@
+"""AnchorMap.transform: new rows on a fitted map (python -m pytest tests_pkg). GPU cases are skipped without CUDA."""
+import pickle
+
+import numpy as np
+import pytest
+
+from anchormap import AnchorMap, NotFittedError
+from anchormap import _transform as T
+from anchormap._api import _cuda_available
+
+DEVICES = ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(not _cuda_available(), reason='no CUDA'))]
+
+
+def blobs(n=700, d=20, k=4, seed=0, centres=None):
+    rng = np.random.default_rng(seed)
+    c = np.random.default_rng(100).normal(scale=6, size=(k, d)) if centres is None else centres
+    lab = rng.integers(0, len(c), n)
+    return (c[lab] + rng.normal(size=(n, d))).astype(np.float32), lab
+
+
+def fitted(device, n=700, d=20, **kw):
+    X, lab = blobs(n, d)
+    return AnchorMap(device=device, n_jobs=2, **kw).fit(X), X, lab
+
+
+@pytest.fixture(scope='module', params=DEVICES)
+def model(request):
+    m, X, lab = fitted(request.param)
+    Xn, labn = blobs(150, seed=1)
+    return m, X, lab, Xn, labn
+
+
+def test_not_fitted():
+    with pytest.raises(NotFittedError):
+        AnchorMap(device='cpu').transform(np.zeros((5, 3), np.float32))
+    with pytest.raises(ValueError):          # NotFittedError is a ValueError and an AttributeError, as in scikit-learn
+        AnchorMap(device='cpu').transform(np.zeros((5, 3), np.float32))
+
+
+def test_shape_dtype_and_classes(model):
+    m, X, lab, Xn, labn = model
+    Y = m.transform(Xn)
+    assert Y.shape == (len(Xn), 2) and Y.dtype == np.float32 and np.isfinite(Y).all()
+    Y2, nov = m.transform(Xn, return_novelty=True)
+    assert np.array_equal(Y, Y2) and nov.shape == (len(Xn),) and nov.dtype == np.float32 and np.isfinite(nov).all()
+    # new rows land among the fitted rows of their own blob
+    from scipy.spatial import cKDTree
+    nb = cKDTree(m.embedding_).query(Y, 10)[1]
+    assert (lab[nb] == labn[:, None]).mean() > 0.95
+    assert m.transform(Xn[:0]).shape == (0, 2)
+    assert m.n_features_in_ == X.shape[1]
+
+
+def test_input_errors(model):
+    m, X, lab, Xn, labn = model
+    with pytest.raises(ValueError, match='features'):
+        m.transform(Xn[:, :-1])
+    with pytest.raises(ValueError):
+        m.transform(Xn[0])
+    bad = Xn.copy(); bad[3, 2] = np.nan
+    with pytest.raises(ValueError):
+        m.transform(bad)
+
+
+def test_deterministic(model):
+    m, X, lab, Xn, labn = model
+    a, na = m.transform(Xn, return_novelty=True)
+    b, nb = m.transform(Xn, return_novelty=True)
+    assert np.array_equal(a, b) and np.array_equal(na, nb)
+
+
+def test_batch_independent(model):
+    # the position of a row does not depend on what else is in the batch
+    m, X, lab, Xn, labn = model
+    full, nov = m.transform(Xn, return_novelty=True)
+    pick = np.array([141, 3, 77, 20, 5])
+    part, nov_part = m.transform(Xn[pick], return_novelty=True)
+    one = m.transform(Xn[9:10])
+    mixed = m.transform(np.concatenate([Xn[40:60], 50.0 + Xn[:30], X[:10]]))[:20]
+    for got, want in ((part, full[pick]), (one, full[9:10]), (mixed, full[40:60])):
+        np.testing.assert_allclose(got, want, atol=1e-4)
+    np.testing.assert_allclose(nov_part, nov[pick], rtol=1e-5)
+
+
+def test_fitted_map_unchanged_and_training_rows(model):
+    m, X, lab, Xn, labn = model
+    before, ref_before = m.embedding_.copy(), m._ref['Y'].copy()
+    m.transform(Xn)
+    assert np.array_equal(m.embedding_, before) and np.array_equal(m._ref['Y'], ref_before)
+    # the fitted rows get their fitted positions
+    assert np.array_equal(m.transform(X), m.embedding_)
+    assert np.array_equal(m.transform(X[100:130]), m.embedding_[100:130])
+
+
+def test_training_rows_as_new_rows_stay_close(model, monkeypatch):
+    # without the same-row rule a fitted row is placed like any new row: it lands close to its fitted position
+    m, X, lab, Xn, labn = model
+    monkeypatch.setattr(T, 'SAME_ROW', -1.0)
+    Y = m.transform(X[:200])
+    spread = np.sqrt(((m.embedding_ - m.embedding_.mean(0)) ** 2).sum(1).mean())
+    assert np.median(np.sqrt(((Y - m.embedding_[:200]) ** 2).sum(1))) < 0.05 * spread
+
+
+def test_novelty(model):
+    m, X, lab, Xn, labn = model
+    far = (np.random.default_rng(5).normal(size=(40, X.shape[1])) + 40.0).astype(np.float32)
+    Y, nov = m.transform(np.concatenate([Xn, far]), return_novelty=True)
+    known, novel = nov[:len(Xn)], nov[len(Xn):]
+    assert 0.7 < np.median(known) < 1.5
+    assert novel.min() > 3 * np.quantile(known, 0.99)
+    assert np.isfinite(Y).all()
+    assert (m.transform(X[:50], return_novelty=True)[1] < 1.5).all()
+
+
+def test_pickle_round_trip(model):
+    m, X, lab, Xn, labn = model
+    want, nov = m.transform(Xn, return_novelty=True)
+    blob = pickle.dumps(m)
+    m2 = pickle.loads(blob)
+    assert not getattr(m2, '_cache', None)              # search structure and grid are not pickled
+    got, nov2 = m2.transform(Xn, return_novelty=True)
+    assert np.array_equal(m2.embedding_, m.embedding_)
+    np.testing.assert_allclose(got, want, atol=1e-5)
+    np.testing.assert_allclose(nov2, nov, rtol=1e-6)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_three_components(device):
+    m, X, lab = fitted(device, n_components=3)
+    Xn, labn = blobs(120, seed=2)
+    Y, nov = m.transform(Xn, return_novelty=True)
+    assert Y.shape == (120, 3) and Y.dtype == np.float32 and np.isfinite(Y).all()
+    from scipy.spatial import cKDTree
+    assert (lab[cKDTree(m.embedding_).query(Y, 10)[1]] == labn[:, None]).mean() > 0.95
+    np.testing.assert_allclose(m.transform(Xn[50:60]), Y[50:60], atol=1e-4)
+    assert np.array_equal(m.transform(X[:40]), m.embedding_[:40])
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('n,d,kw', [(700, 20, {}), (900, 300, {}), (300, 1200, {}), (1500, 1100, {}),
+                                    (300, 500, dict(denoise=True)), (900, 300, dict(denoise=True)), (700, 6, {})])
+def test_stored_preparation_reproduces_fit_space(device, n, d, kw):
+    # fit keeps its preparation (noise reduction, PCA) as one matrix: applied to the fitted rows it gives the points
+    # the neighbour search of fit saw
+    m, X, lab = fitted(device, n, d, **kw)
+    ref = m._ref
+    Z = T.project(X, ref)
+    assert Z.shape == ref['X'].shape
+    assert np.abs(Z - ref['X']).max() < 2e-3 * np.abs(ref['X']).max()
+    assert np.array_equal(m.transform(X), m.embedding_)
+    Xn, labn = blobs(100, d, seed=3)
+    from scipy.spatial import cKDTree
+    assert (lab[cKDTree(m.embedding_).query(m.transform(Xn), 10)[1]] == labn[:, None]).mean() > 0.9
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_duplicate_rows(device):
+    # fit embeds identical rows once; transform gives every copy the same position
+    X, _ = blobs(400)
+    Xd = np.concatenate([X, X[:150], X[:50]])
+    m = AnchorMap(device=device, n_jobs=2).fit(Xd)
+    assert len(m._ref['X']) == 400 and m.embedding_.shape == (600, 2)
+    assert np.array_equal(m.transform(Xd), m.embedding_)
+
+
+def test_large_reference_search(monkeypatch):
+    # above FLAT_MAX fitted points the CPU search uses inverted lists; exercised here by lowering the limit
+    m, X, lab = fitted('cpu', 3000, 30)
+    Xn, labn = blobs(200, 30, seed=4)
+    exact = m.transform(Xn)
+    monkeypatch.setattr(T, 'FLAT_MAX', 500)
+    m._cache = {}
+    Y, nov = m.transform(Xn, return_novelty=True)
+    assert m._cache['index'][1].__class__.__name__ == 'IndexIVFFlat'
+    assert np.array_equal(Y, m.transform(Xn))
+    np.testing.assert_allclose(m.transform(Xn[20:40]), Y[20:40], atol=1e-4)
+    assert np.median(np.sqrt(((Y - exact) ** 2).sum(1))) < 0.5
+    m2 = pickle.loads(pickle.dumps(m))
+    np.testing.assert_allclose(m2.transform(Xn), Y, atol=1e-5)
+
+
+def test_gpu_model_on_cpu(monkeypatch):
+    # a model fitted on the GPU and loaded where there is none places rows with the CPU code
+    if not _cuda_available():
+        pytest.skip('no CUDA')
+    m, X, lab = fitted('cuda')
+    Xn, _ = blobs(100, seed=6)
+    want = m.transform(Xn)
+    m2 = pickle.loads(pickle.dumps(m))
+    monkeypatch.setattr(AnchorMap, '_transform_device', lambda self: 'cpu')
+    got = m2.transform(Xn)
+    assert np.median(np.sqrt(((got - want) ** 2).sum(1))) < 0.05
+
+
+def test_compose():
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(7, 12))
+    m1, V1, m2, V2 = rng.normal(size=12), rng.normal(size=(12, 6)), rng.normal(size=6), rng.normal(size=(6, 3))
+    W, b = T.compose([(m1, V1), (m2, V2)])
+    np.testing.assert_allclose(x @ W - b, ((x - m1) @ V1 - m2) @ V2, rtol=1e-4, atol=1e-4)
+    W, b = T.compose([(m1, None), (None, None)])
+    assert W is None and np.allclose(b, m1)
+    assert T.compose([(None, None)]) == (None, None)
+
+
+def test_field_matches_direct_sums():
+    # the grid values against the sums they stand for, read beside the fitted points
+    rng = np.random.default_rng(0)
+    for dim, tol in ((2, 0.03), (3, 0.15)):
+        Y = (rng.normal(size=(400, dim)) * 6).astype(np.float32)
+        f = T.Field(Y)
+        q = (Y[:100] + rng.normal(size=(100, dim)) * 0.3).astype(np.float32)
+        diff = q[:, None, :].astype(np.float64) - Y[None]
+        w = 1.0 / (1.0 + (diff ** 2).sum(2))
+        got = f.read(q)
+        np.testing.assert_allclose(got[:, 0], w.sum(1), rtol=tol)
+        want = (w[:, :, None] ** 2 * diff).sum(1)
+        assert np.sqrt(((got[:, 1:] - want) ** 2).mean() / (want ** 2).mean()) < tol
+        d = Y[:, None, :].astype(np.float64) - Y[None]
+        z = ((1.0 / (1.0 + (d ** 2).sum(2))).sum(1) - 1.0).mean()
+        assert abs(f.z - z) < 0.05 * z

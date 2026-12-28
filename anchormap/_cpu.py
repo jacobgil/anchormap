@@ -78,6 +78,7 @@ class _CPURun:
         dk = min(X.shape[1], p['knn_dim'])
         exact = float(n) * n * dk <= p['knn_exact_flops']
         Xfull = None
+        mu_k = V_k = None            # the neighbour space as a map of the input: xk = (X - mu_k) @ V_k (V_k None: no rotation)
         if not exact:
             # one PCA serves both: kNN on the leading knn_approx_dim components, LMC/centres on pca_dim
             dk = min(X.shape[1], p['knn_approx_dim'])
@@ -87,13 +88,17 @@ class _CPURun:
                 # as many components as reach 90 % of the variance, in [knn_approx_dim, knn_approx_max]: 100 keeps
                 # image pixels denoised (MNIST), text / image-model embeddings need more (LLM features: 256)
                 from anchormap._cpu_setup import pca_adaptive
-                X, dk = pca_adaptive(X, dk, p['knn_approx_max'], rows=p['pca_rows'], seed=seed)
+                X, dk, mu_k, V_k = pca_adaptive(X, dk, p['knn_approx_max'], rows=p['pca_rows'], seed=seed, basis=True)
                 self.info['knn_dims'] = dk
+            elif X.shape[1] > dk:
+                X, mu_k, V_k = _pca(X, dk, seed, basis=True)
             else:
-                X = _pca(X, dk, seed) if X.shape[1] > dk else X - X.mean(0)
+                mu_k = X.mean(0); X = X - mu_k
+            if Xfull is not None:    # the neighbours are re-ranked in the full space
+                mu_k, V_k = Xfull.mean(0), None
         once = exact and X.shape[1] > dk >= p['pca_dim']
         if once:                     # one PCA for the neighbours (dk components) and the global terms (the first pca_dim)
-            X = _pca(X, dk, seed)
+            X, mu_k, V_k = _pca(X, dk, seed, basis=True)
         x = (X[:, :p['pca_dim']].copy() if once or not exact else _pca(X, p['pca_dim'], seed)) if X.shape[1] > p['pca_dim'] \
             else (X - X.mean(0)).astype(np.float32)
         # Micro-centres first; points are then reordered by centre so that kNN neighbours (mostly in the same or
@@ -117,8 +122,14 @@ class _CPURun:
         X = X[perm]; x = np.ascontiguousarray(x[perm]); assign = assign[perm]
         cf, af = c, assign           # the finest centres: the groupings of other sizes are nested in them
         if exact:
-            xk = X if once else _pca(X, dk, seed) if X.shape[1] > dk else X - X.mean(0)
+            if once:
+                xk = X
+            elif X.shape[1] > dk:
+                xk, mu_k, V_k = _pca(X, dk, seed, basis=True)
+            else:
+                mu_k = X.mean(0); xk = X - mu_k
             idx, dist = knn(xk, p['n_neighbors'], seed, exact_max=n, threads=self.threads)
+            ref_x = xk[inv]
             del xk
         elif Xfull is not None:
             # HNSW candidates (knn_cand x k) on PCA-100, then exact full-space distances (recall ~.99)
@@ -126,10 +137,17 @@ class _CPURun:
             cand, _ = knn(X, kc_, seed, exact_max=0, M=16, efc=64, efs=kc_ + 20, threads=self.threads)
             Xf = np.ascontiguousarray(Xfull[perm] - Xfull.mean(0), np.float32)
             idx, dist = CK.knn_rerank(Xf, cand, p['n_neighbors'], self.threads)
+            ref_x = Xf[inv]
             del Xf, cand, Xfull
         else:
             # HNSW (M 16, efConstruction 64) on PCA-100
             idx, dist = knn(X, p['n_neighbors'], seed, exact_max=0, M=16, efc=64, efs=128, threads=self.threads)
+            ref_x = X[inv]
+        # what transform() needs of the neighbour space, in the order of the input rows: the points, the map of the
+        # input onto it, and the mean distance of every point to its close neighbours
+        self.info['_ref'] = dict(X=np.ascontiguousarray(ref_x, np.float32), mean=mu_k, V=V_k,
+                                 scale=dist[:, :p['local_neighbors']].mean(1)[inv].astype(np.float32))
+        del ref_x
         knn10 = np.ascontiguousarray(idx[:, :10]) if p['global_target'] == 'test' else None
         self._log('centres + knn')
         ms = p['local_neighbors']

@@ -112,6 +112,30 @@ kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
 | `n_iter`, `early_iters` | 350, 25 | main and early-exaggeration iterations |
 | `random_state` | 0 | the CPU engine is deterministic for a given seed and thread count |
 
+## New data
+
+```python
+model = AnchorMap().fit(X)                       # model.embedding_ is the map of X
+Y_new = model.transform(X_new)                   # positions of new rows; the fitted map does not move
+Y_new, novelty = model.transform(X_new, return_novelty=True)
+```
+
+Each new row gets its nearest fitted points (with the preparation, PCA and neighbour weights of the fit), starts at
+their weighted mean position and is then settled by the map's own attraction and repulsion against the fitted points,
+which stay where they are. New rows do not act on each other, so a row lands in the same place whatever else is in the
+batch, and nothing is random. A row that equals a fitted row gets that row's position: `model.transform(X)` returns
+`model.embedding_`. A fitted model can be pickled; it keeps the fitted rows in the reduced form its neighbour search
+used (on the GPU engine at most 256 numbers per row, so about 1 GB for a million rows of wide data).
+
+Two limits:
+
+- **Rows unlike the fitted data are still placed**, beside their nearest fitted points. `novelty` tells them apart: it
+  is a row's mean distance to its 15 nearest fitted points, divided by the same distance for those points among the
+  fitted data. It is about 1 for rows like the fitted data and grows the less a row resembles them. Compare it with
+  the scores of rows you know to be ordinary before trusting where a row sits.
+- **New data must be prepared like the fitted data**: the same columns in the same order, the same scaling,
+  normalisation or upstream model. `transform` only repeats what `fit` did itself.
+
 ## Platforms
 
 Wheels for Linux (x86-64, ARM64), macOS (Apple silicon, Intel) and Windows (x86-64), Python 3.9 to 3.13. The CPU

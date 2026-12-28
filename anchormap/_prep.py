@@ -64,8 +64,9 @@ def noise_rank(x, min_rank=5):
     return max(min_rank, int((w > np.median(w[w > w[0] * 1e-9]) / med * hi).sum()))
 
 
-def denoise(x, mode='auto', hub_max=20.0, min_dim=50):
-    """(data, hubness or None, rank or None). mode True: always; 'auto': above min_dim features, when hubness > hub_max."""
+def denoise(x, mode='auto', hub_max=20.0, min_dim=50, basis=None):
+    """(data, hubness or None, rank or None). mode True: always; 'auto': above min_dim features, when hubness > hub_max.
+    basis: a dict that receives mean and V with data = (x - mean) @ V when the data are reduced (to project new rows)."""
     n, d = x.shape
     h = None
     if mode == 'auto':
@@ -77,9 +78,16 @@ def denoise(x, mode='auto', hub_max=20.0, min_dim=50):
     r = noise_rank(x)
     if r >= min(n - 1, d):
         return x, h, None
-    c = (x - x.mean(0, keepdim=True)).double()
+    mu = x.mean(0, keepdim=True)
+    c = (x - mu).double()
     if d <= n:
         V = torch.linalg.eigh(c.T @ c)[1].flip(1)[:, :r]
+        if basis is not None:
+            basis.update(mean=mu[0].cpu().numpy(), V=V.float().cpu().numpy())
         return (c @ V).float().contiguous(), h, r
     w, U = torch.linalg.eigh(c @ c.T)
-    return (U.flip(1)[:, :r] * w.flip(0)[:r].clamp_min(0).sqrt()).float().contiguous(), h, r
+    sv = w.flip(0)[:r].clamp_min(0).sqrt()
+    if basis is not None:       # scores = c @ V with V = c' u / sqrt(w)
+        V = (c.T @ U.flip(1)[:, :r]) * torch.where(sv > 1e-6 * sv.max(), 1.0 / sv.clamp_min(1e-30), torch.zeros_like(sv))
+        basis.update(mean=mu[0].cpu().numpy(), V=V.float().cpu().numpy())
+    return (U.flip(1)[:, :r] * sv).float().contiguous(), h, r
