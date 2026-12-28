@@ -107,6 +107,7 @@ struct Ctx {
     std::vector<float> moms; int soft = 0;   // main-phase momentum per step (empty: 0.8); its first `soft` steps keep the early one
     int dim = 2;                   // 3: n_components=3 (native3d.inc)
     float cell3 = 0.75f; int max_n3 = 128; int n3_grow = 0; int64_t exact3 = 0; int64_t exact2 = 0; std::shared_ptr<Plan3> p3;
+    float split3_r0 = 0.f, split3_r1 = 0.f;   // 3-D near/far split: smoothstep from r0 to r1 grid cells (r1 = 0: grid only)
     Ctx(uint64_t seed) : rng(seed) {}
 };
 
@@ -1200,6 +1201,8 @@ void an_set(void* h, int what, double v) {
     else if (what == 7) c->cell3 = (float)v;
     else if (what == 8) c->max_n3 = (int)v;
     else if (what == 9) c->exact3 = (int64_t)v;
+    else if (what == 12) c->split3_r0 = (float)v;    // 3-D near/far split, in grid cells (see repulsion3)
+    else if (what == 13) c->split3_r1 = (float)v;
     else if (what == 11) c->exact2 = (int64_t)v;     // 2-D: exact pairs up to this many points (when cheaper)
     else if (what == 15) c->p3m_r0 = (float)v;       // 2-D near/far split: smoothstep from r0 to r1 (map units),
     else if (what == 16) c->p3m_r1 = (float)v;       // far-field grid cell

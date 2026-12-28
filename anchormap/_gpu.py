@@ -343,7 +343,7 @@ def _loop(x, edges, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn_idx,
     dim = y.shape[1]
     if dim == 3:
         rep = _Planner(1.0, cell=p.get('rep_cell3', 0.75), max_n=p.get('rep_max_n3', 256), quad=True, dim=3,
-                       exact_n=int(n <= p.get('rep_exact_n3', 0)))
+                       exact_n=int(n <= p.get('rep_exact_n3', 0)), split=p.get('rep_split3'))
     else:
         rep = _Planner(1.0, cell=p['rep_cell'], quad=p['rep_interp'] == 'quad')
     rot = p.pop('_rot', []); rot_every = int(p.get('rot_every', 2))
