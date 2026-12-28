@@ -75,9 +75,11 @@ class _CPURun:
         rng = np.random.default_rng(seed)
         X = np.asarray(X, dtype=np.float32)
         n = len(X)
+        X_in = X if n < X.shape[1] else None      # see the reference for transform() below
         dk = min(X.shape[1], p['knn_dim'])
         exact = float(n) * n * dk <= p['knn_exact_flops']
         Xfull = None
+        mu_k = V_k = None            # the neighbour space as a map of the input: xk = (X - mu_k) @ V_k (V_k None: no rotation)
         if not exact:
             # one PCA serves both: kNN on the leading knn_approx_dim components, LMC/centres on pca_dim
             dk = min(X.shape[1], p['knn_approx_dim'])
@@ -87,13 +89,17 @@ class _CPURun:
                 # as many components as reach 90 % of the variance, in [knn_approx_dim, knn_approx_max]: 100 keeps
                 # image pixels denoised (MNIST), text / image-model embeddings need more (LLM features: 256)
                 from anchormap._cpu_setup import pca_adaptive
-                X, dk = pca_adaptive(X, dk, p['knn_approx_max'], rows=p['pca_rows'], seed=seed)
+                X, dk, mu_k, V_k = pca_adaptive(X, dk, p['knn_approx_max'], rows=p['pca_rows'], seed=seed, basis=True)
                 self.info['knn_dims'] = dk
+            elif X.shape[1] > dk:
+                X, mu_k, V_k = _pca(X, dk, seed, basis=True)
             else:
-                X = _pca(X, dk, seed) if X.shape[1] > dk else X - X.mean(0)
+                mu_k = X.mean(0); X = X - mu_k
+            if Xfull is not None:    # the neighbours are re-ranked in the full space
+                mu_k, V_k = Xfull.mean(0), None
         once = exact and X.shape[1] > dk >= p['pca_dim']
         if once:                     # one PCA for the neighbours (dk components) and the global terms (the first pca_dim)
-            X = _pca(X, dk, seed)
+            X, mu_k, V_k = _pca(X, dk, seed, basis=True)
         x = (X[:, :p['pca_dim']].copy() if once or not exact else _pca(X, p['pca_dim'], seed)) if X.shape[1] > p['pca_dim'] \
             else (X - X.mean(0)).astype(np.float32)
         # Micro-centres first; points are then reordered by centre so that kNN neighbours (mostly in the same or
@@ -117,8 +123,14 @@ class _CPURun:
         X = X[perm]; x = np.ascontiguousarray(x[perm]); assign = assign[perm]
         cf, af = c, assign           # the finest centres: the groupings of other sizes are nested in them
         if exact:
-            xk = X if once else _pca(X, dk, seed) if X.shape[1] > dk else X - X.mean(0)
+            if once:
+                xk = X
+            elif X.shape[1] > dk:
+                xk, mu_k, V_k = _pca(X, dk, seed, basis=True)
+            else:
+                mu_k = X.mean(0); xk = X - mu_k
             idx, dist = knn(xk, p['n_neighbors'], seed, exact_max=n, threads=self.threads)
+            ref_x = xk[inv]
             del xk
         elif Xfull is not None:
             # HNSW candidates (knn_cand x k) on PCA-100, then exact full-space distances (recall ~.99)
@@ -126,10 +138,23 @@ class _CPURun:
             cand, _ = knn(X, kc_, seed, exact_max=0, M=16, efc=64, efs=kc_ + 20, threads=self.threads)
             Xf = np.ascontiguousarray(Xfull[perm] - Xfull.mean(0), np.float32)
             idx, dist = CK.knn_rerank(Xf, cand, p['n_neighbors'], self.threads)
+            ref_x = Xf[inv]
             del Xf, cand, Xfull
         else:
             # HNSW (M 16, efConstruction 64) on PCA-100
             idx, dist = knn(X, p['n_neighbors'], seed, exact_max=0, M=16, efc=64, efs=128, threads=self.threads)
+            ref_x = X[inv]
+        # what transform() needs of the neighbour space, in the order of the input rows: the points, the map of the
+        # input onto it, and the mean distance of every point to its close neighbours
+        if X_in is not None and V_k is not None:
+            # fewer rows than features: the scores came from the eigenvectors of the Gram matrix, and in float32 the
+            # stored basis reproduces their smallest components only roughly. transform() must find the fitted rows
+            # exactly where the basis puts them, so the reference is the projection itself (input order).
+            ref_x = (X_in - mu_k) @ V_k
+        del X_in
+        self.info['_ref'] = dict(X=np.ascontiguousarray(ref_x, np.float32), mean=mu_k, V=V_k,
+                                 scale=dist[:, :p['local_neighbors']].mean(1)[inv].astype(np.float32))
+        del ref_x
         knn10 = np.ascontiguousarray(idx[:, :10]) if p['global_target'] == 'test' else None
         self._log('centres + knn')
         ms = p['local_neighbors']
@@ -267,7 +292,11 @@ class _CPURun:
             nl.geodesics(*self._geo)
         nl.set(23, 1)                       # AVX2 reciprocal + one Newton step in the pair loops
         if y.shape[1] == 3:
-            nl.set(6, 3); nl.set(7, p.get('fft_cell3', 0.75)); nl.set(8, p.get('fft_max_n3', 128)); nl.set(9, p.get('exact_n3', 5000))
+            # all pairs up to exact_n3 points: exact, and faster than the grid with its near sums on 1 and on 2 threads
+            # up to 10,000 (mnist, 3-D fit: 41 s against 55 s on 1 thread, 21 s against 30 s on 2; equal at 12,000 on 1)
+            nl.set(6, 3); nl.set(7, p.get('fft_cell3', 0.75)); nl.set(8, p.get('fft_max_n3', 128)); nl.set(9, p.get('exact_n3', 10000))
+            r0_, r1_ = p['split3']       # near (exact pairs) / far (grid) split, in grid cells
+            nl.set(12, r0_); nl.set(13, r1_)
         nl.set(0, 1); nl.set(1, 1)          # tiled LMC pass, robust FFT box
         nl.set(2, 1)                        # point-LMC data side = global ranks
         if p['lmc_reuse'] > 1:

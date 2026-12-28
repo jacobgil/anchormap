@@ -42,23 +42,33 @@ def _fit(X, p, info, _log):
     n = x.shape[0]
     # Neighbours in the original space (PCA above knn_dim); centres and global terms in PCA space.
     V_eig = None
+    mu_k = V_k = None            # the neighbour space as a map of the input: xk = (x - mu_k) @ V_k (None: no shift / rotation)
     if n > x.shape[1] and min(p['knn_dim'], p['pca_dim']) < x.shape[1] <= 4096:
         # one covariance eigendecomposition gives both projections (kNN space and global space) exactly, instead of
         # two randomised PCAs
+        mu_k = x.mean(0)
         x = x - x.mean(0, keepdim=True)
         _, V_eig = torch.linalg.eigh((x.T @ x).double())
         V_eig = V_eig.flip(1).float()
     if V_eig is not None:
         xk = x @ V_eig[:, :p['knn_dim']] if x.shape[1] > p['knn_dim'] else x
+        V_k = V_eig[:, :p['knn_dim']] if x.shape[1] > p['knn_dim'] else None
+    elif x.shape[1] > p['knn_dim']:
+        xk, mu_k, V_k = _pca(x, p['knn_dim'], basis=True)
     else:
-        xk = _pca(x, p['knn_dim']) if x.shape[1] > p['knn_dim'] else x
+        xk = x
     k_nb = min(p['n_neighbors'], n - 1)
     if n > p['exact_knn_max']:
         idx, dist = knn_ivf(xk, k_nb, nprobe=16, seed=seed)
         idx, dist = knn_refine(xk, idx, dist, rounds=2, fan=32)
     else:
         idx, dist = knn(xk, k_nb)
-    del xk
+    # what transform() needs of the neighbour space (host memory): the points, the map of the input onto it, and the
+    # mean distance of every point to its close neighbours
+    info['_ref'] = dict(X=xk.cpu().numpy(), mean=None if mu_k is None else mu_k.cpu().numpy(),
+                        V=None if V_k is None else V_k.cpu().numpy(),
+                        scale=dist[:, :min(p['local_neighbors'], k_nb)].mean(1).cpu().numpy())
+    del xk, V_k
     knn10 = idx[:, :10].contiguous()
     ms = min(p['local_neighbors'], k_nb)
     # Intrinsic dimension (Levina-Bickel MLE on the close-neighbour distances); duplicates (zero distances) excluded.
@@ -343,9 +353,9 @@ def _loop(x, edges, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn_idx,
     dim = y.shape[1]
     if dim == 3:
         rep = _Planner(1.0, cell=p.get('rep_cell3', 0.75), max_n=p.get('rep_max_n3', 256), quad=True, dim=3,
-                       exact_n=int(n <= p.get('rep_exact_n3', 0)))
+                       exact_n=int(n <= p.get('rep_exact_n3', 0)), split=p.get('rep_split3'))
     else:
-        rep = _Planner(1.0, cell=p['rep_cell'], quad=p['rep_interp'] == 'quad')
+        rep = _Planner(1.0, cell=p['rep_cell'], quad=p['rep_interp'] == 'quad', split=p.get('rep_split2'))
     rot = p.pop('_rot', []); rot_every = int(p.get('rot_every', 2))
     kc = max(int(a_.max()) for a_ in [assign] + rot) + 1
     cntc = torch.bincount(assign, minlength=kc).float().clamp_min(1)[:, None]
@@ -499,6 +509,7 @@ def _loop(x, edges, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn_idx,
                                    or early_iters <= it_ < early_iters + 10):
                 rep.replan(y); rdev.plan(*rep.plan)
             GR(('rep', rdev.N), g_rep)
+            rdev.near(y, Z_s, rout_s)       # very wide maps only (the grid coarser than asked for)
             if need_:
                 if gst['lut'] is None:            # first global step: rank table from this sample (eager)
                     pts_ = torch.randint(0, n, (m,), device=dev); lm_ = torch.randint(0, n, (L,), device=dev)

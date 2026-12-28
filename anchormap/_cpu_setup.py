@@ -28,13 +28,14 @@ def _top_eigh(C, k):
     return val[::-1], vec[:, ::-1]
 
 
-def pca_eigh(x, dim):
-    """Exact top-dim PCA scores through the covariance matrix (float64 accumulation)."""
+def pca_eigh(x, dim, basis=False):
+    """Exact top-dim PCA scores through the covariance matrix (float64 accumulation). basis: also (mean, V) with
+    scores = (x - mean) @ V (V None: no rotation), to project new rows."""
     x = np.asarray(x, np.float32)
     mu = x.mean(0, dtype=np.float64).astype(np.float32)
     xc = x - mu
     if xc.shape[1] <= dim:
-        return xc
+        return (xc, mu, None) if basis else xc
     C = np.zeros((xc.shape[1], xc.shape[1]), np.float64)
     for s in range(0, len(xc), 16384):           # float32 GEMM per block, float64 accumulation across blocks
         b = xc[s:s + 16384]
@@ -42,10 +43,11 @@ def pca_eigh(x, dim):
     V = _top_eigh(C, dim)[1].astype(np.float32)
     # sign convention: largest-magnitude loading positive (deterministic)
     sgn = np.sign(V[np.abs(V).argmax(0), np.arange(dim)]); V *= sgn
-    return np.ascontiguousarray(xc @ V)
+    z = np.ascontiguousarray(xc @ V)
+    return (z, mu, V) if basis else z
 
 
-def pca_adaptive(x, dmin, dmax, var=0.9, rows=0, seed=0):
+def pca_adaptive(x, dmin, dmax, var=0.9, rows=0, seed=0, basis=False):
     """PCA scores with as many components as reach `var` of the variance, clipped to [dmin, dmax] (covariance
     eigh, float64). Returns (scores, n_components). rows > 0: covariance from that many random rows (large inputs)."""
     x = np.asarray(x, np.float32)
@@ -64,7 +66,8 @@ def pca_adaptive(x, dmin, dmax, var=0.9, rows=0, seed=0):
     dim = int(min(dmax, max(dmin, np.searchsorted(cum, var) + 1)))
     V = vec[:, :dim].astype(np.float32)
     V *= np.sign(V[np.abs(V).argmax(0), np.arange(dim)])
-    return np.ascontiguousarray(xc @ V), dim
+    z = np.ascontiguousarray(xc @ V)
+    return (z, dim, mu, V) if basis else (z, dim)
 
 
 def emeans(x, k, epochs=3, batch=4096, seed=0, threads=1):
@@ -72,19 +75,31 @@ def emeans(x, k, epochs=3, batch=4096, seed=0, threads=1):
     return CK.emeans(x, k, epochs, batch, seed, threads)
 
 
-def _pca(x, dim, seed=0):
+def _pca(x, dim, seed=0, basis=False):
     """Exact PCA scores: D x D covariance + eigh when n >= D, n x n Gram + eigh otherwise (both BLAS; the
-    randomized SVD this replaces was 4x slower on MNIST and captured 99.97% of the variance)."""
+    randomized SVD this replaces was 4x slower on MNIST and captured 99.97% of the variance). basis: also (mean, V)
+    with scores = (x - mean) @ V (V None: no rotation), to project new rows."""
     x = np.asarray(x, np.float32)
     if x.shape[1] <= dim:
-        return (x - x.mean(0, keepdims=True)).astype(np.float32)
+        mu = x.mean(0, keepdims=True)
+        z = (x - mu).astype(np.float32)
+        return (z, mu[0], None) if basis else z
     if x.shape[0] >= x.shape[1]:
-        return pca_eigh(x, dim)
-    xc = (x - x.mean(0, keepdims=True)).astype(np.float32)
-    K = xc @ xc.T; del xc
+        return pca_eigh(x, dim, basis)
+    mu = x.mean(0, keepdims=True)
+    xc = (x - mu).astype(np.float32)
+    K = xc @ xc.T
+    if not basis:
+        del xc
     val, vec = _top_eigh(K, min(dim, len(K)))
     sgn = np.sign(vec[np.abs(vec).argmax(0), np.arange(vec.shape[1])])
-    return np.ascontiguousarray(vec * sgn * np.sqrt(np.maximum(val, 0)), dtype=np.float32)
+    z = np.ascontiguousarray(vec * sgn * np.sqrt(np.maximum(val, 0)), dtype=np.float32)
+    if not basis:
+        return z
+    # scores = xc @ V with V = xc' u / sqrt(val) (directions without variance: no contribution)
+    sv = np.sqrt(np.maximum(val, 0)); ok = sv > 1e-6 * max(float(sv.max()), 1e-30)
+    V = (xc.T @ (vec * sgn)) * np.where(ok, 1.0 / np.where(ok, sv, 1.0), 0.0)
+    return z, mu[0], V.astype(np.float32)
 
 
 KD_MAX_DIM = 10      # exact kNN by k-d tree up to this many features

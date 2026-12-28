@@ -1,0 +1,38 @@
+# Changelog
+
+## 0.4.0
+
+### New
+
+- **`transform` for new data.** `AnchorMap().fit(X)` keeps what is needed to place further rows on the fitted map:
+  `model.transform(X_new)` returns their positions, on 2-D and 3-D maps, on the GPU and the CPU engine. The fitted
+  map does not move, a row's position does not depend on the rest of the batch, nothing is random, and a row that
+  equals a fitted row gets that row's position (`model.transform(X)` returns `model.embedding_`). Fitted models can
+  be pickled. Calling `transform` before `fit` raises `NotFittedError`.
+- **Novelty score.** `model.transform(X_new, return_novelty=True)` also returns, per row, its mean distance to its
+  15 nearest fitted points divided by the same distance for those points among the fitted data: about 1 for rows
+  like the fitted data, larger the less a row resembles them. Rows unlike the fitted data are still placed, beside
+  their nearest fitted points; the score is how to tell.
+
+### Fixed
+
+- **3-D maps of large inputs lost their local structure in 0.3.0.** With `n_components=3`, above 30,000 rows on the
+  GPU engine and above 5,000 rows on the CPU engine, the repulsion was computed on a grid coarser than the kernel
+  it has to resolve, and neighbour recall dropped sharply at exactly those sizes. 2-D maps and smaller 3-D inputs
+  were not affected. The grid now carries only the far part of the sums and the near part is summed exactly. If you
+  made 3-D maps of inputs above these sizes with 0.3.0, fit them again.
+- **Very wide 2-D maps, GPU engine.** The 2-D repulsion grid has a largest size; on a map wider than about 590 map
+  units its cells grow past the size the last iterations ask for, and the repulsion between neighbouring points was
+  computed with a large error (median 27 to 65 % on synthetic maps 700 to 920 units wide, about 5 % now). Ordinary
+  data does not get there at default settings: it took 300,000 or more rows without any structure and
+  `late_exaggeration` of 0.3 or less, and on those maps neighbour recall changed by less than 0.004. The GPU engine
+  now uses the near/far split there. The CPU engine already used it on such maps because it was cheaper, and now
+  uses it whenever its grid is capped. Maps below that width are computed as before (CPU: bit for bit).
+
+### Changed
+
+- CPU engine, 3-D: the repulsion is summed over all pairs up to 10,000 rows (was 5,000), which is exact and faster
+  than the grid at those sizes.
+- 3-D fits above the sizes named under "Fixed" take longer than in 0.3.0, because the near part of the repulsion is
+  now computed.
+- The wheel builds run the `transform` tests as well.

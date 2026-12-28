@@ -54,7 +54,7 @@ def noise_rank(x, min_rank=5):
     return max(min_rank, int((w > np.median(w[w > w[0] * 1e-9]) / med * hi).sum()))
 
 
-def denoise_np(x, mode='auto', hub_max=20.0, min_dim=50):
+def denoise_np(x, mode='auto', hub_max=20.0, min_dim=50, basis=None):
     """CPU version of _prep.denoise."""
     n, d = x.shape
     h = None
@@ -67,10 +67,17 @@ def denoise_np(x, mode='auto', hub_max=20.0, min_dim=50):
     r = noise_rank(x)
     if r >= min(n - 1, d):
         return x, h, None
-    c = x - x.mean(0, dtype=np.float64)
+    mu = x.mean(0, dtype=np.float64)
+    c = x - mu
     if d <= n:
-        z = c @ np.linalg.eigh(c.T @ c)[1][:, ::-1][:, :r]
+        V = np.linalg.eigh(c.T @ c)[1][:, ::-1][:, :r]
+        z = c @ V
     else:
         w, U = np.linalg.eigh(c @ c.T)
-        z = U[:, ::-1][:, :r] * np.sqrt(np.maximum(w[::-1][:r], 0))
+        sv = np.sqrt(np.maximum(w[::-1][:r], 0))
+        z = U[:, ::-1][:, :r] * sv
+        if basis is not None:   # scores = c @ V with V = c' u / sqrt(w)
+            V = (c.T @ U[:, ::-1][:, :r]) * np.where(sv > 1e-6 * sv.max(), 1.0 / np.maximum(sv, 1e-30), 0.0)
+    if basis is not None:
+        basis.update(mean=mu.astype(np.float32), V=np.asarray(V, np.float32))
     return np.ascontiguousarray(z, np.float32), h, r

@@ -11,17 +11,17 @@ class _Planner:
     """FFT repulsion on a grid that is re-planned only every ``every`` iterations: the grid covers the map with a
     margin, so points stay inside between plans (any that leave are clamped to the border cells)."""
 
-    def __init__(self, alpha, margin=0.15, cell=0.25, max_n=2048, ab=None, quad=False, dim=2, exact_n=0):
+    def __init__(self, alpha, margin=0.15, cell=0.25, max_n=2048, ab=None, quad=False, dim=2, exact_n=0, split=None):
         from anchormap._gpu_kernels import FFTRepulsionQuad, FFTRepulsionQuad3D
         self.quad = quad; self.dim = dim
         if dim == 3:
             self.quad = True
-            self.f = FFTRepulsionQuad3D(cell=cell, max_n=max_n)
+            self.f = FFTRepulsionQuad3D(cell=cell, max_n=max_n, split=split)
             if exact_n and exact_n > 0:
                 from anchormap._gpu_kernels import ExactRepulsion3D
                 self.f = ExactRepulsion3D()
         else:
-            self.f = FFTRepulsionQuad(cell=cell, max_n=max_n) if quad else FFTRepulsionFast(cell=cell, max_n=max_n, alpha=alpha, ab=ab)
+            self.f = FFTRepulsionQuad(cell=cell, max_n=max_n, split=split) if quad else FFTRepulsionFast(cell=cell, max_n=max_n, alpha=alpha, ab=ab)
         self.margin, self.cell, self.max_n = margin, cell, max_n
         self.plan = None; self.outl = self.isout = None
         self.robust = False      # robust box off on the GPU (slower and mixed on EMNIST, 2026-12-05)
