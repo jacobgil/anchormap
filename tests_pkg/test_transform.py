@@ -134,6 +134,39 @@ def test_three_components(device):
     assert (lab[cKDTree(m.embedding_).query(Y, 10)[1]] == labn[:, None]).mean() > 0.95
     np.testing.assert_allclose(m.transform(Xn[50:60]), Y[50:60], atol=1e-4)
     assert np.array_equal(m.transform(X[:40]), m.embedding_[:40])
+    # the guarantees in 3-D: nothing random, the fitted map untouched, no dependence on the batch
+    before = m.embedding_.copy()
+    assert np.array_equal(m.transform(Xn), Y) and np.array_equal(m.embedding_, before)
+    np.testing.assert_allclose(m.transform(np.concatenate([Xn[100:], X[:5], 30.0 + Xn[:9], Xn[:7]]))[-7:], Y[:7], atol=1e-4)
+    assert m._cache['field'].split is not None and m._ref['polish'] is None
+    assert len(m._cache['windows'].R) == 1               # no window polish in 3-D: one cut of the map, for its scale
+
+
+def test_three_components_dense_clusters():
+    # 3-D counterpart of test_dense_clusters_keep_neighbours: where the map is denser than the kernel is wide
+    # (local scale below DENSE) rows go to the densest spot of their neighbours; elsewhere step 3's result stands
+    X = nested_clusters(6400)
+    Xtr, Xte = X[:6000], X[6000:]
+    m = AnchorMap(device='cpu', n_jobs=2, n_components=3).fit(Xtr)
+    Y = m.transform(Xte)
+    win = m._cache['windows']
+    assert win.dim == 3 and np.isfinite(Y).all()
+    ref = m._ref
+    Z = T.project(Xte, ref)
+    I, D = T.neighbours_np(Z, ref, m._cache, 2)
+    h = np.median(win.scale(0, win.leaf[0][I[:, :T.LOCAL_K]].reshape(-1)).reshape(-1, T.LOCAL_K), 1)
+    plain, _ = T.transform(Xte, ref, 'cpu', m._cache, threads=2, local=False)
+    moved = np.sqrt(((Y - plain) ** 2).sum(1))
+    # rows on a part of the map that the kernel resolves are where the iterations left them (same start or not,
+    # they end within a fraction of the local scale); rows on a dense part moved to one of their neighbours' groups
+    assert np.isfinite(h).all() and (h > 0).all()
+    dense = h < T.DENSE
+    if (~dense).any():
+        assert np.median(moved[~dense] / h[~dense]) < 0.5
+    with_local = shared_neighbours(Xte, Xtr, Y, m.embedding_)
+    without = shared_neighbours(Xte, Xtr, plain, m.embedding_)
+    assert with_local > without - 0.01
+    np.testing.assert_allclose(m.transform(Xte[40:55]), Y[40:55], atol=1e-4)
 
 
 @pytest.mark.parametrize('device', DEVICES)
@@ -206,7 +239,7 @@ def test_compose():
 def test_field_matches_direct_sums():
     # the grid values against the sums they stand for, read beside the fitted points
     rng = np.random.default_rng(0)
-    for dim, tol in ((2, 0.03), (3, 0.15)):
+    for dim, tol in ((2, 0.03), (3, 0.05)):
         Y = (rng.normal(size=(400, dim)) * 6).astype(np.float32)
         f = T.Field(Y)
         q = (Y[:100] + rng.normal(size=(100, dim)) * 0.3).astype(np.float32)
@@ -256,6 +289,25 @@ def test_dense_clusters_keep_neighbours(device):
     assert np.median(tree.query(Y, 1)[0]) > 0.3 * np.median(tree.query(m.embedding_, 2)[0][:, 1])
 
 
+def test_refinement_in_native_code_matches_numpy():
+    # the steps of the refinement run in the native library on the CPU; the NumPy version is the reference
+    X = nested_clusters(3300, seed=3)
+    Xtr, Xte = X[:3000], X[3000:]
+    m = AnchorMap(device='cpu', n_jobs=2).fit(Xtr)
+    ref, cache = m._ref, {}
+    I, D = T.neighbours_np(T.project(Xte, ref), ref, cache, 2)
+    y = T.place_np(I, T.affinities_np(D, ref, 2), ref, T.Field(ref['Y']), 20, 2)
+    win = T.windows(ref, cache)
+    y = T.densest_np(y, I, D, ref, win)
+    want = T.refine_np(y, I, D, ref, win, 0)
+    spread = float(np.sqrt(((ref['Y'] - ref['Y'].mean(0)) ** 2).sum(1).mean()))
+    assert np.abs(want - y).max() > 1e-3 * spread                       # the refinement does move rows
+    for threads in (1, 2):
+        got = T.refine_np(y, I, D, ref, win, threads)
+        assert np.abs(got - want).max() < 1e-5 * spread
+    assert np.array_equal(T.refine_np(y, I, D, ref, win, 2)[5:9], T.refine_np(y[5:9], I[5:9], D[5:9], ref, win, 1))
+
+
 def test_windows_partition_the_map():
     rng = np.random.default_rng(0)
     Y = (rng.normal(size=(5000, 2)) * [30, 8]).astype(np.float32)
@@ -271,6 +323,9 @@ def test_windows_partition_the_map():
         assert (w.find(p, Y) == w.leaf[p]).mean() > 0.99
         h = w.scale(p, np.arange(16))
         assert np.isfinite(h).all() and (h > 0).all() and np.array_equal(h, w.scale(p, np.arange(16)))
+    w3 = T.Windows((rng.normal(size=(5000, 3)) * [30, 8, 3]).astype(np.float32), passes=1)     # 3-D: cuts on x, y, z in turn
+    assert w3.dim == 3 and len(w3.R) == 1 and np.array_equal(np.sort(w3.members[0][w3.members[0] >= 0]), np.arange(5000))
+    assert (w3.find(0, w3.Y) == w3.leaf[0]).mean() > 0.99 and np.isfinite(w3.scale(0, np.arange(16))).all()
     small = T.Windows(Y[:600])                                                   # few points: one window
     assert small.levels == 0 and small.members[0].shape == (1, 600) and (small.find(2, Y[:50]) == 0).all()
 

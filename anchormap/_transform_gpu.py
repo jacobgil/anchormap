@@ -1,4 +1,5 @@
-"""PyTorch versions of the neighbour search and the iterations of _transform.py (same arithmetic, float32)."""
+"""PyTorch versions of the neighbour search and the iterations of _transform.py (same arithmetic, float32), and the
+Triton kernels of the near sums of its repulsion field."""
 import numpy as np
 import torch
 
@@ -41,6 +42,95 @@ def affinities(dist, ref):
     return w
 
 
+try:
+    import triton
+    import triton.language as tl
+    from anchormap._gpu_launch import fast
+    HAVE_TRITON = True
+except Exception:       # a model fitted on a GPU can be used where Triton is missing: the near sums then run in PyTorch
+    HAVE_TRITON = False
+
+PAD = 5                # empty cells around the cell list: a row outside the fitted map needs no bounds tests
+
+if HAVE_TRITON:
+    @fast
+    @triton.jit
+    def _near2_kernel(yq, src, start, out, m, n, S1, lo0, lo1, inv_cs, c0max, c1max, r0sq, idr, r1sq,
+                      BI: tl.constexpr, BJ: tl.constexpr):
+        # yq [m, 2] rows; src [2, n] fitted points in cell order; start [cells + 1]; cells (c0 + PAD) * S1 + (c1 + PAD).
+        # out [m, 3]: sums over the fitted points closer than r1 of k (1 - S) and k^2 (1 - S) (y - y_j).
+        pid = tl.program_id(0)
+        i = pid * BI + tl.arange(0, BI)
+        mi = i < m
+        y0 = tl.load(yq + 2 * i, mask=mi, other=0.0)
+        y1 = tl.load(yq + 2 * i + 1, mask=mi, other=0.0)
+        c0 = tl.minimum(tl.maximum(tl.floor((y0 - lo0) * inv_cs), -3.0), c0max).to(tl.int32) + 5
+        c1 = tl.minimum(tl.maximum(tl.floor((y1 - lo1) * inv_cs), -3.0), c1max).to(tl.int32) + 5
+        c = c0 * S1 + c1
+        z = tl.zeros([BI], dtype=tl.float32); f0 = tl.zeros([BI], dtype=tl.float32); f1 = tl.zeros([BI], dtype=tl.float32)
+        for dx in tl.static_range(5):
+            cc = c + (dx - 2) * S1
+            rs = tl.load(start + cc - 2, mask=mi, other=0)
+            re = tl.load(start + cc + 3, mask=mi, other=0)
+            longest = tl.max(re - rs, 0)
+            for s in range(0, longest, BJ):
+                j = rs[:, None] + s + tl.arange(0, BJ)[None, :]
+                mj = j < re[:, None]
+                d0 = y0[:, None] - tl.load(src + j, mask=mj, other=0.0)
+                d1 = y1[:, None] - tl.load(src + n + j, mask=mj, other=0.0)
+                r2 = d0 * d0 + d1 * d1
+                k = 1.0 / (1.0 + r2)
+                u = tl.minimum(tl.maximum((r2 - r0sq) * idr, 0.0), 1.0)
+                kw = k * (1.0 - u * u * u * (u * (6.0 * u - 15.0) + 10.0))
+                kw = tl.where(mj & (r2 < r1sq), kw, 0.0)
+                kk = kw * k
+                z += tl.sum(kw, 1); f0 += tl.sum(kk * d0, 1); f1 += tl.sum(kk * d1, 1)
+        tl.store(out + 3 * i, z, mask=mi)
+        tl.store(out + 3 * i + 1, f0, mask=mi)
+        tl.store(out + 3 * i + 2, f1, mask=mi)
+
+    @fast
+    @triton.jit
+    def _near3_kernel(yq, src, start, out, m, n, S1, S2, lo0, lo1, lo2, inv_cs, c0max, c1max, c2max, r0sq, idr, r1sq,
+                      BI: tl.constexpr, BJ: tl.constexpr):
+        # as _near2_kernel in 3-D: cells ((c0 + PAD) * S1 + c1 + PAD) * S2 + c2 + PAD, out [m, 4]
+        pid = tl.program_id(0)
+        i = pid * BI + tl.arange(0, BI)
+        mi = i < m
+        y0 = tl.load(yq + 3 * i, mask=mi, other=0.0)
+        y1 = tl.load(yq + 3 * i + 1, mask=mi, other=0.0)
+        y2 = tl.load(yq + 3 * i + 2, mask=mi, other=0.0)
+        c0 = tl.minimum(tl.maximum(tl.floor((y0 - lo0) * inv_cs), -3.0), c0max).to(tl.int32) + 5
+        c1 = tl.minimum(tl.maximum(tl.floor((y1 - lo1) * inv_cs), -3.0), c1max).to(tl.int32) + 5
+        c2 = tl.minimum(tl.maximum(tl.floor((y2 - lo2) * inv_cs), -3.0), c2max).to(tl.int32) + 5
+        c = (c0 * S1 + c1) * S2 + c2
+        z = tl.zeros([BI], dtype=tl.float32); f0 = tl.zeros([BI], dtype=tl.float32)
+        f1 = tl.zeros([BI], dtype=tl.float32); f2 = tl.zeros([BI], dtype=tl.float32)
+        for dx in tl.static_range(5):
+            for dy in tl.static_range(5):
+                cc = c + ((dx - 2) * S1 + (dy - 2)) * S2
+                rs = tl.load(start + cc - 2, mask=mi, other=0)
+                re = tl.load(start + cc + 3, mask=mi, other=0)
+                longest = tl.max(re - rs, 0)
+                for s in range(0, longest, BJ):
+                    j = rs[:, None] + s + tl.arange(0, BJ)[None, :]
+                    mj = j < re[:, None]
+                    d0 = y0[:, None] - tl.load(src + j, mask=mj, other=0.0)
+                    d1 = y1[:, None] - tl.load(src + n + j, mask=mj, other=0.0)
+                    d2 = y2[:, None] - tl.load(src + 2 * n + j, mask=mj, other=0.0)
+                    r2 = d0 * d0 + d1 * d1 + d2 * d2
+                    k = 1.0 / (1.0 + r2)
+                    u = tl.minimum(tl.maximum((r2 - r0sq) * idr, 0.0), 1.0)
+                    kw = k * (1.0 - u * u * u * (u * (6.0 * u - 15.0) + 10.0))
+                    kw = tl.where(mj & (r2 < r1sq), kw, 0.0)
+                    kk = kw * k
+                    z += tl.sum(kw, 1); f0 += tl.sum(kk * d0, 1); f1 += tl.sum(kk * d1, 1); f2 += tl.sum(kk * d2, 1)
+        tl.store(out + 4 * i, z, mask=mi)
+        tl.store(out + 4 * i + 1, f0, mask=mi)
+        tl.store(out + 4 * i + 2, f1, mask=mi)
+        tl.store(out + 4 * i + 3, f2, mask=mi)
+
+
 class _Field:
     def __init__(self, field, dev):
         self.values = torch.as_tensor(field.values, device=dev)
@@ -51,8 +141,55 @@ class _Field:
         self.upper = torch.as_tensor(field.corners == 1, device=dev)[None]             # [1, 2^dim, dim]
         self.offsets = torch.as_tensor(field.corners @ field.strides, device=dev)
         self.strides = torch.as_tensor(field.strides, device=dev)
+        self.split = field.split
+        if self.split:      # the cell list of the near sums, with PAD empty cells on every side
+            c = field.cells
+            self.src = torch.as_tensor(c['src'], device=dev).contiguous()                  # [dim, n], cell order
+            self.clo = [float(v) for v in c['lo']]; self.cs = float(c['cs'])
+            self.nc = [int(v) for v in c['nc']]
+            size = [v + 2 * PAD for v in self.nc]
+            ci = ((self.src.T.double() - torch.as_tensor(c['lo'], device=dev)) / self.cs).floor().long()
+            ci = ci.minimum(torch.as_tensor(self.nc, device=dev) - 1) + PAD
+            cid = ci[:, 0]
+            for a in range(1, self.dim):
+                cid = cid * size[a] + ci[:, a]
+            cells = int(np.prod(size))
+            self.start = torch.zeros(cells + 1, dtype=torch.int32, device=dev)
+            self.start[1:] = torch.cumsum(torch.bincount(cid, minlength=cells), 0)
+            self.size = size
 
-    def read(self, y):
+    def near(self, y):
+        """[m, 1 + dim]: the sums over the fitted points closer than split[1] that the grid does not carry."""
+        m, n, dim = y.shape[0], self.src.shape[1], self.dim
+        r0, r1 = self.split
+        if not HAVE_TRITON:
+            return self._near_torch(y)
+        y = y.contiguous()
+        out = torch.empty(m, 1 + dim, device=y.device)
+        BI = 32
+        args = [float(v) for v in self.clo] + [1.0 / self.cs] + [float(v + 2) for v in self.nc] + [r0 * r0, 1.0 / (r1 * r1 - r0 * r0), r1 * r1]
+        if dim == 3:
+            _near3_kernel[((m + BI - 1) // BI,)](y, self.src, self.start, out, m, n, self.size[1], self.size[2], *args, BI=BI, BJ=32, num_warps=4)
+        else:
+            _near2_kernel[((m + BI - 1) // BI,)](y, self.src, self.start, out, m, n, self.size[1], *args, BI=BI, BJ=32, num_warps=4)
+        return out
+
+    def _near_torch(self, y):
+        """The near sums without Triton: every row against every fitted point, in blocks (slow; same sums)."""
+        r0, r1 = self.split
+        src = self.src.T
+        out = torch.empty(len(y), 1 + self.dim, device=y.device)
+        step = max(1, (1 << 24) // src.shape[0])
+        for s in range(0, len(y), step):
+            d = y[s:s + step, None, :] - src[None]
+            r2 = (d * d).sum(2)
+            k = 1.0 / (1.0 + r2)
+            u = ((r2 - r0 * r0) / (r1 * r1 - r0 * r0)).clamp(0.0, 1.0)
+            kw = torch.where(r2 < r1 * r1, k * (1.0 - u * u * u * (u * (6.0 * u - 15.0) + 10.0)), torch.zeros_like(k))
+            out[s:s + step, 0] = kw.sum(1); out[s:s + step, 1:] = ((kw * k)[:, :, None] * d).sum(1)
+        return out
+
+    def grid(self, y):
         u = ((y - self.lo) / self.h).clamp_min(0.0).minimum(self.G - 1.0)
         i0 = u.long().minimum(self.G - 2)
         f = (u - i0)[:, None, :]
@@ -60,12 +197,13 @@ class _Field:
         v = self.values[(i0 * self.strides).sum(1)[:, None] + self.offsets[None, :]]   # [m, 2^dim, 1 + dim]
         return (w[:, :, None] * v).sum(1)
 
+    def read(self, y):
+        return self.grid(y) + self.near(y) if self.split else self.grid(y)
+
 
 def _windows(ref, cache, dev):
     """The windows of step 4 (_transform.Windows, built on the CPU once per model) and their arrays on the device."""
-    win = cache.get('windows')
-    if win is None:
-        win = cache['windows'] = T.Windows(ref['Y'])
+    win = T.windows(ref, cache)
     wd = cache.get('windows_dev')
     if wd is None:
         wd = cache['windows_dev'] = dict(R=[torch.as_tensor(r, device=dev) for r in win.R],
@@ -79,7 +217,7 @@ def _find(win, wd, p, y):
     yp = y @ wd['R'][p]
     node = torch.zeros(len(y), dtype=torch.long, device=y.device)
     for lev in range(win.levels):
-        node = 2 * node + (yp[:, lev % 2] > wd['thr'][p][2 ** lev - 1 + node]).long()
+        node = 2 * node + (yp[:, lev % win.dim] > wd['thr'][p][2 ** lev - 1 + node]).long()
     return node
 
 
@@ -100,7 +238,7 @@ def _fuzzy(d, ok):
     return w / w.sum(1, keepdim=True).clamp_min(1e-30)
 
 
-def densest(y, idx, dist, yr, win, wd):
+def densest(y, idx, dist, yr, win, wd, below=None):
     """_transform.densest_np on the device (float64 for the energies, as there)."""
     k = min(T.LOCAL_K, idx.shape[1])
     nb = idx[:, :k]
@@ -111,11 +249,13 @@ def densest(y, idx, dist, yr, win, wd):
     cand = torch.cat([y[:, None, :].double(), yn], 1)
     d2 = ((cand[:, :, None, :] - yn[:, None, :, :]) ** 2).sum(3)
     E = (w[:, None, :] * torch.log1p(d2 / (h * h)[:, :, None])).sum(2)
-    y = cand[torch.arange(len(y), device=y.device), E.argmin(1)]
+    out = cand[torch.arange(len(y), device=y.device), E.argmin(1)]
     for _ in range(T.SHIFT):
-        q = w / (1.0 + ((y[:, None, :] - yn) ** 2).sum(2) / (h * h))
-        y = (q[:, :, None] * yn).sum(1) / q.sum(1, keepdim=True)
-    return y.float()
+        q = w / (1.0 + ((out[:, None, :] - yn) ** 2).sum(2) / (h * h))
+        out = (q[:, :, None] * yn).sum(1) / q.sum(1, keepdim=True)
+    if below is not None:
+        out = torch.where(h < below, out, y.double())
+    return out.float()
 
 
 def refine(y, idx, dist, yr, pol, win, wd):
@@ -174,6 +314,13 @@ def place(Z, ref, field, cache, n_iter, local=True):
             p = affinities(dist, ref)
             ny = yr[idx[:, :p.shape[1]]]
             y = (p[:, :, None] * ny).sum(1)
+            flat = yr.shape[1] == 2
+            if local:
+                win, wd = _windows(ref, cache, dev)
+                if not flat:                            # 3-D: step 3 starts at the densest spot of the neighbours
+                    for t in range(0, len(y), LOCAL_CHUNK):
+                        e = t + LOCAL_CHUNK
+                        y[t:e] = densest(y[t:e], idx[t:e], dist[t:e], yr, win, wd)
             v = torch.zeros_like(y); gains = torch.ones_like(y)
             for _ in range(n_iter):
                 diff = y[:, None, :] - ny
@@ -183,12 +330,11 @@ def place(Z, ref, field, cache, n_iter, local=True):
                 v = T.MOMENTUM * v - T.LR * gains * g
                 v = v * (T.MAX_STEP / v.norm(dim=1, keepdim=True).clamp_min(1e-12)).clamp_max(1.0)
                 y = (y + v).maximum(fd.lo).minimum(fd.hi)
-            if local and yr.shape[1] == 2:
-                win, wd = _windows(ref, cache, dev)
+            if local:
                 for t in range(0, len(y), LOCAL_CHUNK):
                     e = t + LOCAL_CHUNK
-                    y[t:e] = densest(y[t:e], idx[t:e], dist[t:e], yr, win, wd)
-                    if ref.get('polish'):
+                    y[t:e] = densest(y[t:e], idx[t:e], dist[t:e], yr, win, wd, None if flat else T.DENSE)
+                    if flat and ref.get('polish'):
                         y[t:e] = refine(y[t:e], idx[t:e], dist[t:e], yr, ref['polish'], win, wd)
             I[s:s + CHUNK] = idx.cpu().numpy(); D[s:s + CHUNK] = dist.cpu().numpy(); Y[s:s + CHUNK] = y.cpu().numpy()
     return I, D, Y

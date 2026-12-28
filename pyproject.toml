@@ -55,7 +55,7 @@ manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
 test-requires = ["pytest"]
 # importlib mode: test the installed wheel, not the source tree (which has no prebuilt library)
-test-command = "pytest -q -p no:cacheprovider --import-mode=importlib {project}/tests_pkg/test_anchormap.py"
+test-command = "pytest -q -p no:cacheprovider --import-mode=importlib {project}/tests_pkg/test_anchormap.py {project}/tests_pkg/test_transform.py"
 environment = { ANCHORMAP_NO_BUILD = "1" }   # wheel tests must use the prebuilt library
 
 [tool.cibuildwheel.macos]

@@ -38,7 +38,7 @@ def _cuda_available():
 
 
 class AnchorMap:
-    """2-D embedding that keeps local neighbourhoods (t-SNE quality) and the global layout of the data.
+    """2-D or 3-D embedding that keeps local neighbourhoods (t-SNE quality) and the global layout of the data.
 
     Parameters (None = the preset's value)
     ----------
@@ -90,6 +90,7 @@ class AnchorMap:
         Short local refinement of the finished 2-D map in small overlapping windows.
     n_jobs : int or None
         CPU threads (None = all available).
+    n_components : 2 or 3, default 2
     random_state : int, default 0
     verbose : bool
 
@@ -235,10 +236,12 @@ class AnchorMap:
 
         Each row gets its nearest fitted points (same preparation, PCA and neighbour weights as in fit), starts at
         their weighted mean position and is then moved by the attraction to them and the repulsion from the fitted
-        points; on 2-D maps it is finally placed at the densest spot of its closest neighbours' positions and
-        refined as fit's polish refines a fitted point. Rows do not act on each other: the position of a row is the same whatever else is in X. Rows that
-        equal a fitted row (to rounding) get that row's position, so `transform` of the fitted data returns
-        `embedding_`. Nothing is random.
+        points. On 2-D maps it is finally placed at the densest spot of its closest neighbours' positions and refined
+        as fit's polish refines a fitted point. On 3-D maps (which fit does not polish) it starts at that densest
+        spot instead, and is placed there again at the end only where the map is denser than the forces resolve.
+        Rows do not act on each other: the position of a row is the same whatever else is in X. Rows that equal a
+        fitted row (to rounding) get that row's position, so `transform` of the fitted data returns `embedding_`.
+        Nothing is random.
 
         X must have the columns of the fitted data, prepared in the same way (scaling, normalisation).
 

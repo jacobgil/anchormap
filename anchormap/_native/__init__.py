@@ -63,7 +63,7 @@ def _build():
     if os.environ.get('ANCHORMAP_NO_BUILD') == '1':       # wheel tests: the prebuilt library must be found
         raise RuntimeError('anchormap: no prebuilt CPU library found (ANCHORMAP_NO_BUILD=1)')
     flags = COMMON + (['-march=x86-64-v3', '-mrecip=all'] if _has_avx2_fma() else ['-march=x86-64-v2'] if _x86() else [])
-    src = b''.join(open(os.path.join(HERE, f), 'rb').read() for f in ('anchor_native.cpp', 'fft2d.hpp', 'setup_kernels.inc', 'native3d.inc', 'polish.inc'))
+    src = b''.join(open(os.path.join(HERE, f), 'rb').read() for f in ('anchor_native.cpp', 'fft2d.hpp', 'setup_kernels.inc', 'native3d.inc', 'polish.inc', 'transform.inc'))
     tag = hashlib.sha1(src + ' '.join(flags + LIBS).encode()).hexdigest()[:12]
     out_dir = os.environ.get('ANCHORMAP_NATIVE_BUILD', os.path.join(HERE, '_build'))
     os.makedirs(out_dir, exist_ok=True)
@@ -120,6 +120,8 @@ def lib():
         L.an_knn_rerank.argtypes = [P, i64, i32, P, i32, i32, P, P, i32]
         L.an_wpolish.argtypes = [P, i64, i32, P, i32, i32, i32, i32, P, f32, f32, f32, i32, i32, f32]
         L.an_snap.restype = i64; L.an_snap.argtypes = [P, P, P, P, P, f32]
+        L.an_tf_near.argtypes = [i32, i64, P, P, i64, P, P, P, f64, f32, f32, P, i32]
+        L.an_tf_refine.argtypes = [i64, P, P, P, i32, P, P, P, P, P, i32, i32, f32, f32, f32, i32]
         _lib = L
     return _lib
 
