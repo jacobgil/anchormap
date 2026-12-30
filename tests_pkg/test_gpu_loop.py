@@ -25,6 +25,15 @@ def test_settings_follow_the_number_of_points():
     assert 'rank' not in settings(50_000, polish=False)
 
 
+def test_cpu_edge_share():
+    from anchormap._cpu_kernels import edge_share
+    n = 500; r = np.random.default_rng(0); A = (r.random((n, n)) < 0.05) * r.random((n, n)); P = A + A.T; np.fill_diagonal(P, 0); P /= P.sum()
+    i, j = np.nonzero(P); rowptr = np.concatenate([[0], np.cumsum(np.bincount(i, minlength=n))]).astype(np.int64); col = j.astype(np.int32)
+    p = P[i, j].astype(np.float32); y = (r.normal(size=(n, 2)) * 9).astype(np.float32); d2 = ((y[i] - y[j]) ** 2).sum(1)
+    out = np.empty(n, np.float32); edge_share(rowptr, col, p, y, 4.0, out, 2)
+    np.testing.assert_allclose(out, np.bincount(i, p / (1 + d2 / 4), n) / np.bincount(i, p, n), rtol=1e-4)
+
+
 def test_exaggeration_falls_smoothly():
     e = exaggeration(12.0, 1.0, 250, 500, 750, anneal=50)
     assert e[0] == 12.0 and e[-1] == 1.0 and (np.diff(e) <= 0).all() and np.abs(np.diff(e)).max() < 1.0

@@ -1,0 +1,132 @@
+"""The last step of a 2-D fit (_rankpolish.py): kernels against plain sums, and what it does to a map."""
+import numpy as np
+import pytest
+
+from anchormap import AnchorMap
+from anchormap._api import _cuda_available
+
+GPU = pytest.mark.skipif(not _cuda_available(), reason='needs CUDA and Triton')
+DEVICES = ['cpu', pytest.param('cuda', marks=GPU)]
+
+
+def neighbours(X, k):
+    import torch
+    d = torch.cdist(X.double(), X.double()); d.fill_diagonal_(float('inf'))
+    return d.topk(k, largest=False).indices
+
+
+def plain_force(y, near, weight, nb, discs, entropy, push):
+    """The force of _rankpolish, one size at a time in float64 (near, weight: map neighbours by rank and their
+    push weights; discs: _rank_sizes.levels)."""
+    import torch
+    y = y.double(); n = len(y); F = torch.zeros_like(y)
+
+    def pair(j, a):                     # force 2 a (y_i - y_j) / r^2 on i, its opposite on j
+        d = y[:, None] - y[j]; f = 2 * (a / d.square().sum(-1).clamp_min(1e-12))[..., None] * d
+        F.add_(f.sum(1)); F.index_add_(0, j.reshape(-1), -f.reshape(-1, 2))
+    r2 = (y[:, None] - y[near]).square().sum(-1).clamp_min(1e-12)
+    for s, lo, hi, c in discs:
+        R2 = r2[:, lo:hi + 1].log().mean(1, keepdim=True).exp()
+        u = (y[:, None] - y[nb[:, :s]]).square().sum(-1).clamp_min(1e-12) / R2
+        g = c * (4 * u / (1 + u) ** 2) ** s
+        pair(nb[:, :s], -g)
+        w = weight[:, lo:hi + 1].double()
+        pair(near[:, lo:hi + 1], push * g.sum(1, keepdim=True) * w / w.sum(1, keepdim=True).clamp_min(1))
+    if entropy:
+        pair(near[:, :1], torch.full((n, 1), entropy, device=y.device, dtype=torch.float64))
+    return F
+
+
+@GPU
+@pytest.mark.parametrize('n', [70, 130, 2000])
+def test_ranking_and_force_match_plain_sums(n):
+    import torch
+    from anchormap import _rank_sizes as S
+    from anchormap._rankpolk import Level, rank, strangers
+    g = torch.Generator('cuda').manual_seed(0); X = torch.randn(n, 6, device='cuda', generator=g)
+    y = (X[:, :2] + 0.3 * torch.randn(n, 2, device='cuda', generator=g)).contiguous() * 5
+    nb = neighbours(X, min(S.NEIGHBOURS, n - 1)); a, b = S.levels(nb.shape[1], n); C = S.candidates(a, b, n)
+    assert len(b.discs) == (2 if n == 2000 else 0)
+    level = Level(a, nb, S.ENTROPY); wide = Level(b, nb[:, 1::2], 0.0) if b.discs else None
+    cand = neighbours(y, C); o = torch.argsort(torch.rand(n, C, device='cuda', generator=g), 1)
+    mixed = cand.gather(1, o).int().contiguous()                                                # rank() has to sort them itself
+    mask, wide_mask = strangers(mixed, nb.int().contiguous(), level.smax)
+    rank(y, mixed, level, mask, wide, wide_mask, S.STRIDE)
+    for lv, discs, st, known, ent in ((level, a, 1, level.smax, S.ENTROPY), (wide, b, S.STRIDE, nb.shape[1], 0.0)):
+        if lv is None:
+            continue
+        near = lv.near[:, :lv.mb].long()
+        assert (near == cand[:, st - 1::st][:, :lv.mb]).float().mean() > 0.999                  # (equal distances in float32)
+        weight = 1 + S.STRANGE * (~(near[:, :, None] == nb[:, None, :known]).any(2)).float()
+        assert torch.equal(lv.weight[:, :lv.mb], weight)
+        F = torch.zeros(n, 2, device='cuda'); radius = torch.zeros(n, device='cuda')
+        lv.add_force(y, F, radius=radius if ent else None)
+        want = plain_force(y, near, weight, nb[:, st - 1::st], discs.discs, ent, S.PUSH)
+        assert (F - want).abs().max() < 2e-3 * want.abs().max()
+        if ent:
+            r = (y[:, None] - y[near[:, a.room[0]:a.room[1] + 1]]).square().sum(-1).log().mean(1) / 2
+            assert torch.allclose(radius, r, atol=1e-3)
+
+
+def np_neighbours(X, k):
+    X = np.asarray(X, np.float64); q = (X * X).sum(1); D = q[:, None] + q - 2 * X @ X.T; np.fill_diagonal(D, np.inf)
+    return np.argsort(D, 1, kind='stable')[:, :k]
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_rank_step_raises_recall_and_keeps_the_layout(device):
+    r = np.random.default_rng(0); lab = r.integers(0, 8, 2000)
+    X = (r.normal(scale=4, size=(8, 10))[lab] + r.normal(size=(2000, 10))).astype(np.float32)
+    y0 = AnchorMap(device=device, polish=False, n_jobs=2).fit_transform(X); nb = np_neighbours(X, 120)
+    if device == 'cuda':
+        import torch
+        from anchormap._rankpolish import rankpolish
+        y = rankpolish(torch.as_tensor(y0, device='cuda'), torch.as_tensor(nb, device='cuda'), hold=1.0).cpu().numpy()
+    else:
+        from anchormap._rankpolish_cpu import rankpolish_cpu
+        y = rankpolish_cpu(y0, nb, 2, hold=1.0)
+
+    def recall(y, k):
+        m = np_neighbours(y, k)
+        return np.mean([len(set(a) & set(b)) for a, b in zip(m.tolist(), nb[:, :k].tolist())]) / k
+    before, after = ([recall(z, k) for k in (10, 30, 100)] for z in (y0, y))
+    assert np.isfinite(y).all() and all(b > a + 0.005 for a, b in zip(before, after)), (before, after)
+    centres = lambda z: np.stack([z[lab == c].mean(0) for c in range(8)])
+    assert np.linalg.norm(centres(y) - centres(y0), axis=1).max() < 0.1 * y0.std()
+
+
+@GPU
+def test_the_engines_take_the_same_steps(monkeypatch):
+    import torch
+    from anchormap import _rank_sizes as S
+    from anchormap._rankpolish import rankpolish
+    from anchormap._rankpolish_cpu import rankpolish_cpu
+    monkeypatch.setattr(S, 'STEPS', 5)                    # over many steps rounding differences grow in either engine
+    r = np.random.default_rng(0); X = r.normal(size=(1500, 5)); y0 = (X[:, :2] * 9 + r.normal(size=(1500, 2))).astype(np.float32); nb = np_neighbours(X, 120)
+    a = rankpolish(torch.as_tensor(y0, device='cuda'), torch.as_tensor(nb, device='cuda'), hold=0.5).cpu().numpy(); b = rankpolish_cpu(y0, nb, 2, hold=0.5)
+    assert np.quantile(np.linalg.norm(a - b, axis=1), 0.99) < 0.05 * np.median(np.linalg.norm(a - y0, axis=1))
+
+
+@GPU
+def test_a_point_with_neighbours_in_two_places_is_held():
+    import torch
+    from anchormap._rankpolk import move
+    n = 64; y = torch.zeros(n, 2, device='cuda'); F = torch.zeros(n, 2, device='cuda'); F[:, 0] = -1.0
+    toward = torch.zeros(n, 2, device='cuda'); toward[:, 0] = 1.0; log_r = torch.zeros(n, device='cuda')
+    for share, want in ((0.0, -0.05), (0.5, -0.025), (1.0, 0.0)):
+        z = y.clone(); move(z, F, log_r, toward, torch.full((n, 1), share, device='cuda'), 0.1, 9.0)
+        assert torch.allclose(z[:, 0], torch.full((n,), want, device='cuda'), atol=1e-6)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_fit_runs_the_step_only_on_polished_maps(device, monkeypatch):
+    if device == 'cuda':
+        from anchormap import _gpu as module
+        name = 'rankpolish'
+    else:
+        from anchormap import _cpu as module
+        name = 'rankpolish_cpu'
+    X = np.random.default_rng(0).normal(size=(300, 8)); calls = []; step = getattr(module, name)
+    monkeypatch.setattr(module, name, lambda *a, **k: (calls.append(1), step(*a, **k))[1])
+    AnchorMap(device=device).fit(X); assert len(calls) == 1
+    AnchorMap(device=device, polish=False).fit(X); AnchorMap(device=device, n_components=3).fit(X); assert len(calls) == 1

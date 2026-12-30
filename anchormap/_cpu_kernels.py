@@ -115,6 +115,11 @@ def cross_edges(lab, rowptr, col, P, kl, threads):
     return ce[:cnt].copy(), cj[:cnt].copy(), cp[:cnt].copy(), pid[:cnt].copy()
 
 
+def edge_share(rowptr, col, P, y, r2, out, threads):
+    """out [n] float32: share of every point's edge weight within the map radius sqrt(r2) of it."""
+    lib().an_edge_share(len(out), ptr(rowptr), ptr(col), ptr(P), ptr(y), float(r2), ptr(out), int(threads))
+
+
 def knn_rerank(X, I, k, threads):
     """Exact re-rank of kNN candidates I [n, kc]: indices [n, k] and distances [n, k], ascending."""
     X = _c(X, np.float32); I = _c(I, np.int64); n, kc = I.shape

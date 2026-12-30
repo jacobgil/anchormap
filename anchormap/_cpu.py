@@ -2,7 +2,7 @@
 
 Same algorithm as the GPU engine without the cluster heads: multiscale affinities, centres-first SMACOF start,
 FFT t-SNE, point LMC (global ranks, measured global target), cluster LMC on an e-means pool, rigid cluster moves,
-snapping, automatic late exaggeration.
+snapping, automatic late exaggeration; 2-D maps are finished by the window polish and the rank step.
 """
 import math
 import os
@@ -13,6 +13,9 @@ import numpy as np
 from anchormap._cpu_setup import (_pca, knn, cdist, classical_mds, smacof, local_offsets, centre_geodesic, _scatter2,
                                   emeans)
 from anchormap import _cpu_kernels as CK
+from anchormap._params import exaggeration
+from anchormap._rank_sizes import NEIGHBOURS
+from anchormap._rankpolish_cpu import rankpolish_cpu
 
 
 def fit_cpu(X, p, threads=None, log=None):
@@ -76,6 +79,9 @@ class _CPURun:
         X = np.asarray(X, dtype=np.float32)
         n = len(X)
         X_in = X if n < X.shape[1] else None      # see the reference for transform() below
+        flat = int(p.get('dim', 2)) == 2
+        # the rank step takes more neighbours than the affinities
+        k_nb = p['n_neighbors']; k_all = min(max(k_nb, NEIGHBOURS), n - 1) if p.get('rank') and flat else k_nb
         dk = min(X.shape[1], p['knn_dim'])
         exact = float(n) * n * dk <= p['knn_exact_flops']
         Xfull = None
@@ -129,20 +135,20 @@ class _CPURun:
                 xk, mu_k, V_k = _pca(X, dk, seed, basis=True)
             else:
                 mu_k = X.mean(0); xk = X - mu_k
-            idx, dist = knn(xk, p['n_neighbors'], seed, exact_max=n, threads=self.threads)
+            idx, dist = knn(xk, k_all, seed, exact_max=n, threads=self.threads)
             ref_x = xk[inv]
             del xk
         elif Xfull is not None:
             # HNSW candidates (knn_cand x k) on PCA-100, then exact full-space distances (recall ~.99)
-            kc_ = int(round(p['knn_cand'] * p['n_neighbors']))
+            kc_ = int(round(p['knn_cand'] * k_all))
             cand, _ = knn(X, kc_, seed, exact_max=0, M=16, efc=64, efs=kc_ + 20, threads=self.threads)
             Xf = np.ascontiguousarray(Xfull[perm] - Xfull.mean(0), np.float32)
-            idx, dist = CK.knn_rerank(Xf, cand, p['n_neighbors'], self.threads)
+            idx, dist = CK.knn_rerank(Xf, cand, k_all, self.threads)
             ref_x = Xf[inv]
             del Xf, cand, Xfull
         else:
             # HNSW (M 16, efConstruction 64) on PCA-100
-            idx, dist = knn(X, p['n_neighbors'], seed, exact_max=0, M=16, efc=64, efs=128, threads=self.threads)
+            idx, dist = knn(X, k_all, seed, exact_max=0, M=16, efc=64, efs=max(128, k_all + 8), threads=self.threads)
             ref_x = X[inv]
         # what transform() needs of the neighbour space, in the order of the input rows: the points, the map of the
         # input onto it, and the mean distance of every point to its close neighbours
@@ -155,6 +161,9 @@ class _CPURun:
         self.info['_ref'] = dict(X=np.ascontiguousarray(ref_x, np.float32), mean=mu_k, V=V_k,
                                  scale=dist[:, :p['local_neighbors']].mean(1)[inv].astype(np.float32))
         del ref_x
+        nb = np.ascontiguousarray(idx[:, :NEIGHBOURS], np.int32) if p.get('rank') and flat else None
+        if k_all > k_nb:
+            idx = np.ascontiguousarray(idx[:, :k_nb]); dist = np.ascontiguousarray(dist[:, :k_nb])
         knn10 = np.ascontiguousarray(idx[:, :10]) if p['global_target'] == 'test' else None
         self._log('centres + knn')
         ms = p['local_neighbors']
@@ -165,6 +174,10 @@ class _CPURun:
         ws = CK.fuzzy_rows(dist, ms, self.threads)
         wb = CK.perplexity_rows(dist, p['perplexity'], self.threads)
         w = p['local_mix'] * ws / ws.sum(1, keepdims=True) + (1 - p['local_mix']) * wb / wb.sum(1, keepdims=True)
+        self._spare = None
+        if p.get('pull'):       # the long-range pull of a point falls with its local outlier ratio (as _gpu.py)
+            far = np.maximum(dist[:, min(15, dist.shape[1]) - 1].astype(np.float64), 1e-30)
+            self._spare = (np.maximum(far / np.median(far[idx[:, :15]], 1), 1.0) ** -p['pull']['spare']).astype(np.float32)
         if p['aff_top'] and p['aff_top'] < idx.shape[1]:
             # each row keeps its aff_top strongest (nearest) neighbour weights, renormalised
             t_ = int(p['aff_top']); idx = np.ascontiguousarray(idx[:, :t_]); w = np.ascontiguousarray(w[:, :t_])
@@ -254,7 +267,12 @@ class _CPURun:
         if p.get('polish') and dim == 2:
             from anchormap._wpolish_cpu import wpolish_cpu
             y = wpolish_cpu(x, y, self.threads, **p['polish'])
+            if p.get('polish_fine', {}).get('passes'):
+                y = wpolish_cpu(x, y, self.threads, **p['polish_fine'])
             self._log('polish')
+            if nb is not None:
+                y = rankpolish_cpu(y, nb, self.threads, **p['rank'])
+                self._log('rank step')
         self._log('done')
         return y[inv]
 
@@ -307,6 +325,11 @@ class _CPURun:
             nl.add_pool(q['lab'], q['kl'], q['cntl'], np.flatnonzero(q['ok']), q['iu'][0], q['iu'][1], q['dh'])
         early_iters = p['early_iters']
         late_end = early_iters + int(math.ceil(p['late_until'] * p['n_iter']))
+        anneal = int(p.get('anneal', 0)); ex = exaggeration(p['early_exaggeration'], late, early_iters, p['n_iter'], late_end, anneal)
+        pull = p.get('pull'); pull_its = []
+        if pull:                # the long-range pull (_gpu_loop.py); its weights h are refreshed between segments
+            h = np.zeros(n, np.float32); start = early_iters + int(math.ceil(pull['start'] * p['n_iter']))
+            pull_its = list(range(start, total, pull['every'])); nl.pull(self._spare, h, pull['w'], pull['dof'], start)
         snap_every = p['snap_every'] if p['snap_threshold'] else 0
         rigid_every = p['rigid_every']
         seg = max(1, min(rigid_every, snap_every or rigid_every))
@@ -375,7 +398,15 @@ class _CPURun:
                     if it >= b_: cur = c_
                     elif b_ < nxt: nxt = b_
                 if cur != ccell[0]: nl.set(20, float(cur)); ccell[0] = cur
-            nl.run(y, upd, gains, it, nxt, early_iters, total, p['early_exaggeration'], late, late_end, float(p['lr_div']))
+            if it in pull_its:
+                r2 = pull['frac'] * 2.0 * float(np.median(((y - y.mean(0)) ** 2).sum(1)))
+                CK.edge_share(rowptr, col, P, y, r2, h, threads)
+                h[:] = np.clip((h - pull['lo']) / (pull['hi'] - pull['lo']), 0.0, 1.0)
+            for t_ in pull_its:
+                if it < t_ < nxt: nxt = t_
+            if early_iters <= it < early_iters + anneal:        # the exaggeration changes every iteration
+                nxt = it + 1
+            nl.run(y, upd, gains, it, nxt, early_iters, total, p['early_exaggeration'], float(ex[it]), late_end, float(p['lr_div']))
             it = nxt
             if it == early_iters:
                 self._log('early phase')

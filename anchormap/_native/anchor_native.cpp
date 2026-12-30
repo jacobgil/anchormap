@@ -101,6 +101,8 @@ struct Ctx {
     std::vector<float> lut; float lut_lo = 0.f, lut_inv = 0.f;   // CDF on 16384 uniform bins of the data side
     double tl[4] = {0, 0, 0, 0};   // point LMC stages: setup, pass 1, pass 2, scatter
     int sym_attr = 1;              // attraction over the upper triangle (P is symmetric): half the edge traffic
+    // long-range pull from iteration lp_from on: the force on i along (i, j) is p d [1 / (1 + d^2) + lp_w min(g_i, g_j) h_j / (1 + d^2 / dof)]
+    const float* lp_g = nullptr; const float* lp_h = nullptr; float lp_w = 0.f, lp_inv_dof = 0.f; int lp_from = 0;
     std::vector<int64_t> urp; std::vector<int32_t> ucol; std::vector<float> uP, tbuf;
     const int32_t* ga = nullptr; int gk = 0;   // centres of the geodesics G (their own, finer than the groups)
     struct Grouping { const int32_t* assign; int kc; const double* cntc; };
@@ -113,15 +115,17 @@ struct Ctx {
 };
 
 // ------------------------------------------------------------------------------------------------ attraction
-void attraction(const Ctx& c, const float* y, float* out) {
-    const float inv_dof = 1.0f / c.alpha;
+void attraction(const Ctx& c, const float* y, float* out, bool pull) {
+    const float inv_dof = 1.0f / c.alpha; const float* g = c.lp_g; const float* h = c.lp_h;
 #pragma omp parallel for schedule(dynamic, 2048)
     for (int64_t i = 0; i < c.n; ++i) {
         float a0 = 0.f, a1 = 0.f; const float yi0 = y[2 * i], yi1 = y[2 * i + 1];
         for (int64_t e = c.rowptr[i]; e < c.rowptr[i + 1]; ++e) {
             const int32_t j = c.col[e];
             const float d0 = yi0 - y[2 * j], d1 = yi1 - y[2 * j + 1];
-            const float f = c.P[e] / (1.f + (d0 * d0 + d1 * d1) * inv_dof);
+            const float r2 = d0 * d0 + d1 * d1;
+            float f = c.P[e] / (1.f + r2 * inv_dof);
+            if (pull) f += c.P[e] * c.lp_w * std::min(g[i], g[j]) * h[j] / (1.f + r2 * c.lp_inv_dof);
             a0 += f * d0; a1 += f * d1;
         }
         out[2 * i] = a0; out[2 * i + 1] = a1;
@@ -130,7 +134,7 @@ void attraction(const Ctx& c, const float* y, float* out) {
 
 // Same forces from the upper triangle of the symmetric P: each pair read once, f_ij added to i and subtracted from j
 // (per-thread force buffers, then a sum). The edge arrays are the memory traffic of this step, so this halves it.
-void attraction_sym(Ctx& c, const float* y, float* out) {
+void attraction_sym(Ctx& c, const float* y, float* out, bool pull) {
     const int64_t n = c.n; const int T = c.nthreads;
     if (c.urp.empty()) {
         c.urp.assign((size_t)n + 1, 0);
@@ -153,7 +157,15 @@ void attraction_sym(Ctx& c, const float* y, float* out) {
             for (int64_t e = c.urp[i]; e < c.urp[i + 1]; ++e) {
                 const int32_t j = c.ucol[e];
                 const float d0 = yi0 - y[2 * j], d1 = yi1 - y[2 * j + 1];
-                const float q = c.uP[e] / (1.f + (d0 * d0 + d1 * d1) * inv_dof);
+                const float r2 = d0 * d0 + d1 * d1;
+                const float q = c.uP[e] / (1.f + r2 * inv_dof);
+                if (pull) {     // one-sided: i is drawn by h_j, j by h_i
+                    const float l = c.uP[e] * c.lp_w * std::min(c.lp_g[i], c.lp_g[j]) / (1.f + r2 * c.lp_inv_dof);
+                    const float qi = q + l * c.lp_h[j], qj = q + l * c.lp_h[i];
+                    a0 += qi * d0; a1 += qi * d1;
+                    f[2 * j] -= qj * d0; f[2 * j + 1] -= qj * d1;
+                    continue;
+                }
                 a0 += q * d0; a1 += q * d1;
                 f[2 * j] -= q * d0; f[2 * j + 1] -= q * d1;
             }
@@ -1174,7 +1186,10 @@ void an_run(void* h, float* y, float* upd, float* gains, int it0, int it1, int e
         const bool d3 = c->dim == 3;
         double t0 = omp_get_wtime();
         if (d3) attraction3(*c, y, c->attr.data());
-        else if (c->sym_attr) attraction_sym(*c, y, c->attr.data()); else attraction(*c, y, c->attr.data());
+        else {
+            const bool pull = c->lp_w > 0.f && it >= c->lp_from;
+            if (c->sym_attr) attraction_sym(*c, y, c->attr.data(), pull); else attraction(*c, y, c->attr.data(), pull);
+        }
         double t1 = omp_get_wtime();
         c->lastZ = d3 ? repulsion3(*c, y, c->rep.data()) : repulsion(*c, y, c->rep.data());
         double t2 = omp_get_wtime();
@@ -1241,6 +1256,22 @@ void an_state(void* h, int op, uint64_t* buf) {
 }
 
 void an_moms(void* h, const float* w, int len) { Ctx* c = (Ctx*)h; c->moms.assign(w, w + len); }
+// the long-range pull (see Ctx); g, h [n]: kept alive by the caller, which updates h in place
+void an_pull(void* p, const float* g, const float* h, float w, float dof, int from) {
+    Ctx* c = (Ctx*)p; c->lp_g = g; c->lp_h = h; c->lp_w = w; c->lp_inv_dof = 1.f / dof; c->lp_from = from;
+}
+// out [n]: the share of the edge weight of every point that lies within the map radius sqrt(r2) of it (smooth edge: 1 / (1 + d^2 / r2))
+void an_edge_share(int64_t n, const int64_t* rowptr, const int32_t* col, const float* P, const float* y, float r2, float* out, int T) {
+#pragma omp parallel for schedule(dynamic, 2048) num_threads(T)
+    for (int64_t i = 0; i < n; ++i) {
+        double s = 0.0, t = 1e-30;
+        for (int64_t e = rowptr[i]; e < rowptr[i + 1]; ++e) {
+            const float d0 = y[2 * i] - y[2 * (int64_t)col[e]], d1 = y[2 * i + 1] - y[2 * (int64_t)col[e] + 1];
+            t += P[e]; s += P[e] / (1.f + (d0 * d0 + d1 * d1) / r2);
+        }
+        out[i] = (float)(s / t);
+    }
+}
 // one more grouping for the shared pull: each point's group [n], group sizes [kc] (at least 1); the caller keeps the arrays
 void an_add_grouping(void* h, const int32_t* assign, int kc, const double* cntc, int every) {
     Ctx* c = (Ctx*)h; c->grp.push_back({assign, kc, cntc}); c->grp_every = std::max(1, every);
@@ -1351,6 +1382,7 @@ void an_free(void* h) {
 
 #include "setup_kernels.inc"
 #include "polish.inc"
+#include "rank.inc"
 #include "transform.inc"
 
 }  // extern "C"

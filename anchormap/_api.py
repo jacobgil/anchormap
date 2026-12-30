@@ -197,7 +197,7 @@ class AnchorMap:
                 X, prep['hubness'], prep['noise_rank'] = denoise_np(X, p['denoise'], basis=basis)
         p = fit_to_n(p, len(X))
         p['dim'] = int(self.n_components)
-        if dev == 'cuda' and p['dim'] == 2 and p['global_weight'] > 0:
+        if p['dim'] == 2 and p['global_weight'] > 0:
             p = adapt_to_n(p, len(X), [k for k in ('perplexity', 'n_neighbors', 'local_mix') if getattr(self, k) is not None])
         log = (lambda s: print(s, file=sys.stderr, flush=True)) if self.verbose else None
         if dev == 'cuda':
