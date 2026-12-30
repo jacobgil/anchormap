@@ -10,8 +10,8 @@
   has a finer second stage on larger inputs and a last step that raises neighbour recall at sizes from 1 to 120. Both engines do this.
   3-D maps and the `'local'` preset keep their settings. GPU memory for very large inputs rises with the longer neighbour lists: a
   fit of a million points (50 columns) peaks at 5.6 GB instead of 4.1 GB.
-- The GPU engine's main loop, neighbour search and setup have new kernels and take less time. The CPU engine takes longer than
-  before, up to about twice as long above 15,000 points, because it does more work.
+- The GPU engine's main loop, neighbour search and setup have new kernels and take less time. The CPU engine does more work
+  than before; its kernels are faster in turn, so that a fit takes about as long as it did.
 - `transform` places new rows with the new last step of the refinement as well.
 - The first GPU fit of a process loads libraries in background threads.
 - The package carries compiled GPU kernels for Triton 3.3.0 with PyTorch 2.7 (NVIDIA architectures sm75, 80, 86, 89, 90 and 120; only sm120
