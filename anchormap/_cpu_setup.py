@@ -126,6 +126,10 @@ def knn(x, k, seed=0, exact_max=60000, M=32, efc=100, efs=None, threads=1):
         index.hnsw.efConstruction = efc
         index.hnsw.efSearch = efs or max(2 * k, 128)
     index.add(x)
+    if n > exact_max:
+        r = CK.hnsw_search(index, x, k, index.hnsw.efSearch, threads)
+        if r is not None and not len(r[2]):
+            return r[:2]
     D, I = index.search(x, k + 1)
     # HNSW can return fewer than k + 1 hits (many duplicates, small efSearch); faiss pads with id -1. Search those
     # rows exactly. Rows HNSW filled are unchanged.

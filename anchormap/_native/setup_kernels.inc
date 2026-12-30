@@ -222,25 +222,42 @@ void an_smacof(int k, const double* W, const double* d, double* y, const double*
 }
 
 // ---- e-means (mini-batch k-means with EMA statistics) ------------------------------------------------------------
-// out[i] = argmin_j |x_i - c_j|^2 via |c_j|^2 - 2 x_i.c_j (float32), rows x[rows[i]] when rows != null.
+// out[i] = argmin_j |x_i - c_j|^2 via |c_j|^2 - 2 x_i.c_j (float32); the first of equal minima.
+extern "C++" {
+// products of R rows a (stride D) with the 16 centres of a panel p [D][16]: v[r][j] = cn[j] - 2 a_r.c_j
+template <int R> static inline void em_block(const float* a, const float* p, const float* cn, int D, float* v, int S) {
+    using namespace sv;
+    vf q[R][2]; for (int r = 0; r < R; ++r) q[r][0] = q[r][1] = set(0.f);
+    for (int t = 0; t < D; ++t) {
+        const vf c0 = load(p + 16 * t), c1 = load(p + 16 * t + 8);
+        for (int r = 0; r < R; ++r) { const vf x = set(a[r * (int64_t)D + t]); q[r][0] = fma(x, c0, q[r][0]); q[r][1] = fma(x, c1, q[r][1]); }
+    }
+    const vf two = set(2.f);
+    for (int r = 0; r < R; ++r) { store(v + r * S, fnma(two, q[r][0], load(cn))); store(v + r * S + 8, fnma(two, q[r][1], load(cn + 8))); }
+}
+}
 static void em_assign(const float* x, int64_t n, int D, const float* c, int k, int64_t* out, int nthreads) {
-    std::vector<float> cn((size_t)k), cT((size_t)D * k);
-    for (int j = 0; j < k; ++j) { float s = 0.f; for (int t = 0; t < D; ++t) { s += c[(size_t)j * D + t] * c[(size_t)j * D + t]; cT[(size_t)t * k + j] = c[(size_t)j * D + t]; } cn[j] = s; }
+    const int S = (k + 15) / 16 * 16;
+    std::vector<float> cn((size_t)S, INFINITY), pan((size_t)D * S, 0.f);
+    for (int j = 0; j < k; ++j) { float s = 0.f; for (int t = 0; t < D; ++t) { const float u = c[(size_t)j * D + t]; s += u * u; pan[(size_t)(j / 16 * 16) * D + 16 * t + j % 16] = u; } cn[j] = s; }
+    const int64_t BL = 64, blocks = (n + BL - 1) / BL;       // rows per panel pass: the panel stays in the first-level cache
 #pragma omp parallel num_threads(nthreads)
     {
-        std::vector<float> acc((size_t)k);
+        std::vector<float> v((size_t)BL * S);
 #pragma omp for schedule(static)
-        for (int64_t i = 0; i < n; ++i) {
-            std::fill(acc.begin(), acc.end(), 0.f);
-            const float* xi = x + i * D;
-            for (int t = 0; t < D; ++t) {
-                const float xv = xi[t]; const float* ct = cT.data() + (size_t)t * k;
-#pragma omp simd
-                for (int j = 0; j < k; ++j) acc[j] += xv * ct[j];
+        for (int64_t b = 0; b < blocks; ++b) {
+            const int64_t i0 = b * BL; const int m = (int)std::min(BL, n - i0); const float* xb = x + i0 * D;
+            for (int j = 0; j < S; j += 16) {
+                const float* p = pan.data() + (size_t)j * D; int r = 0;
+                for (; r + 4 <= m; r += 4) em_block<4>(xb + r * (int64_t)D, p, cn.data() + j, D, v.data() + (size_t)r * S + j, S);
+                for (; r < m; ++r) em_block<1>(xb + r * (int64_t)D, p, cn.data() + j, D, v.data() + (size_t)r * S + j, S);
             }
-            float best = INFINITY; int bj = 0;
-            for (int j = 0; j < k; ++j) { const float v = cn[j] - 2.f * acc[j]; if (v < best) { best = v; bj = j; } }
-            out[i] = bj;
+            for (int r = 0; r < m; ++r) {
+                const float* u = v.data() + (size_t)r * S; float q[8]; sv::vf lo = sv::load(u);
+                for (int j = 8; j < S; j += 8) lo = sv::min(lo, sv::load(u + j));
+                sv::store(q, lo); const float best = *std::min_element(q, q + 8); int j = 0; while (j < k - 1 && u[j] != best) ++j;
+                out[i0 + r] = j;
+            }
         }
     }
 }
@@ -347,4 +364,81 @@ void an_knn_rerank(const float* X, int64_t n, int D, const int64_t* I, int kc, i
             for (int j = 0; j < k; ++j) { out[i * k + j] = I[i * kc + o[j]]; od[i * k + j] = std::sqrt(d[o[j]]); }
         }
     }
+}
+
+// ---- search of an HNSW graph (built by FAISS) for every one of its own points ------------------------------------
+// The search of the HNSW paper as FAISS does it: greedy descent through the upper levels, then on level 0 the ef nearest points seen so far
+// are kept and expanded nearest first until all of them have been. Same points visited, so the same neighbours up to equal distances.
+// x [n][D]; links, off, cum: FAISS's neighbour table (the links of point i at level l: links[off[i] + cum[l] .. off[i] + cum[l + 1]), -1 ends
+// them early). idx, dist [n][k]: neighbours nearest first, the point itself left out. Returns the number of points for which fewer than
+// k + 1 points were found; idx[i][0] = -1 for them.
+int64_t an_hnsw_search(const float* x, int64_t n, int D, const int32_t* links, const uint64_t* off, const int32_t* cum, int32_t entry, int top, int ef, int k,
+                       int64_t* idx, float* dist, int nthreads) {
+    using namespace sv;
+    const int S = up(D); std::vector<float> pad;
+    if (S != D) {                       // rows filled up to whole vectors
+        pad.assign((size_t)n * S, 0.f);
+#pragma omp parallel for schedule(static) num_threads(nthreads)
+        for (int64_t i = 0; i < n; ++i) std::memcpy(pad.data() + (size_t)i * S, x + i * D, sizeof(float) * D);
+        x = pad.data();
+    }
+    ef = std::max(ef, k + 1);
+    int widest = 0; for (int l = 0; l <= top; ++l) widest = std::max(widest, cum[l + 1] - cum[l]);
+    int64_t lacking = 0; const uint32_t DONE = 1u << 31;
+#pragma omp parallel num_threads(nthreads) reduction(+ : lacking)
+    {
+        std::vector<uint8_t> seen((size_t)n, 0); uint8_t mark = 0;
+        std::vector<uint64_t> beam((size_t)ef + 1);             // distance (its bits sort as integers) and id, ascending; top bit of the id: expanded
+        std::vector<int32_t> id((size_t)widest + 4); std::vector<float> ds((size_t)widest + 4);
+        auto many = [&](const float* q, int m) {                 // squared distances of q to the points id[0..m)
+            for (int c = m; c < (m + 3) / 4 * 4; ++c) id[c] = id[m - 1];
+            for (int c = 0; c < m; c += 4) {
+                const float* p[4]; vf a[4]; for (int u = 0; u < 4; ++u) { p[u] = x + (int64_t)id[c + u] * S; a[u] = set(0.f); }
+                for (int t = 0; t < S; t += 8) { const vf v = load(q + t); for (int u = 0; u < 4; ++u) { const vf e = v - load(p[u] + t); a[u] = fma(e, e, a[u]); } }
+                for (int u = 0; u < 4; ++u) ds[c + u] = sum(a[u]);
+            }
+        };
+        auto fetch = [&](int32_t j) { const char* p = (const char*)(x + (int64_t)j * S); for (int b = 0; b < S * 4; b += 64) __builtin_prefetch(p + b); };
+#pragma omp for schedule(dynamic, 128)
+        for (int64_t i = 0; i < n; ++i) {
+            const float* q = x + i * S; int32_t at = entry; id[0] = at; many(q, 1); float da = ds[0];
+            for (int l = top; l >= 1; --l) for (;;) {
+                const int32_t from = at, *b = links + off[at] + cum[l]; int m = 0;
+                for (int c = 0; c < cum[l + 1] - cum[l] && b[c] >= 0; ++c) { id[m++] = b[c]; fetch(b[c]); }
+                if (m) many(q, m);
+                for (int c = 0; c < m; ++c) if (ds[c] < da) { da = ds[c]; at = id[c]; }
+                if (at == from) break;
+            }
+            if (++mark == 0) { std::fill(seen.begin(), seen.end(), (uint8_t)0); mark = 1; }
+            auto key = [](float d, int32_t j) { uint32_t u; std::memcpy(&u, &d, 4); return (uint64_t)u << 32 | (uint32_t)j; };
+            int m = 1, cur = 0; beam[0] = key(da, at); seen[at] = mark; uint32_t worst = 0xffffffffu;
+            while (cur < m) {
+                if ((uint32_t)beam[cur] & DONE) { ++cur; continue; }
+                const int32_t v = (int32_t)(uint32_t)beam[cur]; beam[cur] |= DONE; ++cur;
+                const int32_t* b = links + off[v]; const int nb = cum[1]; int c = 0;
+                for (int e = 0; e < nb && b[e] >= 0; ++e) { const int32_t j = b[e]; if (seen[j] != mark) { seen[j] = mark; id[c++] = j; fetch(j); } }
+                if (!c) continue;
+                for (int e = cur; e < m; ++e) if (!((uint32_t)beam[e] & DONE)) { __builtin_prefetch(links + off[(uint32_t)beam[e]]); break; }       // likely the next one
+                many(q, c);
+                for (int e = 0; e < c; ++e) {
+                    uint32_t u; std::memcpy(&u, &ds[e], 4); if (u >= worst) continue;
+                    const uint64_t kv = (uint64_t)u << 32 | (uint32_t)id[e];
+                    const uint64_t* p = beam.data(); int len = m;                 // first entry farther than the new one
+                    while (len > 1) { const int h = len / 2; p += (uint32_t)(p[h - 1] >> 32) <= u ? h : 0; len -= h; }
+                    const int pos = (int)(p - beam.data()) + ((uint32_t)(*p >> 32) <= u);
+                    if (m < ef) ++m;
+                    std::memmove(&beam[pos + 1], &beam[pos], sizeof(uint64_t) * (m - 1 - pos)); beam[pos] = kv;
+                    if (m == ef) worst = (uint32_t)(beam[m - 1] >> 32);
+                    if (pos < cur) cur = pos;
+                }
+            }
+            if (m < k + 1) { idx[i * k] = -1; ++lacking; continue; }
+            int o = 0;
+            for (int c = 0; c <= k && o < k; ++c) {
+                const uint32_t j = (uint32_t)beam[c] & ~DONE; if ((int64_t)j == i) continue;
+                const uint32_t u = (uint32_t)(beam[c] >> 32); float d; std::memcpy(&d, &u, 4); idx[i * k + o] = j; dist[i * k + o] = std::sqrt(d); ++o;
+            }
+        }
+    }
+    return lacking;
 }

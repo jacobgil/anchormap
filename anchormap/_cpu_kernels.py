@@ -126,3 +126,22 @@ def knn_rerank(X, I, k, threads):
     out = np.empty((n, k), np.int64); od = np.empty((n, k), np.float32)
     lib().an_knn_rerank(ptr(X), n, X.shape[1], ptr(I), kc, int(k), ptr(out), ptr(od), int(threads))
     return out, od
+
+
+def hnsw_search(index, x, k, ef, threads):
+    """The k nearest neighbours of every point of a FAISS HNSW index (L2) among the others, by the search FAISS does, with x [n, d] the indexed
+    points: indices and distances [n, k], ascending, and the rows for which the graph did not reach k others (their entries are not set).
+    None when this version of FAISS does not show its graph."""
+    import faiss
+    try:
+        h = index.hnsw
+        links, off = faiss.vector_to_array(h.neighbors), faiss.vector_to_array(h.offsets)
+        entry, top = int(h.entry_point), int(h.max_level); cum = np.array([h.cum_nb_neighbors(l) for l in range(top + 2)], np.int32)
+    except Exception:
+        return None
+    n, d = x.shape
+    if links.dtype != np.int32 or len(off) != n + 1 or off[-1] != len(links) or not 0 <= entry < n or len(links) and links.max() >= n:
+        return None
+    I = np.empty((n, k), np.int64); D = np.empty((n, k), np.float32); off = _c(off, np.uint64)
+    m = lib().an_hnsw_search(ptr(x), n, d, ptr(links), ptr(off), ptr(cum), entry, top, int(ef), int(k), ptr(I), ptr(D), int(threads))
+    return I, D, np.flatnonzero(I[:, 0] < 0) if m else np.empty(0, np.int64)
