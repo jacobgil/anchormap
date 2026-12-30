@@ -880,6 +880,7 @@ void point_lmc_bank(Ctx& c, const float* y, float* ex) {
         double sb = 0, sbb = 0;
 #pragma omp parallel for reduction(+ : sb, sbb) schedule(static)
         for (int64_t q = 0; q < m; ++q) {
+            if (q + 6 < m) { const float* ahead = c.bank.data() + (size_t)c.pts[q + 6] * BL + s0; for (int l = 0; l < k1; l += 16) __builtin_prefetch(ahead + l); }      // (strides too long for the hardware)
             const float* br = c.bank.data() + (size_t)c.pts[q] * BL; float* Bq = c.Bbuf.data() + q * L; float tb = 0, tbb = 0;
             std::memcpy(Bq, br + s0, sizeof(float) * k1); if (k1 < L) std::memcpy(Bq + k1, br, sizeof(float) * (L - k1));
 #pragma omp simd reduction(+ : tb, tbb)

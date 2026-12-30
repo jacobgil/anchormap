@@ -173,7 +173,9 @@ class _CPURun:
         self.info['intrinsic_dim'] = idim = float(1.0 / max(np.log(dd[:, -1:] / dd[:, :-1]).mean(1).mean(), 1e-6))
         ws = CK.fuzzy_rows(dist, ms, self.threads)
         wb = CK.perplexity_rows(dist, p['perplexity'], self.threads)
-        w = p['local_mix'] * ws / ws.sum(1, keepdims=True) + (1 - p['local_mix']) * wb / wb.sum(1, keepdims=True)
+        for w_, part in ((ws, p['local_mix']), (wb, 1 - p['local_mix'])):        # rows sum to their part; in place
+            total_ = w_.sum(1, keepdims=True); w_ *= part; w_ /= total_
+        w = ws; w += wb
         self._spare = None
         if p.get('pull'):       # the long-range pull of a point falls with its local outlier ratio (as _gpu.py)
             far = np.maximum(dist[:, min(15, dist.shape[1]) - 1].astype(np.float64), 1e-30)
@@ -267,10 +269,10 @@ class _CPURun:
         y = self._loop(y, upd, gains, x, rowptr, col, P, assign, k, Ggeo, geo_w, cntc, pw, pool, ei, ej, late,
                        total, n, m, L, knn10)
         if p.get('polish') and dim == 2:
-            from anchormap._wpolish_cpu import wpolish_cpu
-            y = wpolish_cpu(x, y, self.threads, **p['polish'])
+            from anchormap._wpolish_cpu import rotated, wpolish_cpu
+            axes = rotated(x); y = wpolish_cpu(x, y, self.threads, axes=axes, **p['polish'])
             if p.get('polish_fine', {}).get('passes'):
-                y = wpolish_cpu(x, y, self.threads, **p['polish_fine'])
+                y = wpolish_cpu(x, y, self.threads, axes=axes, **p['polish_fine'])
             self._log('polish')
             if nb is not None:
                 y = rankpolish_cpu(y, nb, self.threads, **p['rank'])
