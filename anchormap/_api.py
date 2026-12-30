@@ -175,10 +175,10 @@ class AnchorMap:
     def fit_transform(self, X, y=None):
         if self.n_components not in (2, 3):
             raise ValueError(f'n_components must be 2 or 3, got {self.n_components!r}')
-        X = _check_array(X)
         dev = self._device()
         pub = self.resolved_params()
         t0 = time.perf_counter()
+        X, centre, scale = _check_array(X, _to_gpu if dev == 'cuda' else lambda a: a)
         p = internal(pub, dev)
         prep, inv, basis = {}, None, {}
         n_features = X.shape[1]
@@ -186,7 +186,6 @@ class AnchorMap:
             import torch
             from anchormap._prep import dedupe, denoise
             with torch.no_grad():
-                X = torch.as_tensor(X, device='cuda')
                 X, inv = dedupe(X)
                 if p['denoise']:
                     X, prep['hubness'], prep['noise_rank'] = denoise(X, p['denoise'], basis=basis)
@@ -206,7 +205,7 @@ class AnchorMap:
                 import torch
                 from anchormap._wpolish import wpolish
                 with torch.no_grad():
-                    Y = wpolish(torch.as_tensor(X, device='cuda'), torch.as_tensor(np.asarray(Y, np.float32), device='cuda'), **p['polish']).cpu().numpy()
+                    Y = wpolish(X, torch.as_tensor(np.asarray(Y, np.float32), device='cuda'), **p['polish']).cpu().numpy()
             if inv is not None:
                 inv = inv.cpu().numpy()
         else:
@@ -216,6 +215,7 @@ class AnchorMap:
         Y = np.asarray(Y, dtype=np.float32)
         # for transform: the distinct rows in the space of the neighbour search, their positions, the map onto that space
         self._ref = make_reference(info.pop('_ref'), basis, Y, p, info['late_exaggeration'], n_features)
+        self._ref.update(centre=centre, scale_in=scale)
         self._cache = {}
         if inv is not None:
             Y = Y[inv]
@@ -258,11 +258,12 @@ class AnchorMap:
             raise NotFittedError('this AnchorMap is not fitted yet: call fit or fit_transform before transform')
         if hasattr(X, 'toarray'):
             raise TypeError('sparse input: convert to a dense array, prepared like the fitted data')
-        X = np.ascontiguousarray(np.asarray(X, dtype=np.float32))
+        X = np.asarray(X)
         if X.ndim != 2:
             raise ValueError(f'X must be 2-D (n_samples, n_features), got shape {X.shape}')
         if X.shape[1] != ref['n_features']:
             raise ValueError(f'X has {X.shape[1]} features, the fitted data had {ref["n_features"]}')
+        X = _to_float32(X, ref.get('centre'), ref.get('scale_in', 1.0))
         if not np.isfinite(X).all():
             raise ValueError('X contains NaN or infinite values')
         from anchormap import _transform as T
@@ -290,14 +291,64 @@ class AnchorMap:
         return state
 
 
-def _check_array(X):
+def _to_gpu(a):
+    import torch
+    return torch.as_tensor(a, device='cuda')
+
+
+def _column_means(X, rows=65536):
+    """Column means of X in float64, summed after a shift by the first row (row blocks: no float64 copy of the input)."""
+    first = np.asarray(X[0], np.float64); s = np.zeros(X.shape[1])
+    for a in range(0, len(X), rows):
+        s += (np.asarray(X[a:a + rows], np.float64) - first).sum(0)
+    return first + s / len(X)
+
+
+def _to_float32(X, centre=None, scale=1.0, rows=65536):
+    """(X - centre) * scale as float32, computed in float64 when there is anything to compute."""
+    if centre is None and scale == 1.0:
+        return np.ascontiguousarray(X, np.float32)
+    out = np.empty(X.shape, np.float32); centre = 0.0 if centre is None else centre
+    with np.errstate(over='ignore', invalid='ignore'):          # the caller checks for values that are not finite
+        for a in range(0, len(X), rows):
+            out[a:a + rows] = (np.asarray(X[a:a + rows], np.float64) - centre) * scale
+    return out
+
+
+def _largest(a):
+    """Largest absolute value of an array or tensor; not finite when one of the values is not."""
+    lo, hi = float(a.min()), float(a.max())
+    return abs(lo) + abs(hi) if not (np.isfinite(lo) and np.isfinite(hi)) else max(abs(lo), abs(hi))
+
+
+RANGE = 1e9              # data whose largest value lies outside [1 / RANGE, RANGE] is rescaled: products of its distances leave float32
+
+
+def _check_array(X, put=lambda a: a):
+    """(X as float32, centre or None, scale): the first is put((X - centre) * scale), put: the copy to the GPU or nothing. Input that
+    float32 does not hold exactly (float64, wide integers) is centred in float64 before the conversion: float32 would round away the
+    differences between values far from zero."""
     if hasattr(X, 'toarray'):
         raise TypeError('sparse input: convert to a dense array (or reduce it, e.g. TruncatedSVD to 100 dimensions)')
-    X = np.asarray(X, dtype=np.float32)
+    X = np.asarray(X)
+    if X.dtype.kind not in 'fiub':
+        X = np.asarray(X, np.float64)           # lists of mixed numbers, objects; raises when a value is not a number
     if X.ndim != 2:
         raise ValueError(f'X must be 2-D (n_samples, n_features), got shape {X.shape}')
     if len(X) < 16:
         raise ValueError(f'AnchorMap needs at least 16 samples, got {len(X)}')
-    if not np.isfinite(X).all():
+    if X.shape[1] == 0:
+        raise ValueError('X has no features')
+    with np.errstate(over='ignore', invalid='ignore'):
+        centre = None if np.can_cast(X.dtype, np.float32) else _column_means(X)
+        out = put(_to_float32(X, centre)); top = _largest(out)
+        if not np.isfinite(top):            # NaN, infinite, or finite in float64 and too large for float32
+            top = _largest(X.astype(np.float64) - (0.0 if centre is None else centre))
+    if not np.isfinite(top):
         raise ValueError('X contains NaN or infinite values')
-    return np.ascontiguousarray(X)
+    scale = 1.0 if top == 0 or 1 / RANGE <= top <= RANGE else 2.0 ** -round(np.log2(top))
+    if scale != 1.0:
+        out = put(_to_float32(X, centre, scale))
+    if bool((out[0] == out[1]).all()) and bool((out == out[0]).all()):
+        raise ValueError('all rows of X are identical')
+    return out, centre, scale
