@@ -130,3 +130,22 @@ def test_fit_runs_the_step_only_on_polished_maps(device, monkeypatch):
     monkeypatch.setattr(module, name, lambda *a, **k: (calls.append(1), step(*a, **k))[1])
     AnchorMap(device=device).fit(X); assert len(calls) == 1
     AnchorMap(device=device, polish=False).fit(X); AnchorMap(device=device, n_components=3).fit(X); assert len(calls) == 1
+
+
+@GPU
+def test_the_engines_take_the_same_steps_for_new_rows(monkeypatch):
+    import torch
+    from anchormap import _rank_sizes as S, _transform as T, _transform_gpu as TG
+    monkeypatch.setattr(S, 'STEPS', 10)
+    r = np.random.default_rng(0); X = r.normal(size=(1500, 5)); Y = (X[:, :2] * 9 + r.normal(size=(1500, 2))).astype(np.float32)
+    nb = np_neighbours(X, 90)[:200]; y0 = Y[:200] + r.normal(size=(200, 2)).astype(np.float32)
+    a = T.rank_np(y0, nb, dict(Y=Y), {}, 2); b = TG.rank_step(*(torch.as_tensor(v, device='cuda') for v in (y0, nb, Y))).cpu().numpy()
+    assert np.abs(a - y0).max() > 0.1 and np.quantile(np.linalg.norm(a - b, axis=1), 0.95) < 0.02 * np.median(np.linalg.norm(a - y0, axis=1))
+
+
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=GPU)])
+def test_new_rows_do_not_depend_on_the_batch(device):
+    r = np.random.default_rng(0); X = r.normal(scale=4, size=(8, 10))[r.integers(0, 8, 2400)] + r.normal(size=(2400, 10)); X = X.astype(np.float32)
+    m = AnchorMap(device=device, n_jobs=2).fit(X[:2000]); whole = m.transform(X[2000:])
+    parts = np.concatenate([m.transform(X[a:a + 25]) for a in range(2000, 2400, 25)])
+    assert (np.abs(whole - parts).max(1) < 1e-4).mean() >= 0.995

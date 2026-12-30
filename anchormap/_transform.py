@@ -22,6 +22,8 @@ A new row
     2-D maps: every row, and, when fit ended with the window polish, the row is then refined as the polish refines a
     fitted point: inside its window of the fitted map, pulled to its nearest data neighbours among the window's
     members, pushed from every member, held near its start.
+    A fit that ended with the rank step (_rankpolish.py) has sharper neighbourhoods than the polish alone; the row then takes
+    the steps of that step too, against the fitted points.
     3-D maps (fit has no polish there, step 3 is its last word): only rows where the map's local scale is below
     DENSE map units, i.e. where the kernel cannot resolve the neighbours; elsewhere step 3's result stands.
 New rows do not act on each other, so the position of a row does not depend on what else is in the batch. A row that
@@ -36,6 +38,8 @@ repulsion and the steps of the refinement); _transform_gpu.py has the PyTorch / 
 import itertools
 
 import numpy as np
+
+from anchormap import _rank_sizes as S
 
 N_ITER = 100           # iterations of the placement
 LR = 0.5               # step on the gradient of a row whose affinities sum to 1
@@ -90,7 +94,8 @@ def make_reference(engine_ref, prep_basis, Y, p, exaggeration, n_features):
                 scale=np.ascontiguousarray(engine_ref['scale'], np.float32), W=W, b=b, k=k,
                 close=int(min(p['local_neighbors'], k)), perplexity=float(p['perplexity']),
                 local_mix=float(p['local_mix']), top=int(p['aff_top'] or 0), exaggeration=float(exaggeration),
-                n_features=int(n_features), polish=dict(p['polish']) if p.get('polish') and Y.shape[1] == 2 else None)
+                n_features=int(n_features), polish=dict(p['polish']) if p.get('polish') and Y.shape[1] == 2 else None,
+                rank=bool(p.get('rank')) and Y.shape[1] == 2)
 
 
 def project(X, ref):
@@ -396,6 +401,32 @@ def refine_np(y, I, D, ref, win, threads=0):
     return y
 
 
+def rank_grid(std):
+    """The rank step starts from positions rounded to this grid, about a thousandth of the map's spread: the steps would otherwise blow up
+    the rounding differences of the earlier stages, which depend on how many rows are placed together."""
+    return 2.0 ** (np.floor(np.log2(max(std, 1e-30))) - 10)
+
+
+def rank_np(y, I, ref, cache, threads=1):
+    """The rank step of fit for new rows at the positions y [m, 2] (the fitted points do not move): its sizes up to 60; every map
+    neighbour is pushed alike. The map neighbours are searched once and ranked again at every step."""
+    from anchormap._native import lib, ptr
+    from scipy.spatial import cKDTree
+    Yr = ref['Y']; n = len(Yr)
+    if n < 64 or len(y) == 0:
+        return y
+    a, _ = S.levels(I.shape[1], n); C = min(n, a.ranks + S.SLACK)
+    if 'tree' not in cache:
+        cache['tree'] = cKDTree(Yr)
+    std = float(Yr.std()); grid = rank_grid(std); y = np.array(np.round(y / grid) * grid, dtype=np.float32, order='C')
+    cand = np.ascontiguousarray(cache['tree'].query(y, k=C, workers=int(threads or 1))[1], np.int32)
+    nb = np.ascontiguousarray(I, np.int32)
+    sizes, lo, hi = (np.array([d[i] for d in a.discs], np.int32) for i in range(3)); coef = np.array([d[3] for d in a.discs], np.float32)
+    lib().an_tf_rank(ptr(y), len(y), ptr(Yr), ptr(nb), nb.shape[1], ptr(cand), C, ptr(sizes), ptr(lo), ptr(hi), ptr(coef), len(sizes), a.ranks,
+                     *a.room, S.STEPS, S.RATE, S.CAP * std, S.ENTROPY, S.PUSH, int(threads or 1))
+    return y
+
+
 def windows(ref, cache):
     """The windows of the fitted map (kept in `cache`): every rotation for a model that was polished, else one."""
     win = cache.get('windows')
@@ -414,6 +445,8 @@ def local_np(y, I, D, ref, cache, threads=0):
         out[s:e] = densest_np(y[s:e], I[s:e], D[s:e], ref, win, None if flat else DENSE)
         if flat and ref.get('polish'):
             out[s:e] = refine_np(out[s:e], I[s:e], D[s:e], ref, win, threads)
+            if ref.get('rank'):
+                out[s:e] = rank_np(out[s:e], I[s:e], ref, cache, threads)
     return out
 
 
