@@ -61,7 +61,8 @@ def assign(x, c, threads):
     return out
 
 
-def _sums(x, lab, k, rows=None):
+def group_sums(x, lab, k, rows=None):
+    """Per-label sums (float64) and counts; rows: of x[rows]."""
     x = _c(x, np.float32); lab = _c(lab, np.int64)
     sm = np.empty((k, x.shape[1]), np.float64); cnt = np.empty(k, np.float64)
     r = _c(rows, np.int64) if rows is not None else None
@@ -71,7 +72,7 @@ def _sums(x, lab, k, rows=None):
 
 def group_means(x, lab, k):
     """Per-label means (float64 sums) and counts."""
-    sm, cnt = _sums(x, lab, k)
+    sm, cnt = group_sums(x, lab, k)
     return sm / np.maximum(cnt, 1.0)[:, None], cnt
 
 
@@ -92,16 +93,19 @@ def emeans(x, k, epochs=3, batch=4096, seed=0, threads=1, rows=None):
 
     def labels(c_):
         ab = assign(base, c_, threads)
-        return ab[r] if r is not None else ab
-    a = labels(c)
+        return (ab[r] if r is not None else ab), ab
+    a, ab = labels(c)
     cntk = np.bincount(a, minlength=k)
     if (cntk == 0).any():
         X = base[r] if r is not None else base
         err = ((X - c[a]) ** 2).sum(1)
         empty = np.flatnonzero(cntk == 0)
         c[empty] = X[np.argsort(-err)[:len(empty)]]
-        a = labels(c); cntk = np.bincount(a, minlength=k)
-    sm, _ = _sums(base, a, k, rows=r)
+        a, ab = labels(c); cntk = np.bincount(a, minlength=k)
+    if r is not None:           # (each distinct row once, times its number of repeats)
+        sm = np.zeros((k, D)); np.add.at(sm, ab, np.bincount(r, minlength=len(base))[:, None] * base.astype(np.float64))
+    else:
+        sm, _ = group_sums(base, a, k)
     return (sm / np.maximum(cntk, 1)[:, None]).astype(np.float32), a, cntk
 
 
@@ -128,20 +132,29 @@ def knn_rerank(X, I, k, threads):
     return out, od
 
 
-def hnsw_search(index, x, k, ef, threads):
+def knn_exact(x, k, threads, tree=False):
+    """The k nearest neighbours of every row of x [n, d] among the others, n > k: indices and distances [n, k], ascending. By comparing all
+    pairs, or with a k-d tree (few features). None when some row has no k others at a finite distance."""
+    x = _c(x, np.float32); n, d = x.shape
+    I = np.empty((n, k), np.int64); D = np.empty((n, k), np.float32)
+    lacking = (lib().an_knn_tree if tree else lib().an_knn_flat)(ptr(x), n, d, int(k), ptr(I), ptr(D), int(threads))
+    return None if lacking else (I, D)
+
+
+def hnsw_search(index, x, k, threads):
     """The k nearest neighbours of every point of a FAISS HNSW index (L2) among the others, by the search FAISS does, with x [n, d] the indexed
-    points: indices and distances [n, k], ascending, and the rows for which the graph did not reach k others (their entries are not set).
-    None when this version of FAISS does not show its graph."""
+    points: indices and distances [n, k], ascending. None when the graph did not lead every point to k others, or when this version of FAISS
+    does not show it."""
     import faiss
+    n, d = x.shape
     try:
         h = index.hnsw
-        links, off = faiss.vector_to_array(h.neighbors), faiss.vector_to_array(h.offsets)
-        entry, top = int(h.entry_point), int(h.max_level); cum = np.array([h.cum_nb_neighbors(l) for l in range(top + 2)], np.int32)
+        links, off = faiss.vector_to_array(h.neighbors), _c(faiss.vector_to_array(h.offsets), np.uint64)
+        entry, top, ef = int(h.entry_point), int(h.max_level), int(h.efSearch); cum = np.array([h.cum_nb_neighbors(l) for l in range(top + 2)], np.int32)
     except Exception:
         return None
-    n, d = x.shape
-    if links.dtype != np.int32 or len(off) != n + 1 or off[-1] != len(links) or not 0 <= entry < n or len(links) and links.max() >= n:
+    if links.dtype != np.int32 or len(off) != n + 1 or int(off[-1]) != len(links) or not 0 <= entry < n or links.max(initial=-1) >= n:
         return None
-    I = np.empty((n, k), np.int64); D = np.empty((n, k), np.float32); off = _c(off, np.uint64)
-    m = lib().an_hnsw_search(ptr(x), n, d, ptr(links), ptr(off), ptr(cum), entry, top, int(ef), int(k), ptr(I), ptr(D), int(threads))
-    return I, D, np.flatnonzero(I[:, 0] < 0) if m else np.empty(0, np.int64)
+    I = np.empty((n, k), np.int64); D = np.empty((n, k), np.float32)
+    lacking = lib().an_hnsw_search(ptr(x), n, d, ptr(links), ptr(off), ptr(cum), entry, top, ef, int(k), ptr(I), ptr(D), int(threads))
+    return None if lacking else (I, D)

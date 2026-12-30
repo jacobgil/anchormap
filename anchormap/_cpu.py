@@ -73,7 +73,7 @@ class _CPURun:
 
     def _fit(self, X):
         p = self.p
-        self._t0 = time.perf_counter()
+        self._t0 = time.perf_counter(); self._memo = {}
         seed = int(p['random_state'])
         rng = np.random.default_rng(seed)
         X = np.asarray(X, dtype=np.float32)
@@ -209,7 +209,8 @@ class _CPURun:
                 dci = (1.0 - gs) * dc + gs * G * (dc.mean() / max(G.mean(), 1e-12))
             elif k_coarse < k:
                 k = k_coarse; c, assign, cnt = centres(x, k); dci = dc = cdist(c, c)
-        cy = smacof(dci, classical_mds(dci, dim), cnt.astype(np.float64), iters=p['smacof_iters'], threads=self.threads)
+        cy = smacof(dci, classical_mds(dci, dim), cnt.astype(np.float64), iters=p['smacof_iters'], threads=self.threads, memo=self._memo)
+        self._memo = {}
         cy = cy / cy.std() * p['init_scale'] / 3
         y0 = cy[assign] + local_offsets(x, c, cy, assign, p['init_neighbours'])
         y = np.ascontiguousarray(y0 / y0[:, 0].std() * 1e-2, dtype=np.float32)
@@ -238,13 +239,14 @@ class _CPURun:
             kmin = min(p['pool_kmin'], kmax)
             kls = [int(round(math.exp(math.log(kmin) + rng.random() * (math.log(kmax) - math.log(kmin)))))
                    for _ in range(p['pool_size'])]
-            xc32 = np.ascontiguousarray(x, np.float32)
+            csum, ccnt = CK.group_sums(x, assign, k)          # a cluster of centres: the sums of its centres
 
             def _entry(j):      # independent clusterings (own seeds), built in threads (native kernels release the GIL)
                 kl = kls[j]
                 cl, _, _ = CK.emeans(c, kl, seed=seed + 100 + j, threads=1, rows=rows_)
-                lab = cdist(c, cl).argmin(1)[assign]
-                mx, cn_ = CK.group_means(xc32, lab, kl)
+                lc = cdist(c, cl).argmin(1); lab = lc[assign]
+                cn_ = np.bincount(lc, weights=ccnt, minlength=kl); mx = np.zeros((kl, csum.shape[1])); np.add.at(mx, lc, csum)
+                mx /= np.maximum(cn_, 1.0)[:, None]
                 cntl = cn_.astype(np.float32)
                 ok = cntl > 0
                 D = cdist(mx[ok], mx[ok])
@@ -279,7 +281,7 @@ class _CPURun:
     def _fit_2d(self, D, mass):
         """How well a 2-D layout can hold the centre distances D (as the GPU engine's _fit_2d)."""
         m = np.asarray(mass, np.float64)
-        L = smacof(D, classical_mds(D, 2), m, iters=self.p['smacof_iters'], threads=self.threads)
+        L = smacof(D, classical_mds(D, 2), m, iters=self.p['smacof_iters'], threads=self.threads, memo=self._memo)
         D = D.astype(np.float64); dm = cdist(L, L).astype(np.float64)
         w = np.outer(m, m); np.fill_diagonal(w, 0); w /= w.sum()
         a = D - (w * D).sum(); b = dm - (w * dm).sum()

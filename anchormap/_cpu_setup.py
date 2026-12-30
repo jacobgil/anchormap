@@ -106,19 +106,16 @@ KD_MAX_DIM = 10      # exact kNN by k-d tree up to this many features
 
 
 def knn(x, k, seed=0, exact_max=60000, M=32, efc=100, efs=None, threads=1):
-    """kNN (excluding self): exact FAISS flat search up to exact_max points, HNSW above."""
-    import faiss
-    faiss.omp_set_num_threads(int(threads))
+    """kNN (excluding self): exact up to exact_max points, HNSW above."""
     x = np.ascontiguousarray(x, dtype=np.float32)
     n, d = x.shape
-    if n <= exact_max and d <= KD_MAX_DIM and n > k + 1:
-        # few features: a k-d tree is exact and several times faster than the flat search (3 features: 10x)
-        from scipy.spatial import cKDTree
-        D, I = cKDTree(x, leafsize=24).query(x, k + 1, workers=int(threads))
-        self_mask = I == np.arange(n)[:, None]
-        keep = ~self_mask
-        keep[~self_mask.any(1), -1] = False
-        return I[keep].reshape(n, k).astype(np.int64), D[keep].reshape(n, k).astype(np.float32)
+    if n <= exact_max and n > k + 1:
+        # few features: a k-d tree is exact and several times faster than comparing all pairs (3 features: 10x)
+        r = CK.knn_exact(x, k, threads, tree=d <= KD_MAX_DIM)
+        if r is not None:
+            return r
+    import faiss
+    faiss.omp_set_num_threads(int(threads))
     if n <= exact_max:
         index = faiss.IndexFlatL2(d)
     else:
@@ -127,9 +124,9 @@ def knn(x, k, seed=0, exact_max=60000, M=32, efc=100, efs=None, threads=1):
         index.hnsw.efSearch = efs or max(2 * k, 128)
     index.add(x)
     if n > exact_max:
-        r = CK.hnsw_search(index, x, k, index.hnsw.efSearch, threads)
-        if r is not None and not len(r[2]):
-            return r[:2]
+        r = CK.hnsw_search(index, x, k, threads)
+        if r is not None:
+            return r
     D, I = index.search(x, k + 1)
     # HNSW can return fewer than k + 1 hits (many duplicates, small efSearch); faiss pads with id -1. Search those
     # rows exactly. Rows HNSW filled are unchanged.
@@ -172,38 +169,45 @@ def classical_mds(d, dim):
     return (vec * np.sqrt(np.maximum(val, 0))).astype(np.float32)
 
 
-def smacof(d, y, weights=None, iters=300, _W=None, threads=1):
+def smacof(d, y, weights=None, iters=300, _W=None, threads=1, memo=None):
     """Stress majorisation (as anchor.core.smacof), Guttman transform native. Pair weights = products of the
-    point weights, normalised to mean 1 over all pairs (_W: weights already normalised on a larger set)."""
+    point weights, normalised to mean 1 over all pairs (_W: weights already normalised on a larger set). memo: a dict that keeps
+    the matrices of the weights for further calls with the same ones."""
     start = y
     d = np.ascontiguousarray(d, dtype=np.float64); y = np.ascontiguousarray(y, dtype=np.float64)
-    if _W is not None:
-        W = np.ascontiguousarray(_W)
-    else:
-        W = np.ones_like(d) if weights is None else np.outer(weights, weights).astype(np.float64)
-        W = W / W.mean(); np.fill_diagonal(W, 0)
     floor = 1e-6 * float(d.mean())
-    live = W.sum(1) > 0
-    if not live.all() and live.sum() > 2:
-        # zero-weight points (empty centres) do not interact: solve on the others, the empty ones end at 0 (as the
-        # GPU engine; a pseudo-inverse of the full matrix costs ~0.4 s at 1024 centres)
-        idx = np.flatnonzero(live)
-        out = np.zeros_like(y)
-        out[idx] = smacof(d[np.ix_(idx, idx)], y[idx], np.asarray(weights, np.float64)[idx], iters, _W=W[np.ix_(idx, idx)], threads=threads)
-        return out.astype(np.float32) if np.isfinite(out).all() else start
-    V = -W.copy(); np.fill_diagonal(V, W.sum(1))
-    J = np.full_like(V, 1.0 / len(V))
-    Vp = None
-    if live.all():
-        # inverse of the SPD V + J from its Cholesky factor (~2x faster than LU)
-        from scipy.linalg import lapack
-        L_, inf_ = lapack.dpotrf(V + J, lower=1)
-        if inf_ == 0:
-            Vi_, inf_ = lapack.dpotri(L_, lower=1)
+    key = np.asarray(weights).tobytes() if memo is not None and weights is not None and _W is None else None
+    if key is not None and key in memo:
+        W, Vp = memo[key]
+    else:
+        if _W is not None:
+            W = np.ascontiguousarray(_W)
+        else:
+            W = np.ones_like(d) if weights is None else np.outer(weights, weights).astype(np.float64)
+            W = W / W.mean(); np.fill_diagonal(W, 0)
+        live = W.sum(1) > 0
+        if not live.all() and live.sum() > 2:
+            # zero-weight points (empty centres) do not interact: solve on the others, the empty ones end at 0 (as the
+            # GPU engine; a pseudo-inverse of the full matrix costs ~0.4 s at 1024 centres)
+            idx = np.flatnonzero(live)
+            out = np.zeros_like(y)
+            out[idx] = smacof(d[np.ix_(idx, idx)], y[idx], np.asarray(weights, np.float64)[idx], iters, _W=W[np.ix_(idx, idx)], threads=threads)
+            return out.astype(np.float32) if np.isfinite(out).all() else start
+        V = -W.copy(); np.fill_diagonal(V, W.sum(1))
+        J = np.full_like(V, 1.0 / len(V))
+        Vp = None
+        if live.all():
+            # inverse of the SPD V + J from its Cholesky factor (~2x faster than LU)
+            from scipy.linalg import lapack
+            L_, inf_ = lapack.dpotrf(V + J, lower=1)
             if inf_ == 0:
-                Vp = np.tril(Vi_) + np.tril(Vi_, -1).T - J
-    if Vp is None:
-        Vp = (np.linalg.inv(V + J) if live.all() else np.linalg.pinv(V + J)) - J
+                Vi_, inf_ = lapack.dpotri(L_, lower=1)
+                if inf_ == 0:
+                    Vp = np.tril(Vi_) + np.tril(Vi_, -1).T - J
+        if Vp is None:
+            Vp = (np.linalg.inv(V + J) if live.all() else np.linalg.pinv(V + J)) - J
+        if key is not None:
+            memo[key] = W, Vp
     y = CK.smacof_loop(W, d, y, Vp, floor, iters, threads)     # = iters x (Guttman; y = Vp @ by)
     y = y.astype(np.float32)
     return y if np.isfinite(y).all() else start

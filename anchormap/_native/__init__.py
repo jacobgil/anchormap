@@ -120,6 +120,7 @@ def lib():
         L.an_group_sums.argtypes = [P, i64, i32, P, P, i32, P, P]
         L.an_cross_edges.restype = i64; L.an_cross_edges.argtypes = [i64, P, P, P, P, i32, P, P, P, P, i32]
         L.an_knn_rerank.argtypes = [P, i64, i32, P, i32, i32, P, P, i32]
+        for f in (L.an_knn_flat, L.an_knn_tree): f.restype = i64; f.argtypes = [P, i64, i32, i32, P, P, i32]
         L.an_hnsw_search.restype = i64; L.an_hnsw_search.argtypes = [P, i64, i32, P, P, P, i32, i32, i32, i32, P, P, i32]
         L.an_wpolish.argtypes = [P, i64, i32, P, i32, i32, i32, i32, P, f32, f32, f32, i32, i32, f32]
         L.an_rankpolish.argtypes = [P, i64, P, i32, P, P, P, P] + [i32] * 11 + [f32] * 6 + [i32]
