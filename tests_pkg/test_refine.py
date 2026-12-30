@@ -119,20 +119,22 @@ def test_gpu_step_far_rule():
     radii, unchanged when switched off."""
     import torch
     from anchormap import _gpu_lmc as LK
+    from anchormap._gpu_loop import _step
     n = 4096; dev = 'cuda'; z = lambda: torch.zeros(n, 2, device=dev)
     y = torch.randn(n, 2, device=dev); y[0] = 60.0; y -= y.mean(0); rinv = float(n / (y * y).sum())
     own = torch.randn(n, 2, device=dev); gc = torch.randn(4, 2, device=dev) * 50; cnt = torch.full((4,), 50.0, device=dev)
     a = torch.randint(0, 4, (n,), device=dev, dtype=torch.int32); Z = torch.ones(1, device=dev); out = torch.zeros(4, n, device=dev)
     lab = torch.randint(0, 3, (n,), device=dev, dtype=torch.int32); tab = torch.randn(3, 2, device=dev)
+    row = lambda far: torch.tensor([1, 1, .8, .01, 0, 0, 0, 0, far, 0, 0, 0, 0, 0, 0, 0], device=dev)
     for far in (0.0, rinv):
         q = (y * y).sum(1).mul(far).sqrt(); w = ((4 - q) / 1.5).clamp(0, 1)[:, None]; s = 0.8 * w
         g = (1 - s) * own + s * gc[a.long()] / 50 + w * tab[lab.long()]
         got = []
-        for graph in (True, False):
-            u = z()
-            if graph: LK.step_d(y.clone(), u, torch.ones(n, 2, device=dev), z(), out, Z, own, gc, cnt, a, torch.tensor([1, 1, .8, .01, 0, 1, 0, far], device=dev), lab, tab)
-            else: LK.step(y.clone(), u, torch.ones(n, 2, device=dev), z(), out, Z, own, gc, cnt, a, None, 1.0, 1.0, .8, .01, 0.0, cl=(lab, tab), far=far)
+        for fused in (True, False):
+            u = z(); yy = y.clone()
+            if fused: _step[(n // 256,)](yy, u, torch.ones(n, 2, device=dev), z(), out, Z, Z, Z, own, gc, cnt, a, row(far), lab, tab, torch.zeros(4, device=dev, dtype=torch.float64), n, 4, 0.0, 0, GRID=False, NEAR=False, GLOBAL=True, CLUSTER=True, BLOCK=256, num_warps=2)
+            else: LK.step(yy, u, torch.ones(n, 2, device=dev), z(), out, Z, own, gc, cnt, a, None, 1.0, 1.0, .8, .01, 0.0, cl=(lab, tab), far=far)
             got.append(u)
-        assert torch.equal(*got) or torch.allclose(*got, atol=1e-6)
+        assert torch.allclose(*got, atol=1e-6)
         gain = torch.where(g == 0, 0.8, 1.2)
         assert torch.allclose(got[0], -0.01 * gain * g, atol=1e-5)

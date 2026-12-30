@@ -6,7 +6,7 @@ import warnings
 
 import numpy as np
 
-from anchormap._params import PRESETS, PUBLIC_DEFAULTS, internal, fit_to_n
+from anchormap._params import PRESETS, PUBLIC_DEFAULTS, internal, fit_to_n, adapt_to_n
 
 _GLOBAL_KEYS = ('global_weight', 'global_fade', 'global_target', 'cluster_weight', 'rigid', 'heads', 'snap_threshold')
 
@@ -197,15 +197,12 @@ class AnchorMap:
                 X, prep['hubness'], prep['noise_rank'] = denoise_np(X, p['denoise'], basis=basis)
         p = fit_to_n(p, len(X))
         p['dim'] = int(self.n_components)
+        if dev == 'cuda' and p['dim'] == 2 and p['global_weight'] > 0:
+            p = adapt_to_n(p, len(X), [k for k in ('perplexity', 'n_neighbors', 'local_mix') if getattr(self, k) is not None])
         log = (lambda s: print(s, file=sys.stderr, flush=True)) if self.verbose else None
         if dev == 'cuda':
             from anchormap._gpu import fit_gpu
             Y, info = fit_gpu(X, p, threads=self.n_jobs, log=log)
-            if p.get('polish') and p['dim'] == 2:
-                import torch
-                from anchormap._wpolish import wpolish
-                with torch.no_grad():
-                    Y = wpolish(X, torch.as_tensor(np.asarray(Y, np.float32), device='cuda'), **p['polish']).cpu().numpy()
             if inv is not None:
                 inv = inv.cpu().numpy()
         else:

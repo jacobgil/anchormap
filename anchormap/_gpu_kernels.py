@@ -230,37 +230,74 @@ def pair_sums(y, rows, cols, alpha):
 if HAVE_TRITON:
     @fast
     @triton.jit
-    def _rerank_kernel(x, cand, out, row0, D, KC, stride, BK: tl.constexpr, BD: tl.constexpr):
-        # one query row per program: exact fp32 sum of squared differences to its KC candidate rows
-        i = tl.program_id(0)
-        ks = tl.arange(0, BK); km = ks < KC
+    def _rerank_kernel(x, cand, out, row0, KC, D: tl.constexpr, BK: tl.constexpr, BD: tl.constexpr):
+        # exact fp32 squared distances of query row0 + i to its KC candidates, BK of them per program; D is a multiple of BD, so
+        # the columns need no masks
+        i = tl.program_id(0).to(tl.int64); b = tl.program_id(1)
+        ks = b * BK + tl.arange(0, BK); km = ks < KC
         c = tl.load(cand + i * KC + ks, mask=km, other=0).to(tl.int64)
-        q = (row0 + i).to(tl.int64)
-        acc = tl.zeros([BK], dtype=tl.float32)
-        for d0 in range(0, D, BD):
-            ds = d0 + tl.arange(0, BD); dm = ds < D
-            xi = tl.load(x + q * stride + ds, mask=dm, other=0.0)
-            xj = tl.load(x + c[:, None] * stride + ds[None, :], mask=km[:, None] & dm[None, :], other=0.0)
-            df = xj - xi[None, :]
-            acc += tl.sum(df * df, 1)
-        tl.store(out + i * KC + ks, acc, mask=km)
+        q = row0 + i
+        acc = tl.zeros([BK, BD], dtype=tl.float32)
+        for t in tl.static_range(D // BD):
+            ds = t * BD + tl.arange(0, BD)
+            df = tl.load(x + c[:, None] * D + ds[None, :]) - tl.load(x + q * D + ds)[None, :]
+            acc += df * df
+        tl.store(out + i * KC + ks, tl.sum(acc, 1), mask=km)
+
+    @fast
+    @triton.jit
+    def _block_max_kernel(g, out, m, n, NB, BLK: tl.constexpr, NQ: tl.constexpr):
+        # maxima of blocks of BLK consecutive entries of row i, NQ blocks per program (fp16)
+        i = tl.program_id(0).to(tl.int64); q = tl.program_id(1)
+        b = q * NQ + tl.arange(0, NQ)
+        c = b[:, None] * BLK + tl.arange(0, BLK)[None, :]
+        v = tl.load(g + i * n + c, mask=c < n, other=-65504.0)
+        tl.store(out + i * NB + b, tl.max(v, axis=1), mask=b < NB)
+
+    @fast
+    @triton.jit
+    def _block_take_kernel(g, tb, out, n, KC, BLK: tl.constexpr, NQ: tl.constexpr):
+        # the entries of the KC blocks tb of row i, block after block
+        i = tl.program_id(0).to(tl.int64); q = tl.program_id(1)
+        t = q * NQ + tl.arange(0, NQ); mt = t < KC
+        b = tl.load(tb + i * KC + t, mask=mt, other=0)
+        c = b[:, None] * BLK + tl.arange(0, BLK)[None, :]
+        v = tl.load(g + i * n + c, mask=mt[:, None] & (c < n), other=float('-inf'))
+        tl.store(out + (i * KC + t)[:, None] * BLK + tl.arange(0, BLK)[None, :], v, mask=mt[:, None])
 
 
 def rerank(x, cand, row0):
-    """Exact squared distances [m, kc] from rows row0..row0+m of x (fp32, contiguous) to their candidate rows."""
+    """Exact squared distances [m, kc] from rows row0..row0+m of x (fp32, contiguous, a multiple of 16 columns) to their
+    candidate rows."""
     m, kc = cand.shape
     out = torch.empty(m, kc, device=x.device)
-    BK = max(16, triton.next_power_of_2(kc))
-    _rerank_kernel[(m,)](x, cand.contiguous(), out, row0, x.shape[1], kc, x.stride(0), BK=BK,
-                         BD=32 if BK >= 256 else 64, num_warps=4)
+    _rerank_kernel[(m, (kc + 15) // 16)](x, cand.contiguous(), out, int(row0), int(kc), D=x.shape[1], BK=16, BD=16, num_warps=1)
     return out
+
+
+def topk_rows(g, k, block=16):
+    """Indices of the k largest entries of every row of the fp16 matrix g: the same set as g.topk(k) (up to ties), in two smaller
+    selections. The k largest entries of a row lie in the k blocks of consecutive columns with the largest block maxima, so
+    only the entries of those blocks are ranked."""
+    m, n = g.shape
+    nb = -(-n // block)
+    if nb <= 2 * k:
+        return g.topk(k).indices
+    NQ = 16
+    top = torch.empty(m, nb, dtype=g.dtype, device=g.device)
+    _block_max_kernel[(m, (nb + NQ - 1) // NQ)](g, top, int(m), int(n), int(nb), BLK=block, NQ=NQ, num_warps=1)
+    tb = top.topk(k, sorted=False).indices.int().contiguous()
+    v = torch.empty(m, k * block, dtype=g.dtype, device=g.device)
+    _block_take_kernel[(m, (k + NQ - 1) // NQ)](g, tb, v, int(n), int(k), BLK=block, NQ=NQ, num_warps=1)
+    j = v.topk(k, sorted=False).indices
+    return tb.gather(1, torch.div(j, block, rounding_mode='floor')).long() * block + j % block
 
 
 if HAVE_TRITON:
     @fast
     @triton.jit
-    def _smacof_by_kernel(y, wd, out, n, floor, BJ: tl.constexpr):
-        # (B y)_i = sum_{j != i} wd_ij (y_i - y_j) / max(|y_i - y_j|, floor)   (fp32, one row per program)
+    def _smacof_kernel(y, wd, out, n, floor, BJ: tl.constexpr):
+        # out_i = sum_j wd_ij (y_i - y_j) / max(|y_i - y_j|, floor)
         i = tl.program_id(0)
         yi0 = tl.load(y + 2 * i); yi1 = tl.load(y + 2 * i + 1)
         a0 = tl.zeros([BJ], dtype=tl.float32); a1 = tl.zeros([BJ], dtype=tl.float32)
@@ -268,35 +305,25 @@ if HAVE_TRITON:
             js = j0 + tl.arange(0, BJ); m = js < n
             dx = yi0 - tl.load(y + 2 * js, mask=m, other=0.0)
             dz = yi1 - tl.load(y + 2 * js + 1, mask=m, other=0.0)
-            r = tl.maximum(tl.sqrt(dx * dx + dz * dz), floor)
-            w = tl.load(wd + i.to(tl.int64) * n + js, mask=m, other=0.0)
-            b = tl.where(m & (js != i), w / r, 0.0)
+            b = tl.load(wd + i.to(tl.int64) * n + js, mask=m, other=0.0) / tl.maximum(tl.sqrt(dx * dx + dz * dz), floor)
             a0 += b * dx; a1 += b * dz
         tl.store(out + 2 * i, tl.sum(a0, 0)); tl.store(out + 2 * i + 1, tl.sum(a1, 0))
 
-    @fast
-    @triton.jit
-    def _matvec2_kernel(A, z, out, n, BJ: tl.constexpr):
-        i = tl.program_id(0)
-        a0 = tl.zeros([BJ], dtype=tl.float32); a1 = tl.zeros([BJ], dtype=tl.float32)
-        for j0 in range(0, n, BJ):
-            js = j0 + tl.arange(0, BJ); m = js < n
-            a = tl.load(A + i.to(tl.int64) * n + js, mask=m, other=0.0)
-            a0 += a * tl.load(z + 2 * js, mask=m, other=0.0); a1 += a * tl.load(z + 2 * js + 1, mask=m, other=0.0)
-        tl.store(out + 2 * i, tl.sum(a0, 0)); tl.store(out + 2 * i + 1, tl.sum(a1, 0))
 
+def smacof_2d(d, y, mass, iters):
+    """SMACOF iterations (Guttman transforms) for a 2-D layout y of the distances d with pair weights m_i m_j, in float32.
 
-def smacof_loop_gpu(wd, Vp, y, floor, iters):
-    """SMACOF (Guttman transform) iterations y <- Vp (B(y) y) for 2-D y, wd = W * d (zero diagonal). Runs in float32
-    (fp64 is slow on consumer GPUs; the start layout is the same) and returns float64 positions."""
-    n = y.shape[0]
+    The Laplacian of these weights is V = M diag(m) - m m^T (M = sum of m), and y_i = b_i / (M m_i) solves V y = b for every b
+    that sums to 0. The Guttman step therefore needs no inverse of V: y_i <- (1 / M) sum_j m_j d_ij (y_i - y_j) / |y_i - y_j|.
+    The result is centred; points without mass go to 0."""
+    m = mass.float(); n = len(y); M = float(m.sum()); floor = 1e-6 * float(d.mean())
+    wd = (d.float() * (m / M)[None, :]).contiguous(); wd.fill_diagonal_(0)
     y = y.float().contiguous().clone(); z = torch.empty_like(y)
-    wd = wd.float().contiguous(); Vp = Vp.float().contiguous()
-    BJ = 256
     for _ in range(iters):
-        _smacof_by_kernel[(n,)](y, wd, z, n, float(floor), BJ=BJ, num_warps=2)
-        _matvec2_kernel[(n,)](Vp, z, y, n, BJ=BJ, num_warps=2)
-    return y.double()
+        _smacof_kernel[(n,)](y, wd, z, n, floor, BJ=256, num_warps=1)
+        y, z = z, y
+    live = (m > 0).float()[:, None]
+    return (y - (y * live).sum(0, keepdim=True) / live.sum()) * live
 
 
 # Coarse ladder (powers of two and 3 x powers of two): fewer distinct grid sizes over a run, so fewer cuFFT plans
@@ -975,114 +1002,74 @@ class ExactRepulsion3D:
         return Z, out
 
 
-# ---- graph-capturable variants (the CUDA-graph main loop): plan scalars read from a device tensor, so a CUDA graph
-# captured once per grid size stays valid when the box moves. prm = [lo0, lo1, inv_h, k00, k01, k02, k11, k12, k22].
+# ---- pieces of the fused 2-D iteration (_gpu_loop.py) ----
 if HAVE_TRITON:
     @fast
     @triton.jit
-    def _spread3p_kernel(y, grid, n, prm, G, N, BLOCK: tl.constexpr):
-        pid = tl.program_id(0)
-        i = pid * BLOCK + tl.arange(0, BLOCK)
-        m = i < n
-        lo0 = tl.load(prm); lo1 = tl.load(prm + 1); inv_h = tl.load(prm + 2)
-        y0 = tl.load(y + 2 * i, mask=m, other=0.0)
-        y1 = tl.load(y + 2 * i + 1, mask=m, other=0.0)
-        g0 = (y0 - lo0) * inv_h
-        g1 = (y1 - lo1) * inv_h
-        c0 = tl.minimum(tl.maximum(tl.floor(g0 + 0.5), 1.0), G - 2.0)
-        c1 = tl.minimum(tl.maximum(tl.floor(g1 + 0.5), 1.0), G - 2.0)
-        t0 = g0 - c0; t1 = g1 - c1
-        base = (c0.to(tl.int32) - 1) * N + (c1.to(tl.int32) - 1)
-        NN = N * N
-        for aa in tl.static_range(3):
-            wx = _lag3_w(t0, aa)
-            for cc in tl.static_range(3):
-                wt = wx * _lag3_w(t1, cc)
-                k = base + aa * N + cc
-                tl.atomic_add(grid + k, wt, mask=m)
-                tl.atomic_add(grid + NN + k, wt * y0, mask=m)
-                tl.atomic_add(grid + 2 * NN + k, wt * y1, mask=m)
-
-    @fast
-    @triton.jit
-    def _interp3pz_kernel(y, phi, out, Zp, n, prm, G, N, BLOCK: tl.constexpr):
-        # phi [3, N, N] = (w2 rho, w2 rho y0, w2 rho y1) -> out[1:4] (sum k^2, sum k^2 y_j0, sum k^2 y_j1); Zp += -sum of
-        # the self terms (Z itself comes from Parseval's identity, see RepulsionDev)
-        pid = tl.program_id(0)
-        i = pid * BLOCK + tl.arange(0, BLOCK)
-        m = i < n
-        lo0 = tl.load(prm); lo1 = tl.load(prm + 1); inv_h = tl.load(prm + 2)
-        k00 = tl.load(prm + 3); k01 = tl.load(prm + 4); k02 = tl.load(prm + 5)
-        k11 = tl.load(prm + 6); k12 = tl.load(prm + 7); k22 = tl.load(prm + 8)
-        y0 = tl.load(y + 2 * i, mask=m, other=0.0)
-        y1 = tl.load(y + 2 * i + 1, mask=m, other=0.0)
-        g0 = (y0 - lo0) * inv_h
-        g1 = (y1 - lo1) * inv_h
-        c0 = tl.minimum(tl.maximum(tl.floor(g0 + 0.5), 1.0), G - 2.0)
-        c1 = tl.minimum(tl.maximum(tl.floor(g1 + 0.5), 1.0), G - 2.0)
-        t0 = g0 - c0; t1 = g1 - c1
-        base = (c0.to(tl.int32) - 1) * N + (c1.to(tl.int32) - 1)
-        NN = N * N
-        wx0 = _lag3_w(t0, 0); wx1 = _lag3_w(t0, 1); wx2 = _lag3_w(t0, 2)
-        wy0 = _lag3_w(t1, 0); wy1 = _lag3_w(t1, 1); wy2 = _lag3_w(t1, 2)
-        a1 = tl.zeros([BLOCK], dtype=tl.float32); a2 = tl.zeros([BLOCK], dtype=tl.float32)
-        a3 = tl.zeros([BLOCK], dtype=tl.float32)
-        for aa in tl.static_range(3):
-            wx = wx0 if aa == 0 else (wx1 if aa == 1 else wx2)
-            for cc in tl.static_range(3):
-                wt = wx * (wy0 if cc == 0 else (wy1 if cc == 1 else wy2))
-                k = base + aa * N + cc
-                a1 += wt * tl.load(phi + k, mask=m, other=0.0)
-                a2 += wt * tl.load(phi + NN + k, mask=m, other=0.0)
-                a3 += wt * tl.load(phi + 2 * NN + k, mask=m, other=0.0)
-        tl.store(out + n + i, a1, mask=m)
-        tl.store(out + 2 * n + i, a2, mask=m)
-        tl.store(out + 3 * n + i, a3, mask=m)
-        sx0 = wx0 * wx0 + wx1 * wx1 + wx2 * wx2; sx1 = 2.0 * (wx0 * wx1 + wx1 * wx2); sx2 = 2.0 * wx0 * wx2
-        sy0 = wy0 * wy0 + wy1 * wy1 + wy2 * wy2; sy1 = 2.0 * (wy0 * wy1 + wy1 * wy2); sy2 = 2.0 * wy0 * wy2
-        s = (sx0 * sy0 * k00 + (sx0 * sy1 + sx1 * sy0) * k01 + (sx0 * sy2 + sx2 * sy0) * k02 + sx1 * sy1 * k11
-             + (sx1 * sy2 + sx2 * sy1) * k12 + sx2 * sy2 * k22)
-        tl.atomic_add(Zp, -tl.sum(tl.where(m, s, 0.0), 0))
-
-    @fast
-    @triton.jit
-    def _exact4_kernel(y, out, Zp, n, BI: tl.constexpr, BJ: tl.constexpr):
-        # exact Cauchy sums in the FFT path's layout: out [4, n] = (sum k, sum k^2, sum k^2 y_j0, sum k^2 y_j1), Z += sum k
+    def _exact4_kernel(yp, out, Zp, n, np_, BI: tl.constexpr, BJ: tl.constexpr):
+        # exact Cauchy sums over all pairs: out [4, n] = (sum k, sum k^2, sum k^2 y_j0, sum k^2 y_j1), Z += sum k. yp [np_, 2]: y
+        # padded to a multiple of BJ with points at 1e15 (k = 0 there: no masks); k = rsqrt(1 + r^2)^2. The self pair (k = 1) stays in
+        # the sums of k^2, where it cancels in y_i sum k^2 - sum k^2 y_j, and is taken out of sum k.
         pid = tl.program_id(0)
         i = pid * BI + tl.arange(0, BI)
         mi = i < n
-        yi0 = tl.load(y + 2 * i, mask=mi, other=0.0)
-        yi1 = tl.load(y + 2 * i + 1, mask=mi, other=0.0)
-        z = tl.zeros([BI], dtype=tl.float32); w2 = tl.zeros([BI], dtype=tl.float32)
-        b0 = tl.zeros([BI], dtype=tl.float32); b1 = tl.zeros([BI], dtype=tl.float32)
-        for s in range(0, n, BJ):
+        yi0 = tl.load(yp + 2 * i); yi1 = tl.load(yp + 2 * i + 1)
+        z = tl.zeros([BI, BJ], dtype=tl.float32); w2 = tl.zeros([BI, BJ], dtype=tl.float32)
+        b0 = tl.zeros([BI, BJ], dtype=tl.float32); b1 = tl.zeros([BI, BJ], dtype=tl.float32)
+        for s in range(0, np_, BJ):
             j = s + tl.arange(0, BJ)
-            mj = j < n
-            yj0 = tl.load(y + 2 * j, mask=mj, other=0.0)
-            yj1 = tl.load(y + 2 * j + 1, mask=mj, other=0.0)
-            d0 = yi0[:, None] - yj0[None, :]
-            d1 = yi1[:, None] - yj1[None, :]
-            k = 1.0 / (1.0 + d0 * d0 + d1 * d1)
-            k = tl.where(mj[None, :] & (i[:, None] != j[None, :]), k, 0.0)
+            yj0 = tl.load(yp + 2 * j)[None, :]; yj1 = tl.load(yp + 2 * j + 1)[None, :]
+            d0 = yi0[:, None] - yj0; d1 = yi1[:, None] - yj1
+            r = tl.rsqrt(d0 * d0 + (d1 * d1 + 1.0))
+            k = r * r
             k2 = k * k
-            z += tl.sum(k, 1); w2 += tl.sum(k2, 1)
-            b0 += tl.sum(k2 * yj0[None, :], 1); b1 += tl.sum(k2 * yj1[None, :], 1)
-        tl.store(out + i, z, mask=mi)
-        tl.store(out + n + i, w2, mask=mi)
-        tl.store(out + 2 * n + i, b0, mask=mi)
-        tl.store(out + 3 * n + i, b1, mask=mi)
-        tl.atomic_add(Zp, tl.sum(tl.where(mi, z, 0.0), 0))
+            z += k; w2 += k2
+            b0 += k2 * d0; b1 += k2 * d1
+        zs = tl.sum(z, 1) - 1.0; ws = tl.sum(w2, 1)
+        tl.store(out + i, zs, mask=mi)
+        tl.store(out + n + i, ws, mask=mi)
+        tl.store(out + 2 * n + i, yi0 * ws - tl.sum(b0, 1), mask=mi)
+        tl.store(out + 3 * n + i, yi1 * ws - tl.sum(b1, 1), mask=mi)
+        tl.atomic_add(Zp, tl.sum(tl.where(mi, zs, 0.0), 0))
+
+    @fast
+    @triton.jit
+    def _edge_share_kernel(rowptr, col, p, y, out, inv_r2, BLOCK: tl.constexpr):
+        i = tl.program_id(0)
+        start = tl.load(rowptr + i)
+        end = tl.load(rowptr + i + 1)
+        yi0 = tl.load(y + 2 * i)
+        yi1 = tl.load(y + 2 * i + 1)
+        a = tl.zeros([BLOCK], dtype=tl.float32)
+        b = tl.zeros([BLOCK], dtype=tl.float32)
+        for s in range(start, end, BLOCK):
+            offs = s + tl.arange(0, BLOCK)
+            m = offs < end
+            j = tl.load(col + offs, mask=m, other=0)
+            pj = tl.load(p + offs, mask=m, other=0.0)
+            d0 = yi0 - tl.load(y + 2 * j, mask=m, other=0.0)
+            d1 = yi1 - tl.load(y + 2 * j + 1, mask=m, other=0.0)
+            a += pj / (1.0 + (d0 * d0 + d1 * d1) * inv_r2)
+            b += pj
+        tl.store(out + i, tl.sum(a, 0) / tl.maximum(tl.sum(b, 0), 1e-30))
+
+
+def edge_share(rowptr, col, p, y, r2):
+    """Per point of a 2-D map, the share of its edge weight p that lies within the map radius r: sum_j p_ij / (1 + d_ij^2 / r^2) / sum_j p_ij."""
+    out = torch.empty(y.shape[0], device=y.device)
+    _edge_share_kernel[(y.shape[0],)](rowptr, col, p, y, out, 1.0 / float(r2), BLOCK=64)
+    return out
 
 
 class RepulsionDev:
-    """FFTRepulsionQuad with its plan on the device (CUDA-graph friendly). plan(lo0, lo1, extent) on the host picks the
-    grid size N (grow-only, as FFTRepulsionQuad) and writes the box and kernel spectra into static per-N buffers;
-    __call__(y) -> (Z [1], out [4, n]) uses only those buffers (out[0] is not filled: the step does not read it).
-    exact=True: all pairs (no plan)."""
+    """The plan of FFTRepulsionQuad on the device, for the fused iteration: plan(lo0, lo1, extent) on the host picks the grid size N
+    (grow-only, as FFTRepulsionQuad) and writes the box and the kernel spectra into static per-N buffers, prm[N] = [lo0, lo1,
+    inv_h, k00, k01, k02, k11, k12, k22] and spec[N], so a CUDA graph captured once per grid size stays valid when the box moves.
+    exact=True: all pairs (no plan), in tiles of BI x BJ."""
+    BI, BJ = 2, 128
 
-    def __init__(self, quad, n, dev, exact=False):
-        self.q, self.n, self.dev, self.exact = quad, n, dev, exact
-        self.wcol = {}
+    def __init__(self, quad, dev, exact=False):
+        self.q, self.dev, self.exact = quad, dev, exact
         self.prm, self.spec, self.h = {}, {}, {}
         self.N = None; self.split = None
 
@@ -1110,29 +1097,3 @@ class RepulsionDev:
         from the positions on every call). Nothing to do on a grid that resolves the map."""
         if self.split is not None:
             self.q.near(y, *self.split, out, Z)
-
-    def __call__(self, y):
-        n = self.n
-        BLOCK = 256; nb = (n + BLOCK - 1) // BLOCK
-        Z = torch.zeros(1, device=self.dev)
-        out = torch.empty(4, n, device=self.dev)
-        if self.exact:
-            BI = 4          # tuned on an RTX 5070 Ti: 4 x 256 tiles, one warp (3-8x faster than 64 x 128 for n >= 1000)
-            _exact4_kernel[((n + BI - 1) // BI,)](y, out, Z, n, BI=BI, BJ=256, num_warps=1)
-            return Z, out
-        N = self.N; G = N // 2 - 2
-        f1, f2 = self.spec[N]; prm = self.prm[N]
-        grid = torch.zeros(3, N * N, device=self.dev)
-        _spread3p_kernel[(nb,)](y, grid, n, prm, float(G), N, BLOCK=BLOCK)
-        F = torch.fft.rfft2(grid.view(3, N, N))
-        # Z without channel 0's inverse FFT: sum_i interp(phi0)_i = <grid0, phi0> = sum_k |F0|^2 K1 / N^2
-        # (spreading and interpolation use the same weights); rfft half-spectrum columns 1..N/2-1 count twice
-        if N not in self.wcol:
-            wc = torch.full((N // 2 + 1,), 2.0, dtype=torch.float64, device=self.dev); wc[0] = 1.0; wc[-1] = 1.0
-            self.wcol[N] = wc
-        zr = ((F[0].real.double() ** 2 + F[0].imag.double() ** 2) * f1.real.double() * self.wcol[N]).sum() / (N * N)
-        T = torch.mul(F, f2)
-        phi = torch.fft.irfft2(T, s=(N, N))
-        _interp3pz_kernel[(nb,)](y, phi, out, Z, n, prm, float(G), N, BLOCK=BLOCK)
-        Z = Z + zr.float()
-        return Z, out

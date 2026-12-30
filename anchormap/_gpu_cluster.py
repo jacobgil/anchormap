@@ -5,6 +5,8 @@ s_ab^(1/2) = |g_a - g_b|^(1/2) (A) and the data's sqrt distances between the clu
 non-empty clusters, and the gradient of 1 - r with respect to each map mean, spread over the cluster's points
 (divided by its size). Same formulas as the torch reference (`reference` below, tests_pkg).
 """
+import math
+
 import torch
 
 from anchormap._gpu_launch import fast
@@ -137,3 +139,44 @@ def reference(y, lab, kl, cntl, okidx, iu, dh, coef):
     gg = torch.zeros_like(g2).index_add_(0, iu[0], cf).index_add_(0, iu[1], -cf)
     gk = torch.zeros(kl, y.shape[1], device=y.device); gk[okidx] = gg
     return coef * (gk / cntl.clamp_min(1)[:, None])[lab]
+
+
+class Clusterings:
+    """e-means-style clusterings of the micro-centres c with k log-uniform in [pool_kmin, pool_kmax], stacked for the fused loop
+    (the clusterings of _gpu._pool): batched weighted Lloyd k-means on the micro-centres (weights = their point counts) without
+    host synchronisation; every point takes its micro-centre's cluster.
+
+    J clusterings of at most K clusters: kl [J] clusters, lab [J, n], perm [J, n] the points in cluster order, starts and cnt
+    [J, K], target [J, K, K] the centred sqrt distances between the cluster means (0 for empty clusters), pairs and norm [J]."""
+
+    def __init__(self, x, c, assign, p, seed):
+        dev = x.device; n = len(assign); k, D = c.shape
+        gen = torch.Generator(device='cpu').manual_seed(seed + 90)
+        kmin = p['pool_kmin']; kmax = max(kmin, min(p['pool_kmax'], k // 2))
+        draw = [math.exp(math.log(kmin) + torch.rand(1, generator=gen).item() * (math.log(kmax) - math.log(kmin))) for _ in range(p['pool_size'])]
+        kls = [max(2, min(int(round(v)), k)) for v in draw]
+        J = len(kls); K = self.K = max(kls)
+        w = torch.bincount(assign, minlength=k).float(); g = torch.Generator(device=dev).manual_seed(seed + 100)
+        start = torch.multinomial(w[None].expand(J, k).contiguous(), K, replacement=int((w > 0).sum()) < K, generator=g)     # prob ~ count
+        C = c[start]                                                                        # [J, K, D]
+        self.kl = torch.tensor(kls, dtype=torch.int32, device=dev)
+        pad = torch.where(torch.arange(K, device=dev)[None, :] < self.kl[:, None], 0.0, float('inf'))[:, None, :]
+        off = (torch.arange(J, device=dev) * K)[:, None]
+        cw = (c * w[:, None]).repeat(J, 1); wr = w.repeat(J); cb = c[None].expand(J, k, D)
+        for _ in range(p['pool_iters'] + 1):
+            a = (torch.cdist(cb, C) + pad).argmin(2); fa = (a + off).reshape(-1)            # [J, k]
+            S = torch.zeros(J * K, D, device=dev).index_add_(0, fa, cw)
+            W = torch.zeros(J * K, device=dev).index_add_(0, fa, wr)
+            C = torch.where((W > 0).view(J, K, 1), (S / W.clamp_min(1e-30)[:, None]).view(J, K, D), C)
+        W = W.view(J, K); ok = W > 0
+        self.cnt = W.round().int().contiguous()
+        self.lab = a[:, assign].int().contiguous()
+        order = (self.lab + off.int()).reshape(-1).sort(stable=True).indices.view(J, n)
+        self.perm = (order - torch.arange(J, device=dev)[:, None] * n).int().contiguous()
+        self.starts = (self.cnt.cumsum(1) - self.cnt).int().contiguous()
+        d = torch.cdist(C, C).sqrt()
+        m = ok[:, :, None] & ok[:, None, :]; m.diagonal(dim1=1, dim2=2).fill_(False)
+        self.pairs = (m.sum((1, 2)).float() * 0.5).contiguous()
+        mean = (d * m).double().sum((1, 2)) * 0.5 / self.pairs.clamp_min(1)
+        self.target = torch.where(m, d - mean.float()[:, None, None], 0.0).contiguous()
+        self.norm = ((self.target.double().square().sum((1, 2)) * 0.5).sqrt().float() + 1e-12).contiguous()

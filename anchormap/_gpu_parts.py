@@ -23,7 +23,7 @@ class _Planner:
         else:
             self.f = FFTRepulsionQuad(cell=cell, max_n=max_n, split=split) if quad else FFTRepulsionFast(cell=cell, max_n=max_n, alpha=alpha, ab=ab)
         self.margin, self.cell, self.max_n = margin, cell, max_n
-        self.plan = None; self.outl = self.isout = None
+        self.plan = None; self.outl = self.isout = None; self._lag = None
         self.robust = False      # robust box off on the GPU (slower and mixed on EMNIST, 2026-12-05)
 
     def replan(self, y):
@@ -44,7 +44,7 @@ class _Planner:
             vals = torch.cat([lo, hi, q.reshape(-1)]).tolist()                              # the one host sync
             lo, hi = vals[0:2], vals[2:4]; ql, qh = vals[4:6], vals[6:8]
         else:
-            lo, hi = lo.tolist(), hi.tolist()                          # the one host sync of a plan
+            v = torch.cat([lo, hi]).tolist(); lo, hi = v[:2], v[2:]    # the one host sync of a plan
         ext = max(hi[0] - lo[0], hi[1] - lo[1]) + 1e-6
         self.outl = self.isout = None
         if robust:
@@ -58,6 +58,22 @@ class _Planner:
                     lo, hi = list(rb), list(re); ext = max(re[0] - rb[0], re[1] - rb[1]) + 1e-6
         pad = self.margin * ext
         self.plan = (lo[0] - pad, lo[1] - pad, ext + 2 * pad)
+
+    def replan_lagged(self, y):
+        """replan for the settled map (2-D): the box comes from the extent of the map at the previous call, whose copy to the host has
+        long finished, and the copy of the current extent is started. The host does not wait for the GPU, whose queue would run dry
+        otherwise. The box is a few iterations older; the margin covers that."""
+        first = not self._lag
+        if first:
+            self._lag = [(torch.empty(4, pin_memory=True), torch.cuda.Event()) for _ in range(2)]
+        (buf, done), old = self._lag
+        buf.copy_(torch.cat([y.min(0).values, y.max(0).values]), non_blocking=True); done.record()
+        box, ready = self._lag[0] if first else old
+        ready.synchronize()
+        lo0, lo1, hi0, hi1 = box.tolist()
+        self._lag.reverse()
+        ext = max(hi0 - lo0, hi1 - lo1) + 1e-6; pad = self.margin * ext
+        self.plan = (lo0 - pad, lo1 - pad, ext + 2 * pad)
 
     def __call__(self, y):
         lo0, lo1, ext = self.plan

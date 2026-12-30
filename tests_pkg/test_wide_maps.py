@@ -112,24 +112,33 @@ def test_gpu_wide_map_matches_exact_sums():
     assert err[None][1] > 0.5                               # the grid alone is far off here
 
 
-@GPU
-def test_gpu_wide_map_planned_on_the_device():
-    # the path of the plain recipe (RepulsionDev: plan on the device, near field added after the graph)
+def fused_repulsion(y, max_n):
+    """Repulsion of every point in one iteration of the fused loop (no attraction, no global terms), read off the step."""
     import torch
+    from anchormap._gpu_graph import GraphRunner
     from anchormap._gpu_kernels import FFTRepulsionQuad, RepulsionDev
+    from anchormap._gpu_loop import ROW, FusedLoop
+    n = len(y); dev = 'cuda'; yt = torch.as_tensor(y - y.mean(0), device=dev).contiguous()
+    rep = RepulsionDev(FFTRepulsionQuad(cell=0.75, max_n=max_n, split=tuple(params('cuda')['rep_split2'])), dev)
+    rep.plan(*gpu_box(yt))
+    table = torch.zeros(2, ROW, device=dev); table[0, 3] = 1.0                    # exaggeration 0, learning rate 1, momentum 0
+    edges = (torch.arange(n + 1, device=dev), torch.arange(n, device=dev, dtype=torch.int32), torch.ones(n, device=dev))
+    upd = torch.zeros(n, 2, device=dev)
+    group = [(torch.zeros(n, dtype=torch.long, device=dev), torch.full((1,), float(n), device=dev))]
+    runner = GraphRunner()
+    loop = FusedLoop(runner, yt, upd, torch.ones(n, 2, device=dev), edges, table, [(False, False, False)], None, None, rep, yt, None, 0.0,
+                     None, group, None, 64, 64, 4)
+    loop.refresh(0); loop(0); runner.close()
+    return rep, upd.double().cpu().numpy() / (1.2 * 4)               # gains 1 -> 1.2; the step is 4 x the repulsion
+
+
+@GPU
+def test_gpu_wide_map_in_the_fused_loop():
+    # the default 2-D loop: planned on the device, the near field added before the graph
     y = wide_map(4000, 1000.0)
     Z0, rep0 = exact_sums(y)
-    yt = torch.as_tensor(y, device='cuda')
-    box = gpu_box(yt)
-    f = FFTRepulsionQuad(cell=0.75, max_n=512, split=tuple(params('cuda')['rep_split2']))
-    r = RepulsionDev(f, len(y), 'cuda')
-    r.plan(*box)
-    assert r.split is not None
-    Z, out = r(yt)
-    r.near(yt, Z, out)
-    rep = ((out[1][:, None] * yt - out[2:4].T) / Z).double().cpu().numpy()
-    ez, ef = errors(Z, rep, Z0, rep0)
-    assert ez < 1e-2 and ef < 0.05
+    planned, rep = fused_repulsion(y, 512)
+    assert planned.split is not None and errors(Z0, rep, Z0, rep0)[1] < 0.05
 
 
 @GPU
@@ -144,7 +153,7 @@ def test_gpu_split_is_off_on_a_grid_that_resolves_the_map():
     # same code path (the sums on the GPU are not bit-reproducible from call to call: atomic adds in any order)
     assert not f.grid(box[2])[3]
     assert torch.allclose(a, b, rtol=1e-3, atol=1e-3) and torch.allclose(Za, Zb, rtol=1e-5)
-    r = RepulsionDev(f, len(yt), 'cuda'); r.plan(*box)
+    r = RepulsionDev(f, 'cuda'); r.plan(*box)
     assert r.split is None
 
 

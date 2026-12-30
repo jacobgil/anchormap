@@ -3,7 +3,8 @@ synchronisation inside an iteration (FFT grid re-planned every few iterations).
 
 t-SNE core (multiscale affinities, FFT repulsion, openTSNE's optimiser) started from a centres-first SMACOF layout;
 global terms: point LMC (correlation of map and data distances to random landmarks, data side as global ranks,
-measured global target), cluster LMC over an e-means pool, rigid cluster moves, cluster heads, snapping.
+measured global target), cluster LMC over an e-means pool, rigid cluster moves, cluster heads, snapping. 2-D maps are
+finished by the window polish (_wpolish.py) and the rank step (_rankpolish.py).
 """
 import math
 import os
@@ -12,11 +13,19 @@ import time
 import numpy as np
 import torch
 
-from anchormap._gpu_setup import (_pca, knn, knn_ivf, knn_refine, fuzzy_weights, perplexity_weights,
-                                  _symmetric_edges_sort, symmetric_blend, emeans, _centre_geodesic, smacof,
-                                  classical_mds, local_offsets)
-from anchormap._gpu_kernels import attraction
+from anchormap._gpu_setup import (_pca, knn, knn_ivf, knn_refine, symmetric_blend, _centre_geodesic, smacof,
+                                  classical_mds, local_offsets, morton_order)
+from anchormap._gpu_affk import fuzzy_weights_k, perplexity_weights_k
+from anchormap._gpu_cluster import Clusterings, ClusterTerm
+from anchormap._gpu_emeans import emeans
+from anchormap._gpu_graph import GraphRunner
+from anchormap._gpu_kernels import RepulsionDev, attraction
+from anchormap._gpu_loop import MAX_POINTS, ROW, FusedLoop, pull_target
 from anchormap._gpu_parts import _Planner
+from anchormap._params import exaggeration
+from anchormap._rank_sizes import NEIGHBOURS
+from anchormap._rankpolish import rankpolish
+from anchormap._wpolish import wpolish
 from anchormap import _gpu_lmc as LK
 
 
@@ -30,16 +39,31 @@ def fit_gpu(X, p, threads=None, log=None):
     if threads:
         torch.set_num_threads(int(threads))
     with torch.no_grad():
-        y = _fit(X if torch.is_tensor(X) else np.asarray(X, np.float32), p, info, _log)
-    return y.cpu().numpy(), info
+        X = torch.as_tensor(X, device='cuda', dtype=torch.float32)
+        y, nb = _fit(X, p, info, _log)
+        if p.get('polish') and p['dim'] == 2:
+            y = wpolish(X, y, **p['polish'])
+            if p.get('polish_fine', {}).get('passes'):
+                y = wpolish(X, y, batch=256, **p['polish_fine'])
+            if nb is not None:
+                y = rankpolish(y, nb, **p['rank'])
+            _log('polish')
+        return y.cpu().numpy(), info
+
+
+def _fused(p, n):
+    """Whether the main loop runs as fused CUDA graphs: 2-D with the global terms, without the options that need the plain loop."""
+    return (p['dim'] == 2 and p['global_weight'] > 0 and p['global_target'] != 'test' and not p['heads'] > 0 and not p['rigid'] > 0
+            and not p['snap_every'] and p['lmc_reuse'] > 1 and n <= MAX_POINTS)
 
 
 def _fit(X, p, info, _log):
     seed = int(p['random_state'])
     torch.manual_seed(seed)
     dev = 'cuda'
-    x = torch.as_tensor(X, device=dev)
+    x = X
     n = x.shape[0]
+    fused = _fused(p, n)
     # Neighbours in the original space (PCA above knn_dim); centres and global terms in PCA space.
     V_eig = None
     mu_k = V_k = None            # the neighbour space as a map of the input: xk = (x - mu_k) @ V_k (None: no shift / rotation)
@@ -58,17 +82,21 @@ def _fit(X, p, info, _log):
     else:
         xk = x
     k_nb = min(p['n_neighbors'], n - 1)
+    k_all = min(max(k_nb, NEIGHBOURS), n - 1) if p.get('rank') else k_nb         # the rank step takes more than the affinities
     if n > p['exact_knn_max']:
-        idx, dist = knn_ivf(xk, k_nb, nprobe=16, seed=seed)
-        idx, dist = knn_refine(xk, idx, dist, rounds=2, fan=32)
+        idx, dist = knn_ivf(xk, k_all, nprobe=16, seed=seed)
+        idx, dist = knn_refine(xk, idx, dist, rounds=2, fan=32); idx = idx.long()
     else:
-        idx, dist = knn(xk, k_nb)
+        idx, dist = knn(xk, k_all)
     # what transform() needs of the neighbour space (host memory): the points, the map of the input onto it, and the
     # mean distance of every point to its close neighbours
     info['_ref'] = dict(X=xk.cpu().numpy(), mean=None if mu_k is None else mu_k.cpu().numpy(),
                         V=None if V_k is None else V_k.cpu().numpy(),
                         scale=dist[:, :min(p['local_neighbors'], k_nb)].mean(1).cpu().numpy())
     del xk, V_k
+    nb = idx[:, :NEIGHBOURS].int() if p.get('rank') else None
+    if k_all > k_nb:
+        idx = idx[:, :k_nb].contiguous(); dist = dist[:, :k_nb].contiguous()
     knn10 = idx[:, :10].contiguous()
     ms = min(p['local_neighbors'], k_nb)
     # Intrinsic dimension (Levina-Bickel MLE on the close-neighbour distances); duplicates (zero distances) excluded.
@@ -84,23 +112,23 @@ def _fit(X, p, info, _log):
         x = _pca(x, p['pca_dim'])
     _log('knn + PCA')
     # Multiscale affinities: close neighbourhood (UMAP weights, ms nearest) + wide one (perplexity over all k).
-    from anchormap._gpu_kernels import HAVE_TRITON
-    if HAVE_TRITON:     # the bisections fused into one Triton kernel each (same arithmetic as the PyTorch versions)
-        from anchormap._gpu_affk import fuzzy_weights_k as fuzzy_w, perplexity_weights_k as perplexity_w
-    else:
-        fuzzy_w, perplexity_w = fuzzy_weights, perplexity_weights
-    ws, _ = fuzzy_w(dist[:, :ms], ms)
+    ws, _ = fuzzy_weights_k(dist[:, :ms], ms)
     ws = torch.cat([ws, torch.zeros(n, dist.shape[1] - ms, device=dev)], 1)
-    wb = perplexity_w(dist, p['perplexity'])
-    w = p['local_mix'] * ws / ws.sum(1, keepdim=True) + (1 - p['local_mix']) * wb / wb.sum(1, keepdim=True)
-    del ws, wb, dist
+    wb = perplexity_weights_k(dist, p['perplexity'])
+    s_, b_ = ws.sum(1, keepdim=True), wb.sum(1, keepdim=True)
+    w = ws.mul_(p['local_mix']).div_(s_).add_(wb.mul_(1 - p['local_mix']).div_(b_))         # in place: n x k numbers each
+    del ws, wb
+    spare = None
+    if p.get('pull'):
+        # the pull of a point falls with its local outlier ratio: the distance to its 15th neighbour over the median of the same distance
+        # at its 15 nearest neighbours (isolated points keep their place)
+        far = dist[:, min(15, k_nb) - 1].clamp_min(1e-30)
+        spare = (far / far[idx[:, :15]].median(1).values).clamp_min(1.0).pow(-p['pull']['spare'])
+    del dist
     if p['aff_top'] and p['aff_top'] < idx.shape[1]:
         # each row keeps its aff_top strongest (nearest) neighbour weights, renormalised
         t_ = int(p['aff_top']); idx = idx[:, :t_].contiguous(); w = w[:, :t_]; w = w / w.sum(1, keepdim=True)
-    # Symmetrisation: (1 - b) (w_ij + w_ji) / 2 + b sqrt(w_ij w_ji): one-sided (hub) edges lose weight.
-    ei, ej, ew = symmetric_blend(idx, w, n, float(p['aff_geo']))
-    del idx, w
-    _log('affinities', ei.numel(), 'edges; ID', round(idim, 2))
+    _log('affinities; ID', round(idim, 2))
     # Centres first: e-means micro-centres, SMACOF of their distances (classical MDS start).
     k = k_fine = max(2, min(p['n_centers'], n // 4))
     if p.get('nc_sqrt', 0):      # groups of about sqrt(n) points: a group's shared global move is an average over many points
@@ -112,19 +140,21 @@ def _fit(X, p, info, _log):
     cf, af = c, assign           # the finest centres: the groupings of other sizes are nested in them
     dc = torch.cdist(c, c)
     dim = int(p.get('dim', 2))
-    dci = dc; geo_fine = None
+    dci = dc; geo_fine = None; flat = None
     if p['global_target'] == 'sheet':
         # A rolled-up sheet can be laid out in 2-D (almost) exactly when distances are measured along the data. If so, the
         # target and the start layout follow those distances, with a stronger pull; otherwise they get a small share.
         Gf = _centre_geodesic(c, p['geo_k']); G = Gf.to(dc.dtype)
         geo_fine = (Gf, None)
         sub = torch.linspace(0, k - 1, min(k, 256), device=dev).long()      # cheap check on 256 centres first
-        fg = _fit_2d(G[sub][:, sub], cnt[sub].float().clamp_min(1))
+        fg = _fit_2d(G[sub][:, sub], cnt[sub].float().clamp_min(1))[0]
         if fg > 0.97:
-            fg = _fit_2d(G, cnt.float())
+            fg = _fit_2d(G, cnt.float())[0]
         sheet = min(1.0, max(0.0, (fg - 0.99) / 0.009))
-        if sheet > 0 and fg <= _fit_2d(dc, cnt.float()):       # straight-line distances fit just as well: not rolled up
-            sheet = 0.0
+        if sheet > 0:
+            fit, flat = _fit_2d(dc, cnt.float())
+            if fg <= fit:                    # straight-line distances fit just as well: not rolled up
+                sheet = 0.0
         info.update(fit_geodesic=fg, sheet=sheet)
         p['global_target'] = max(sheet, float(p['geo_base']))
         if sheet > 0:
@@ -133,8 +163,9 @@ def _fit(X, p, info, _log):
             dci = (1.0 - gs) * dc + gs * G * (dc.mean() / G.mean().clamp_min(1e-12))
         elif k_coarse < k:
             geo_fine = (Gf, (assign.contiguous(), int(c.shape[0])))       # the fine centres keep serving the geodesics
-            k = k_coarse; c, assign, cnt = emeans(x, k, seed=seed); dci = dc = torch.cdist(c, c)
-    cy = smacof(dci, classical_mds(dci, dim), cnt.float(), fast=True)
+            k = k_coarse; c, assign, cnt = emeans(x, k, seed=seed); dci = dc = torch.cdist(c, c); flat = None
+    # the layout of the check above is the start layout when it was made from the same distances
+    cy = flat if flat is not None and dci is dc and dim == 2 else smacof(dci, classical_mds(dci, dim), cnt.float(), fast=True)
     cy = cy / cy.std() * p['init_scale'] / 3
     init = p.get('init', 'centres')
     if init == 'pca':          # ablation: top-2 principal components, same overall scale
@@ -147,8 +178,20 @@ def _fit(X, p, info, _log):
         y0 = torch.randn(n, dim, device=dev, generator=g) * p['init_scale'] / 3
     else:
         y0 = cy[assign] + local_offsets(x, c, cy, assign, p['init_neighbours'])
-    del dc, dci
-    _log('start layout')
+    del dc, dci, flat
+    # The points are renumbered along a Morton curve of the start layout, on which a point already sits near its neighbours: the
+    # attraction then reads the map at the neighbours of consecutive points. The result is put back in the input order.
+    order = morton_order(y0); inv = torch.empty_like(order); inv[order] = torch.arange(n, device=dev)
+    x = x[order].contiguous(); idx = inv[idx[order]].int(); w = w[order]; knn10 = inv[knn10[order]]; y0 = y0[order].contiguous()
+    af = assign[order].contiguous() if af is assign else af[order].contiguous(); assign = assign[order].contiguous()
+    if geo_fine is not None and geo_fine[1] is not None:
+        geo_fine = (geo_fine[0], (geo_fine[1][0][order].contiguous(), geo_fine[1][1]))
+    if spare is not None:
+        spare = spare[order]
+    # Symmetrisation: (1 - b) (w_ij + w_ji) / 2 + b sqrt(w_ij w_ji): one-sided (hub) edges lose weight.
+    ei, ej, ew = symmetric_blend(idx, w, n, float(p['aff_geo']))
+    del idx, w
+    _log('start layout,', ei.numel(), 'edges')
     gt = p['global_target']
     lo_, hi_ = p['geo_id']
     geo_w = (min(1.0, max(0.0, (hi_ - idim) / (hi_ - lo_))) if gt in ('auto', 'test')
@@ -168,7 +211,7 @@ def _fit(X, p, info, _log):
     info['late_exaggeration'] = late
     pool = []
     if p['cluster_weight'] > 0 or p['rigid'] > 0 or p['heads'] > 0:
-        pool = _pool(x, c, assign, n, p, seed)
+        pool = Clusterings(x, c, assign, p, seed) if fused else _pool(x, c, assign, n, p, seed)
         _log('pool')
     rot = []            # further groupings (sizes as multiples of sqrt(n)): the shared pull takes them in turn
     if p.get('rot_sizes') and not info.get('sheet', 0) > 0 and p['global_weight'] > 0:
@@ -178,20 +221,19 @@ def _fit(X, p, info, _log):
             kj = max(2, int(round(q_ * n ** 0.5)))
             rot.append((af if kj >= 0.9 * len(cf) else emeans(cf, kj, seed=seed + 1000 * (j_ + 1))[1][af]).to(assign.dtype).contiguous())
         _log('groupings')
-    p['_rot'] = rot
     edges = [ei, ej, ew]; del ei, ej, ew        # handed over: the loop frees the edge lists once its own form is built
-    y = _loop(x, edges, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn10, p, info, _log)
+    y = (_fused_loop if fused else _loop)(x, edges, y0, n, assign, rot, Ggeo, geo_assign, geo_w, pool, late, spare, knn10, p, info, _log)
     _log('done')
-    return y
+    return y[inv], nb
 
 
 def _fit_2d(D, mass):
-    """How well a 2-D layout can hold the centre distances D: mass-weighted squared correlation with the distances of
-    their SMACOF layout."""
+    """How well a 2-D layout can hold the centre distances D: (mass-weighted squared correlation with the distances of
+    their SMACOF layout, that layout)."""
     L = smacof(D, classical_mds(D, 2), mass, fast=True); dm = torch.cdist(L, L)
     w = mass[:, None] * mass[None, :]; w.fill_diagonal_(0); w = w / w.sum()
     a = D - (w * D).sum(); b = dm - (w * dm).sum()
-    return float((w * a * b).sum() ** 2 / ((w * a * a).sum() * (w * b * b).sum()).clamp_min(1e-12))
+    return float((w * a * b).sum() ** 2 / ((w * a * a).sum() * (w * b * b).sum()).clamp_min(1e-12)), L
 
 
 def _pool(x, c, assign, n, p, seed):
@@ -336,14 +378,102 @@ def _teleport(x, y, assign, k, upd=None, frac=0.0, win=1):
     return int(bad.sum())
 
 
-def _loop(x, edges, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn_idx, p, info, _log):
+def _groupings(assign, rot):
+    """([(group of every point, points per group)], number of groups): the start layout's grouping and those that take turns with it."""
+    kc = max(int(a.max()) for a in [assign] + rot) + 1
+    return [(a.contiguous(), torch.bincount(a, minlength=kc).float().clamp_min(1)) for a in [assign] + rot], kc
+
+
+def _teleports(p, dim):
+    return p.get('teleport_at', ()) if p.get('teleport') and dim == 2 else ()
+
+
+def _teleport_groups(x, y, groupings, upd, p):
+    group = groupings[p['teleport_group'] % len(groupings)][0]
+    return _teleport(x, y, group, p['teleport'], upd, p['teleport_frac'], p['teleport_win'])
+
+
+def _csr(edges, n):
+    """[source, target, weight] (sorted by source; the list is emptied) -> (row pointers, targets, weights that sum to 1)."""
+    ei, ej, ew = edges; edges.clear()
+    rowptr = torch.zeros(n + 1, dtype=torch.int64, device=ei.device)
+    rowptr[1:] = torch.cumsum(torch.bincount(ei, minlength=n), 0)
+    return rowptr, ej.to(torch.int32).contiguous(), (ew / ew.sum()).contiguous()
+
+
+def _cell_at(p, it, total):
+    """Grid cell size (map units) of the 2-D repulsion at iteration it."""
+    cell = p['rep_cell']
+    for f, c in p['cell_sched']:
+        if it >= int(f * total):
+            cell = c
+    return cell
+
+
+REPLAN = 5                # the FFT grid box is re-planned every so many iterations (more often at first)
+
+
+def _fused_loop(x, edges, y0, n, assign, rot, Ggeo, geo_assign, geo_w, clusters, late, spare, knn_idx, p, info, _log):
+    """The default 2-D loop: every iteration is one CUDA graph (_gpu_loop.py), its scalars come from a table on the device, and
+    the host waits for the GPU only at a few re-plans of the repulsion grid."""
+    dev = x.device; edges = _csr(edges, n)
+    early_iters, n_iter = p['early_iters'], p['n_iter']; total = early_iters + n_iter
+    y = (y0 / y0[:, 0].std() * 1e-2).contiguous(); upd = torch.zeros_like(y); gains = torch.ones_like(y)
+    groupings, _ = _groupings(assign, rot); rot_every = p['rot_every']
+    clusters = clusters if isinstance(clusters, Clusterings) and p['cluster_weight'] > 0 else None
+    pull = p.get('pull'); restart = bool(p.get('ph_reset')); soft_until = early_iters + (25 if restart else 0)
+    ex = exaggeration(p['early_exaggeration'], late, early_iters, n_iter, early_iters + p['late_until'] * n_iter, p.get('anneal', 0))
+    t = np.arange(total); main = t >= early_iters
+    ramp = np.where(main, np.interp(t / max(1, total - 1), *zip(*p['schedule'])), 0.0)
+    pulled = main & (t - early_iters >= pull['start'] * n_iter) if pull else np.zeros(total, bool)
+    table = np.zeros((total + 1, ROW), np.float32)
+    table[:total, 0] = ex
+    table[:total, 1] = p['global_weight'] * ramp
+    table[:total, 2] = p['coherent_mix']
+    table[:total, 3] = np.maximum(n / np.maximum(ex, np.where(main, p['lr_div'], 1.0)), 50.0)
+    table[:total, 4] = 0.5
+    table[soft_until:total, 4] = p['momentum'][soft_until - early_iters:]
+    table[:total, 5] = p['cluster_weight'] * ramp
+    table[:total, 6] = t % len(clusters.kl) if clusters is not None else 0
+    table[:total, 7] = np.where(main, t // rot_every % len(groupings), 0)
+    table[:total, 8] = ramp > 0
+    flags = [(bool(g), bool(g) and clusters is not None, bool(q)) for g, q in zip(ramp > 0, pulled)]
+    plan = _Planner(1.0, cell=p['rep_cell'], quad=True, split=p['rep_split2'])
+    rep = RepulsionDev(plan.f, dev, exact=n <= p['exact_n'])
+    runner = GraphRunner()
+    info['geodesic_weight'] = geo_w; info['graph'] = True
+    loop = FusedLoop(runner, y, upd, gains, edges, torch.as_tensor(table, device=dev), flags, pull, spare, rep, x.contiguous(),
+                     Ggeo.contiguous() if Ggeo is not None else None, geo_w, geo_assign, groupings, clusters,
+                     min(n, max(p['lmc_points'], n // 2)), p['lmc_landmarks'], p['lmc_reuse'])
+    loop.refresh(0)
+    for it in range(total):
+        if (it - early_iters) in _teleports(p, 2):
+            info['teleported'] = info.get('teleported', 0) + _teleport_groups(x, y, groupings, upd, p)
+            loop.refresh(it)
+        if restart and it == early_iters:       # in place: the graphs hold these buffers
+            upd.zero_(); gains.fill_(1.0)
+        cell = _cell_at(p, it, total)
+        if plan.f.cell != cell:
+            plan.f.cell = cell; plan.plan = None
+        if not rep.exact and (plan.plan is None or it % (2 if it < early_iters else REPLAN) == 0 or early_iters <= it < early_iters + 10):
+            if plan.plan is not None and it >= early_iters + 60:
+                plan.replan_lagged(y)
+            else:
+                plan.replan(y)
+            rep.plan(*plan.plan)
+        loop(it)
+    _log('iteration', total, 'graph captures', runner.n_capt)
+    info['graph_captures'] = runner.n_capt; info['graph_capture_s'] = round(runner.t_capt, 3)
+    runner.close()
+    return y.clone()
+
+
+def _loop(x, edges, y0, n, assign, rot, Ggeo, geo_assign, geo_w, pool, late, spare, knn_idx, p, info, _log):
+    """The loop for 3-D maps and for the options _fused_loop does not cover."""
     dev = x.device
     ei, ej, ew = edges; edges.clear()
     seed = int(p['random_state'])
-    P = (ew / ew.sum()).contiguous()
-    rowptr = torch.zeros(n + 1, dtype=torch.int64, device=dev)
-    rowptr[1:] = torch.cumsum(torch.bincount(ei, minlength=n), 0)
-    col32 = ej.to(torch.int32).contiguous()
+    rowptr, col32, P = _csr([ei, ej, ew], n)
     y = (y0 / y0[:, 0].std() * 1e-2).contiguous()
     upd = torch.zeros_like(y); gains = torch.ones_like(y)
     early_iters, n_iter = p['early_iters'], p['n_iter']
@@ -356,13 +486,8 @@ def _loop(x, edges, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn_idx,
                        exact_n=int(n <= p.get('rep_exact_n3', 0)), split=p.get('rep_split3'))
     else:
         rep = _Planner(1.0, cell=p['rep_cell'], quad=p['rep_interp'] == 'quad', split=p.get('rep_split2'))
-    rot = p.pop('_rot', []); rot_every = int(p.get('rot_every', 2))
-    kc = max(int(a_.max()) for a_ in [assign] + rot) + 1
-    cntc = torch.bincount(assign, minlength=kc).float().clamp_min(1)[:, None]
-    cnt1 = cntc[:, 0].contiguous()
-    if rot:             # swapped in place: the graphs hold these buffers
-        assign = assign.clone(); cnt1 = cnt1.clone()
-        groupings = [(a_, torch.bincount(a_, minlength=kc).float().clamp_min(1)) for a_ in [assign.clone()] + rot]
+    rot_every = int(p.get('rot_every', 2))
+    groupings, kc = _groupings(assign, rot); assign, cnt1 = groupings[0]
     pw = torch.zeros(n, device=dev).index_add_(0, ei, P).clamp_min(1e-12)
     del ew
     if not (p['rigid'] > 0 or p['snap_every']):
@@ -402,13 +527,12 @@ def _loop(x, edges, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn_idx,
         def gt_load(st):
             torch.cuda.set_rng_state(st[6], dev); torch.set_rng_state(st[7]); hgen.set_state(st[8])
             rep.plan = None
-            lmc_cache.clear()
+            lmc_cache.clear(); pull_at.clear()
             return st[0].clone(), st[1].clone(), st[2].clone(), st[3], st[4], st[5]
-    from anchormap._gpu_cluster import ClusterTerm
     cterms = [ClusterTerm(q['lab'], q['kl'], q['cntl'], q['okidx'], q['iu'], q['dh'], dim=dim) for q in pool] if gmics > 0 else []
+    pull_at = []    # iteration of the last refresh of the long-range pull's weights
     luts = {}       # rank lookup table per global target (geo weight)
     lmc_reuse = int(p.get('lmc_reuse', 1)); lmc_cache = {}
-    exact_rank = bool(p.get('exact_rank')) or os.environ.get('ANCHORMAP_EXACT_RANK') == '1'      # diagnostics: sort-based ranks
     prof = {} if os.environ.get('ANCHORMAP_PROFILE') == '1' else None
     tprev = [0.0]
 
@@ -419,110 +543,12 @@ def _loop(x, edges, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn_idx,
                 prof[label] = prof.get(label, 0.0) + t_ - tprev[0]
             tprev[0] = t_
 
-    def cell_of(it_):           # grid cell size (map units) of the 2-D repulsion at iteration it_
-        cur_ = p['rep_cell']
-        for f_, c_ in p['cell_sched']:
-            if it_ >= int(f_ * total):
-                cur_ = c_
-        return cur_
-    rp_every = 5                # the FFT grid box is re-planned every rp_every iterations (every one at first)
-    # The plain recipe (2-D, no heads / rigid moves / snapping / geodesic target) runs as CUDA graphs: attraction +
-    # repulsion per grid size, the global term (fresh / reused sample), the cluster table per clustering, and the
-    # step; the per-iteration scalars come from a device table, so no host synchronisation inside an iteration.
-    use_graph = (dim == 2 and rep.quad and not (pool and p['heads'] > 0) and p['rigid'] <= 0 and not snap_every
-                 and not gtest and not exact_rank and lam > 0 and lmc_reuse > 1)
-    info['graph'] = use_graph
-    if use_graph:
-        from anchormap._gpu_kernels import RepulsionDev
-        from anchormap._gpu_graph import GraphRunner
-        GR = GraphRunner()
-        rdev = RepulsionDev(rep.f, n, dev, exact=n <= p['exact_n'])
-        cmix = float(p['coherent_mix'])
-        rows, flags = [], []
-        for it_ in range(total):
-            if it_ < early_iters:
-                ex_ = float(p['early_exaggeration'])
-                rows.append([ex_, 0.0, cmix, max(n / max(ex_, 1.0), 50.0), 0.5, 0.0, 0.0, 0.0])
-                flags.append((False, False))
-                continue
-            ex_ = late if it_ < late_end else 1.0
-            gs_ = float(np.interp(it_ / max(1, total - 1), sched_t, sched_w))
-            lr_ = max(n / max(ex_, p['lr_div']), 50.0)
-            mom_ = float(p['momentum'][it_ - early_iters]) if p.get('momentum') is not None else 0.8
-            hascl_ = bool(pool) and gmics > 0 and gs_ > 0
-            rows.append([ex_, lam * gs_, cmix, lr_, 0.5 if it_ < soft_until else mom_, gs_, gmics * gs_, 0.0]); flags.append((gs_ > 0, hascl_))
-        S_tab = torch.tensor(rows, dtype=torch.float32, device=dev)
-        row_s = torch.zeros(8, device=dev)
-        a_s = torch.zeros_like(y); Z_s = torch.zeros(1, device=dev); rout_s = torch.zeros(4, n, device=dev)
-        gl_s = torch.zeros_like(y); gc_s = torch.zeros(kc, dim, device=dev)
-        klmax = max([ct.kl for ct in cterms] or [1])
-        tab_s = torch.zeros(klmax, dim, device=dev); lab_s = torch.zeros(n, dtype=torch.int32, device=dev)
-        L_st = {}
-        gst = dict(lut=None, age=lmc_reuse)
-        itd = torch.zeros(1, dtype=torch.long, device=dev)      # device iteration counter (row of S_tab)
-
-        def g_rep():
-            row_s.copy_(S_tab.index_select(0, itd).view(-1))
-            a_s.copy_(attraction(rowptr, col32, P, y, 1.0))
-            Z_, o_ = rdev(y)
-            Z_s.copy_(Z_.clamp_min(1e-12)); rout_s.copy_(o_)
-
-        def g_fresh():
-            pts_ = torch.randint(0, n, (m,), device=dev); lm_ = torch.randint(0, n, (L,), device=dev)
-            c_ = {}
-            r_ = LK.lmc_grad(y, xc, pts_, lm_, assign, Gc, geo_w, kc, True, geo_assign=geo_assign, rank='global', bufs='lut', lut=gst['lut'],
-                             cache=c_, fresh=True)
-            gl_s.copy_(r_[0]); gc_s.copy_(r_[1])
-            if not L_st:
-                L_st.update(pts=pts_.clone(), lm=lm_.clone(), A=c_['A'].clone(), B=c_['B'].clone(),
-                            sb=c_['sb'].clone(), sbb=c_['sbb'].clone())
-            else:
-                for k_ in ('A', 'B', 'sb', 'sbb'):
-                    L_st[k_].copy_(c_[k_])
-                L_st['pts'].copy_(pts_); L_st['lm'].copy_(lm_)
-
-        def g_reuse():
-            r_ = LK.lmc_grad(y, xc, L_st['pts'], L_st['lm'], assign, Gc, geo_w, kc, True, geo_assign=geo_assign, rank='global', bufs='lut',
-                             lut=gst['lut'], cache=dict(A=L_st['A'], B=L_st['B'], sb=L_st['sb'], sbb=L_st['sbb']),
-                             fresh=False)
-            gl_s.copy_(r_[0]); gc_s.copy_(r_[1])
-
-        def g_cl(ci):
-            ct_ = cterms[ci]
-            t_ = ct_.table(y, 1.0)
-            tab_s[:ct_.kl].copy_(t_ * row_s[6]); lab_s.copy_(ct_.lab)
-
-        def g_step(need_, hascl_):
-            if need_ and p.get('far_own'):
-                row_s[7:8] = n / (y * y).sum().clamp_min(1e-12)
-            LK.step_d(y, upd, gains, a_s, rout_s, Z_s, gl_s if need_ else None, gc_s if need_ else None, cnt1, assign,
-                      row_s, lab_s if hascl_ else None, tab_s if hascl_ else None)
-            itd.add_(1)
-
-        def gstep(it_):
-            need_, hascl_ = flags[it_]
-            if it_ == 0:
-                itd.fill_(0)
-            if rep.f.cell != cell_of(it_):
-                rep.f.cell = cell_of(it_); rep.plan = None
-            if not rdev.exact and (rep.plan is None or it_ % (2 if it_ < early_iters else rp_every) == 0
-                                   or early_iters <= it_ < early_iters + 10):
-                rep.replan(y); rdev.plan(*rep.plan)
-            GR(('rep', rdev.N), g_rep)
-            rdev.near(y, Z_s, rout_s)       # very wide maps only (the grid coarser than asked for)
-            if need_:
-                if gst['lut'] is None:            # first global step: rank table from this sample (eager)
-                    pts_ = torch.randint(0, n, (m,), device=dev); lm_ = torch.randint(0, n, (L,), device=dev)
-                    r_ = LK.lmc_grad(y, xc, pts_, lm_, assign, Gc, geo_w, kc, True, geo_assign=geo_assign, rank='global', bufs='lut', lut=None)
-                    gst['lut'] = r_[2]; gl_s.copy_(r_[0]); gc_s.copy_(r_[1]); gst['age'] = lmc_reuse
-                elif gst['age'] >= lmc_reuse:
-                    GR('fresh', g_fresh); gst['age'] = 1
-                else:
-                    GR('reuse', g_reuse); gst['age'] += 1
-            if hascl_:
-                ci_ = it_ % len(cterms)
-                GR(('cl', ci_), lambda: g_cl(ci_))
-            GR(('step', need_, hascl_), lambda: g_step(need_, hascl_))
+    ex_tab = exaggeration(p['early_exaggeration'], late, early_iters, n_iter, late_end, p.get('anneal', 0))
+    pull = p.get('pull'); pull_w = None
+    if pull:            # the long-range pull (see _gpu_loop.py) as a second pass over the edges
+        row = torch.repeat_interleave(torch.arange(n, device=dev), rowptr[1:] - rowptr[:-1]); target = col32.long()
+        pull_p = P * torch.minimum(spare[row], spare[target]); del row
+        pull_from = early_iters + pull['start'] * n_iter
 
     it = -1
     while True:
@@ -546,32 +572,26 @@ def _loop(x, edges, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn_idx,
         if it >= total:
             break
         early = it < early_iters
-        if p.get('teleport', 0) and dim == 2 and (it - early_iters) in p.get('teleport_at', (0,)):
-            info['teleported'] = info.get('teleported', 0) + _teleport(x, y, groupings[int(p['teleport_group']) % len(groupings)][0] if rot and p.get('teleport_group') is not None else assign, int(p['teleport']), upd, float(p.get('teleport_frac', 0)), int(p.get('teleport_win', 1)))
+        if (it - early_iters) in _teleports(p, dim):
+            info['teleported'] = info.get('teleported', 0) + _teleport_groups(x, y, groupings, upd, p)
         if rot and not early and it % rot_every == 0:
-            a_, c_ = groupings[(it // rot_every) % len(groupings)]; assign.copy_(a_); cnt1.copy_(c_)
-        if use_graph:
-            if restart and it == early_iters:       # in place: the graphs hold these buffers
-                upd.zero_(); gains.fill_(1.0)
-            gstep(it)
-            if it == total - 1:
-                _log('iteration', it + 1, 'graph captures', GR.n_capt)
-                info['graph_captures'] = GR.n_capt; info['graph_capture_s'] = round(GR.t_capt, 3)
-            continue
-        exag = p['early_exaggeration'] if early else late
-        if not early and it >= late_end:
-            exag = 1.0      # late exaggeration only for the first part of the main phase
+            assign, cnt1 = groupings[(it // rot_every) % len(groupings)]
+        exag = float(ex_tab[it])
         mom = 0.5 if it < soft_until else float(p['momentum'][it - early_iters]) if p.get('momentum') is not None else 0.8
         if restart and it == early_iters:
             upd.zero_(); gains.fill_(1.0)
         gsched = float(np.interp(it / max(1, total - 1), sched_t, sched_w))
         lr = max(n / max(exag, 1.0 if early else p['lr_div']), 50.0)
-        if dim == 2 and rep.quad and rep.f.cell != cell_of(it):
-            rep.f.cell = cell_of(it); rep.plan = None
-        if rep.plan is None or it % (int(os.environ.get('ANCHORMAP_RE_EARLY', '1')) if it < early_iters + 10 else rp_every) == 0:
+        if dim == 2 and rep.quad and rep.f.cell != _cell_at(p, it, total):
+            rep.f.cell = _cell_at(p, it, total); rep.plan = None
+        if rep.plan is None or it < early_iters + 10 or it % REPLAN == 0:
             rep.replan(y)
         tick('test+plan')
         a = attraction(rowptr, col32, P, y, 1.0)
+        if pull and it >= pull_from:
+            if not pull_at or it - pull_at[0] >= pull['every']:
+                pull_w = pull_p * pull_target(rowptr, col32, P, y, pull)[target]; pull_at[:] = [it]
+            a.add_(attraction(rowptr, col32, pull_w, y, pull['dof']), alpha=pull['w'])
         tick('attraction')
         if dim == 3:
             Z, rout = rep.f.call_planned(y, rep.plan[0], rep.plan[1])
@@ -587,7 +607,7 @@ def _loop(x, edges, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn_idx,
             lut_ = luts.get(geo_w)
             # sample reuse (as the CPU engine's lmc_reuse): the points, landmarks and data side stay for `reuse`
             # steps; a new global target (geo_w) or a fresh rank table starts a new sample
-            fresh = (lmc_reuse <= 1 or exact_rank or lut_ is None or lmc_cache.get('geo') != geo_w
+            fresh = (lmc_reuse <= 1 or lut_ is None or lmc_cache.get('geo') != geo_w
                      or lmc_cache.get('age', lmc_reuse) >= lmc_reuse)
             if fresh:
                 pts = torch.randint(0, n, (m,), device=dev)
@@ -596,12 +616,12 @@ def _loop(x, edges, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn_idx,
             else:
                 pts, lm = lmc_cache['pts'], lmc_cache['lm']
             res_ = LK.lmc_grad(y, xc, pts, lm, assign, Gc, geo_w, kc, True, geo_assign=geo_assign, rank='global',
-                               bufs=None if exact_rank else 'lut', lut=lut_,
-                               cache=lmc_cache if (lmc_reuse > 1 and lut_ is not None and not exact_rank) else None,
+                               bufs='lut', lut=lut_,
+                               cache=lmc_cache if (lmc_reuse > 1 and lut_ is not None) else None,
                                fresh=fresh)
             gl_f, gc_f = res_[0], res_[1]
             lmc_cache['age'] = lmc_cache.get('age', 0) + 1
-            if lut_ is None and not exact_rank:
+            if lut_ is None:
                 luts[geo_w] = res_[2]
                 lmc_cache['age'] = lmc_reuse          # no cached data side yet: next step draws a fresh sample
         tick('point_lmc')
@@ -643,10 +663,4 @@ def _loop(x, edges, y0, n, assign, Ggeo, geo_assign, geo_w, pool, late, knn_idx,
             _log('iteration', it + 1, 'test phase', gt_phase if gtest else '-')
     if prof is not None:
         info['profile'] = {k_: round(v_, 3) for k_, v_ in sorted(prof.items(), key=lambda kv: -kv[1])}
-    if use_graph:
-        GR.close()
-        rdev.prm.clear(); rdev.spec.clear()
-        y = y.clone()
-        L_st.clear()
-        torch.cuda.empty_cache()
     return y
