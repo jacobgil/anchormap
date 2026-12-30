@@ -6,6 +6,7 @@ import warnings
 
 import numpy as np
 
+from anchormap import _coldstart
 from anchormap._params import PRESETS, PUBLIC_DEFAULTS, internal, fit_to_n, adapt_to_n
 
 _GLOBAL_KEYS = ('global_weight', 'global_fade', 'global_target', 'cluster_weight', 'rigid', 'heads', 'snap_threshold')
@@ -178,6 +179,8 @@ class AnchorMap:
         dev = self._device()
         pub = self.resolved_params()
         t0 = time.perf_counter()
+        if dev == 'cuda':
+            _coldstart.start()
         X, centre, scale = _check_array(X, _to_gpu if dev == 'cuda' else lambda a: a)
         p = internal(pub, dev)
         prep, inv, basis = {}, None, {}

@@ -7,6 +7,8 @@ import time
 
 import torch
 
+from anchormap import _coldstart
+
 
 class GraphRunner:
     def __init__(self):
@@ -27,6 +29,7 @@ class GraphRunner:
             fn()
             return
         t0 = time.perf_counter()
+        _coldstart.wait()                # nothing else may use the GPU from this process during a capture
         g = torch.cuda.CUDAGraph()
         # capture_begin / capture_end on a side stream (what torch.cuda.graph does, without its per-capture
         # gc.collect() and empty_cache(), which cost ~25 ms each here)
