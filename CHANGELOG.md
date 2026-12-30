@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **2-D maps change.** Perplexity and neighbours per point (30 and 90) rise to 60 and 180 between 5,000 and 20,000 points, unless
+  they are given. Learning rate and local refinement follow the number of points in the same range, exaggeration ends over
+  50 iterations instead of at once, and larger inputs get a weak long-range pull along the neighbour graph. The local refinement
+  has a finer second stage on larger inputs and a last step that raises neighbour recall at sizes from 1 to 120. Both engines do this.
+  3-D maps and the `'local'` preset keep their settings.
+- The GPU engine's main loop, neighbour search and setup have new kernels and take less time. The CPU engine takes longer than
+  before, up to about twice as long above 15,000 points, because it does more work.
+- `transform` places new rows with the new last step of the refinement as well.
+- The first GPU fit of a process loads libraries in background threads.
+
+### Fixed
+
+- `float64` and wide integer input is centred before it is converted to `float32`. Values far from zero (for example 1e8 plus small
+  differences) lost their differences before.
+- Very small or very large values (beyond 1e-9 or 1e9) are rescaled; they crashed the CPU engine or gave errors.
+- Input whose rows are all identical raises a `ValueError`; it crashed the CPU engine.
+
 ## 0.4.0
 
 ### New

@@ -49,14 +49,16 @@ class AnchorMap:
         centres-first start layout (global terms off).
     device : 'auto' | 'cuda' | 'cpu'
         'auto' uses the GPU engine when CUDA (PyTorch + Triton) is available, else the CPU engine.
-    perplexity : float, default 30
-        Wide neighbourhood scale (t-SNE perplexity over n_neighbors nearest neighbours).
-    n_neighbors : int, default 90
-        Neighbours per point in the affinity graph.
+    perplexity : float, default 30 to 60
+        Wide neighbourhood scale (t-SNE perplexity over n_neighbors nearest neighbours). When neither it nor
+        n_neighbors is given, 2-D maps with global terms use 30 up to 5,000 points, 60 from 20,000 and values in
+        between for sizes in between; a given value is used as it is.
+    n_neighbors : int, default 90 to 180
+        Neighbours per point in the affinity graph (3 x perplexity).
     local_neighbors : int, default 15
         Close neighbourhood (UMAP-style weights) mixed into the affinities.
     local_mix : float, default 0.5
-        Share of the close-neighbourhood weights in the affinities.
+        Share of the close-neighbourhood weights in the affinities (2-D maps with global terms: 0.44 from 20,000 points).
     early_iters, n_iter : int, default 25, 350
         Early exaggeration iterations and main iterations.
     early_exaggeration : float, default 12
@@ -88,7 +90,8 @@ class AnchorMap:
         noisy features (e.g. few samples, thousands of features). 'auto': only when a few points are near neighbours
         of most others (hubs), a sign that noise dominates the distances.
     polish : bool, default True
-        Short local refinement of the finished 2-D map in small overlapping windows.
+        Local refinement of the finished 2-D map: in small overlapping windows, then a step that raises neighbour recall
+        at sizes from 1 to 120 neighbours.
     n_jobs : int or None
         CPU threads (None = all available).
     n_components : 2 or 3, default 2
