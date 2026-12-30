@@ -13,6 +13,8 @@ import os
 
 import torch
 
+from anchormap import _kernel_pack
+
 try:
     import triton
     from triton.runtime import driver
@@ -136,4 +138,6 @@ _OK = _ENABLED and _compatible()
 
 def fast(fn):
     """Wrap a @triton.jit kernel (no-op when disabled or on an unknown Triton launch API)."""
+    if hasattr(fn, 'device_caches'):
+        _kernel_pack.attach(fn)
     return _Fast(fn) if _OK else fn

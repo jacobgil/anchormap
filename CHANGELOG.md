@@ -13,6 +13,9 @@
   before, up to about twice as long above 15,000 points, because it does more work.
 - `transform` places new rows with the new last step of the refinement as well.
 - The first GPU fit of a process loads libraries in background threads.
+- The package carries compiled GPU kernels for Triton 3.3.0 with PyTorch 2.7 (NVIDIA architectures sm75, 80, 86, 89, 90 and 120; only sm120
+  has been run). With these versions the very first fit on a machine no longer waits for Triton to compile them. With any other version,
+  or if a kernel is missing, Triton compiles as before. `tools/build_kernels.py` makes the files.
 
 ### Fixed
 

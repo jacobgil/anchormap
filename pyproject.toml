@@ -46,6 +46,7 @@ version = {attr = "anchormap.__version__"}
 
 [tool.setuptools.package-data]
 "anchormap._native" = ["*.cpp", "*.hpp", "*.h", "*.inc", "*.md"]
+"anchormap" = ["_kernels/*.bin"]
 
 [tool.cibuildwheel]
 build = "cp39-* cp310-* cp311-* cp312-* cp313-*"
