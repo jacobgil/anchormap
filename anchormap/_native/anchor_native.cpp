@@ -12,8 +12,10 @@
 #include <cstring>
 #include <map>
 #include <vector>
+#include <utility>
 #include <cstdlib>
 #include "fft2d.hpp"
+#include "simd.hpp"
 // FFT: pocketfft 1-D plans in our OpenMP pool (fft2d.hpp). The buffers keep FFTW's complex layout (float[2]).
 typedef float fftwf_complex[2];
 #ifdef _MSC_VER
@@ -77,7 +79,7 @@ struct Ctx {
     std::map<int, FFTPlan> plans;
     std::vector<int> fastN;
     // buffers
-    std::vector<float> attr, rep, extra, Bbuf, Abuf, gq, XT, GL, ylm;
+    std::vector<float> attr, rep, extra, Bbuf, Abuf, gq, XT, GL, ylm, bw, gs, own; std::vector<int32_t> pcnt;
     std::vector<double> gl;      // [n][2] LMC gradient (double, as numba g_l_buf)
     std::vector<int64_t> pts; std::vector<int32_t> lm;
     std::vector<float> tgrid;    // per-thread spreading grids (3-D path)
@@ -103,7 +105,7 @@ struct Ctx {
     int sym_attr = 1;              // attraction over the upper triangle (P is symmetric): half the edge traffic
     // long-range pull from iteration lp_from on: the force on i along (i, j) is p d [1 / (1 + d^2) + lp_w min(g_i, g_j) h_j / (1 + d^2 / dof)]
     const float* lp_g = nullptr; const float* lp_h = nullptr; float lp_w = 0.f, lp_inv_dof = 0.f; int lp_from = 0;
-    std::vector<int64_t> urp; std::vector<int32_t> ucol; std::vector<float> uP, tbuf;
+    std::vector<int64_t> urp, ucut; std::vector<int32_t> ucol; std::vector<float> uP, tbuf, yrow;
     const int32_t* ga = nullptr; int gk = 0;   // centres of the geodesics G (their own, finer than the groups)
     struct Grouping { const int32_t* assign; int kc; const double* cntc; };
     std::vector<Grouping> grp; int grp_every = 2;   // groupings the shared pull takes in turn (empty: the first one only)
@@ -113,6 +115,23 @@ struct Ctx {
     float split3_r0 = 0.f, split3_r1 = 0.f;   // 3-D near/far split: smoothstep from r0 to r1 grid cells (r1 = 0: grid only)
     Ctx(uint64_t seed) : rng(seed) {}
 };
+
+#if defined(__AVX2__) && defined(__FMA__)
+static inline __m256 rcp_nr(__m256 q) {          // 1/q: rcp (12 bit) + one Newton step (~23 bit)
+    const __m256 r = _mm256_rcp_ps(q);
+    return _mm256_mul_ps(r, _mm256_fnmadd_ps(q, r, _mm256_set1_ps(2.f)));
+}
+static inline float hsum8(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v), hi = _mm256_extractf128_ps(v, 1); lo = _mm_add_ps(lo, hi);
+    lo = _mm_hadd_ps(lo, lo); lo = _mm_hadd_ps(lo, lo); return _mm_cvtss_f32(lo);
+}
+static inline __m256 sqrt_nr(__m256 x) {        // sqrt(x) = x rsqrt(x), one Newton step; x >= 1e-30
+    x = _mm256_max_ps(x, _mm256_set1_ps(1e-30f));
+    __m256 r = _mm256_rsqrt_ps(x);
+    r = _mm256_mul_ps(r, _mm256_fnmadd_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x), _mm256_mul_ps(r, r), _mm256_set1_ps(1.5f)));
+    return _mm256_mul_ps(x, r);
+}
+#endif
 
 // ------------------------------------------------------------------------------------------------ attraction
 void attraction(const Ctx& c, const float* y, float* out, bool pull) {
@@ -134,6 +153,27 @@ void attraction(const Ctx& c, const float* y, float* out, bool pull) {
 
 // Same forces from the upper triangle of the symmetric P: each pair read once, f_ij added to i and subtracted from j
 // (per-thread force buffers, then a sum). The edge arrays are the memory traffic of this step, so this halves it.
+// One row: point i against the points col[0..m), weights P. row [n][4]: x, y, g, h of every point (g, h: the long-range pull; unused without).
+template <bool PULL>
+static inline void attract_row(const float* row, int64_t i, const int32_t* col, const float* P, int64_t m, float lw, float idof, float* f) {
+    using namespace sv;
+    const float* ri = row + 4 * i; const vf X = set(ri[0]), Y = set(ri[1]), GI = set(ri[2]), HI = set(ri[3]), one = set(1.f), LW = set(lw), ID = set(idof);
+    vf s0 = set(0.f), s1 = s0; int32_t jt[8]; float pt[8];
+    for (int64_t e = 0; e < m; e += 8) {
+        const int32_t* j = col + e; const float* p = P + e; const int k = (int)std::min<int64_t>(8, m - e);
+        if (k < 8) {                    // the last few: filled up with the point itself at weight 0
+            for (int q = 0; q < 8; ++q) { jt[q] = q < k ? j[q] : (int32_t)i; pt[q] = q < k ? p[q] : 0.f; }
+            j = jt; p = pt;
+        }
+        vf x, y, g, h; load4<PULL>(row, j, x, y, g, h);
+        const vf d0 = X - x, d1 = Y - y, dd = fma(d0, d0, d1 * d1), w = load(p), q = w * rcp(dd + one); vf qi = q, qj = q;
+        if (PULL) {                     // one-sided: i is drawn by h_j, j by h_i
+            const vf l = (w * LW) * min(GI, g) * rcp(fma(dd, ID, one)); qi = fma(l, h, q); qj = fma(l, HI, q);
+        }
+        s0 = fma(qi, d0, s0); s1 = fma(qi, d1, s1); sub2(f, j, qj * d0, qj * d1, k);
+    }
+    f[2 * i] += sum(s0); f[2 * i + 1] += sum(s1);
+}
 void attraction_sym(Ctx& c, const float* y, float* out, bool pull) {
     const int64_t n = c.n; const int T = c.nthreads;
     if (c.urp.empty()) {
@@ -142,38 +182,43 @@ void attraction_sym(Ctx& c, const float* y, float* out, bool pull) {
         c.ucol.resize((size_t)c.urp[n]); c.uP.resize((size_t)c.urp[n]);
 #pragma omp parallel for schedule(static)
         for (int64_t i = 0; i < n; ++i) { int64_t p = c.urp[i]; for (int64_t e = c.rowptr[i]; e < c.rowptr[i + 1]; ++e) if (c.col[e] > i) { c.ucol[p] = c.col[e]; c.uP[p] = c.P[e]; ++p; } }
-        c.tbuf.resize((size_t)T * 2 * n);
-    }
-    const float inv_dof = 1.0f / c.alpha;
-    float* tb = c.tbuf.data();
-#pragma omp parallel num_threads(T)
-    {
-        const int t = omp_get_thread_num();
-        float* f = tb + (int64_t)t * 2 * n;
-        std::memset(f, 0, sizeof(float) * 2 * n);
-        const int64_t chunk = (n + T - 1) / T, s0 = t * chunk, s1 = std::min(n, s0 + chunk);
-        for (int64_t i = s0; i < s1; ++i) {
-            float a0 = 0.f, a1 = 0.f; const float yi0 = y[2 * i], yi1 = y[2 * i + 1];
-            for (int64_t e = c.urp[i]; e < c.urp[i + 1]; ++e) {
-                const int32_t j = c.ucol[e];
-                const float d0 = yi0 - y[2 * j], d1 = yi1 - y[2 * j + 1];
-                const float r2 = d0 * d0 + d1 * d1;
-                const float q = c.uP[e] / (1.f + r2 * inv_dof);
-                if (pull) {     // one-sided: i is drawn by h_j, j by h_i
-                    const float l = c.uP[e] * c.lp_w * std::min(c.lp_g[i], c.lp_g[j]) / (1.f + r2 * c.lp_inv_dof);
-                    const float qi = q + l * c.lp_h[j], qj = q + l * c.lp_h[i];
-                    a0 += qi * d0; a1 += qi * d1;
-                    f[2 * j] -= qj * d0; f[2 * j + 1] -= qj * d1;
-                    continue;
-                }
-                a0 += q * d0; a1 += q * d1;
-                f[2 * j] -= q * d0; f[2 * j + 1] -= q * d1;
-            }
-            f[2 * i] += a0; f[2 * i + 1] += a1;
+        c.tbuf.assign((size_t)T * 2 * n, 0.f); c.yrow.assign((size_t)4 * n, 0.f);
+        c.ucut.assign((size_t)T + 1, n); c.ucut[0] = 0;          // threads take rows with about equal numbers of edges (+ a row's fixed cost)
+        for (int t = 1; t < T; ++t) {
+            const double want = ((double)c.urp[n] + 8.0 * n) * t / T; int64_t a = c.ucut[t - 1], b = n;
+            while (a < b) { const int64_t h = (a + b) / 2; if ((double)c.urp[h] + 8.0 * h < want) a = h + 1; else b = h; }
+            c.ucut[t] = a;
         }
     }
-#pragma omp parallel for schedule(static) num_threads(T)
-    for (int64_t k = 0; k < 2 * n; ++k) { float s_ = 0.f; for (int t = 0; t < T; ++t) s_ += tb[(int64_t)t * 2 * n + k]; out[k] = s_; }
+    float* tb = c.tbuf.data(); float* row = c.yrow.data(); const float ia = 1.f / std::sqrt(c.alpha);
+#pragma omp parallel num_threads(T)
+    {
+        const int t = omp_get_thread_num(); const bool a1 = c.alpha == 1.f;
+#pragma omp for schedule(static)
+        for (int64_t i = 0; i < n; ++i) {       // (degrees of freedom other than 1: 1 + d^2 / alpha is taken as 1 + (d / sqrt(alpha))^2)
+            row[4 * i] = a1 ? y[2 * i] : y[2 * i] * ia; row[4 * i + 1] = a1 ? y[2 * i + 1] : y[2 * i + 1] * ia;
+            row[4 * i + 2] = pull ? c.lp_g[i] : 0.f; row[4 * i + 3] = pull ? c.lp_h[i] : 0.f;
+        }
+        float* f = tb + (int64_t)t * 2 * n; const float lw = c.lp_w, idof = c.lp_inv_dof * c.alpha;
+        for (int64_t i = c.ucut[t]; i < c.ucut[t + 1]; ++i) {
+            const int64_t e = c.urp[i], m = c.urp[i + 1] - e;
+            if (pull) attract_row<true>(row, i, c.ucol.data() + e, c.uP.data() + e, m, lw, idof, f);
+            else attract_row<false>(row, i, c.ucol.data() + e, c.uP.data() + e, m, 0.f, 0.f, f);
+        }
+#pragma omp barrier
+        // sum over the threads; thread t wrote to the points from its first row on. The buffers are cleared for the next call.
+        const int64_t BL = 1024, blocks = (n + BL - 1) / BL; const float sc = a1 ? 1.f : std::sqrt(c.alpha);
+#pragma omp for schedule(static)
+        for (int64_t b = 0; b < blocks; ++b) {
+            const int64_t k0 = 2 * b * BL, k1 = std::min(2 * n, k0 + 2 * BL); float* __restrict o = out;
+            for (int64_t k = k0; k < k1; ++k) { o[k] = tb[k]; tb[k] = 0.f; }
+            for (int u = 1; u < T; ++u) {
+                if (2 * c.ucut[u] >= k1) break;
+                float* __restrict fu = tb + (int64_t)u * 2 * n; for (int64_t k = k0; k < k1; ++k) { o[k] += fu[k]; fu[k] = 0.f; }
+            }
+            if (!a1) for (int64_t k = k0; k < k1; ++k) o[k] *= sc;
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ FFT repulsion
@@ -235,20 +280,6 @@ inline void kern_pair(double d2, double a, float& k, float& kk) {
 
 // exact pairwise repulsion for small maps (n <= exact2): no grid, so the cost does not depend on the map's extent
 #if defined(__AVX2__) && defined(__FMA__)
-static inline __m256 rcp_nr(__m256 q) {          // 1/q: rcp (12 bit) + one Newton step (~23 bit)
-    const __m256 r = _mm256_rcp_ps(q);
-    return _mm256_mul_ps(r, _mm256_fnmadd_ps(q, r, _mm256_set1_ps(2.f)));
-}
-static inline float hsum8(__m256 v) {
-    __m128 lo = _mm256_castps256_ps128(v), hi = _mm256_extractf128_ps(v, 1); lo = _mm_add_ps(lo, hi);
-    lo = _mm_hadd_ps(lo, lo); lo = _mm_hadd_ps(lo, lo); return _mm_cvtss_f32(lo);
-}
-static inline __m256 sqrt_nr(__m256 x) {        // sqrt(x) = x rsqrt(x), one Newton step; x >= 1e-30
-    x = _mm256_max_ps(x, _mm256_set1_ps(1e-30f));
-    __m256 r = _mm256_rsqrt_ps(x);
-    r = _mm256_mul_ps(r, _mm256_fnmadd_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x), _mm256_mul_ps(r, r), _mm256_set1_ps(1.5f)));
-    return _mm256_mul_ps(x, r);
-}
 // point LMC map side for one sample row: A = sqrt(sqrt(|y_i - y_l|) + 1e-6) over L landmarks (L % 8 == 0), stores A,
 // returns sum A, sum A^2, sum A B
 static inline void lmc_row_fast(float yi0, float yi1, const float* lx, const float* ly, const float* Bq, float* Aq, int L,
@@ -779,9 +810,97 @@ static void build_bank(Ctx& c) {
         c.bank_ranked = 1;
     }
 }
+// Weight of a point's own pull and of its cluster's: see bulk(). Computed once per iteration for the point and the cluster LMC.
+void bulk_weights(Ctx& c, const float* y) {
+    const int64_t n = c.n; c.bw.resize((size_t)n);
+    if (!c.far_own) { std::fill(c.bw.begin(), c.bw.end(), 1.f); return; }
+    const float far = (float)inv_mean_r2(y, n, 2); float* w = c.bw.data();
+#pragma omp parallel for simd schedule(static)
+    for (int64_t i = 0; i < n; ++i) w[i] = std::min(1.f, std::max(0.f, (4.f - std::sqrt((y[2 * i] * y[2 * i] + y[2 * i + 1] * y[2 * i + 1]) * far)) * (1.f / 1.5f)));
+}
+// One sampled point against the L landmarks (lx, ly) with data sides Bq: A = sqrt(d + 1e-6), d the map distance.
+// t: sums of A, A^2, A B; g: sums of B v, v and A v with v = (y_i - y_l) / (A d) (x and y each; pairs closer than 1e-9 left out).
+static inline void lmc_row(float yi0, float yi1, const float* lx, const float* ly, const float* Bq, int L, float* t, float* g) {
+    using namespace sv;
+    const vf Y0 = set(yi0), Y1 = set(yi1), eps = set(1e-6f), tiny = set(1e-30f), near = set(1e-9f);
+    vf sa = set(0.f), saa = sa, sab = sa, b0 = sa, b1 = sa, v0 = sa, v1 = sa, a0 = sa, a1 = sa;
+    for (int l = 0; l < L; l += 8) {
+        const vf d0 = Y0 - load(lx + l), d1 = Y1 - load(ly + l), B = load(Bq + l), r2 = max(fma(d0, d0, d1 * d1), tiny), r = rsqrt(r2);      // r = 1 / d
+        const vf d = r2 * r, u = d + eps, q = rsqrt(u), A = u * q, rr = only_ge(r, d, near), w0 = d0 * rr, w1 = d1 * rr, x0 = w0 * q, x1 = w1 * q;
+        sa = sa + A; saa = saa + u; sab = fma(A, B, sab);
+        a0 = a0 + w0; a1 = a1 + w1; v0 = v0 + x0; v1 = v1 + x1; b0 = fma(B, x0, b0); b1 = fma(B, x1, b1);
+    }
+    t[0] = sum(sa); t[1] = sum(saa); t[2] = sum(sab); g[0] = sum(b0); g[1] = sum(b1); g[2] = sum(v0); g[3] = sum(v1); g[4] = sum(a0); g[5] = sum(a1);
+}
+// Point LMC with the ranked landmark bank, in one pass over the sample: the gradient of a point is linear in three sums that do not
+// depend on the correlation, so they are taken together with the correlation's own. Leaves the pull (own part and shared part mixed) in ex.
+void point_lmc_bank(Ctx& c, const float* y, float* ex) {
+    const double tps = omp_get_wtime();
+    const int64_t m = c.m, n = c.n; const int L = c.L, T = c.nthreads;
+    if (c.bank.empty()) { c.lmc_calls = 0; }
+    const bool fresh = (c.lmc_calls++ % c.reuse) == 0 || c.bank.empty() || c.lut.empty();
+    if (fresh) {
+        std::vector<int32_t>& cnt = c.pcnt; cnt.assign((size_t)n, 0);
+        for (int64_t q = 0; q < m; ++q) ++cnt[c.rng.below(n)];
+        int64_t q = 0; for (int64_t i = 0; i < n; ++i) for (int k = cnt[i]; k > 0; --k) c.pts[q++] = i;       // in memory order
+        if (c.bank.empty()) build_bank(c);
+        // a random window of L consecutive bank columns (bank landmarks are random, so any window is a random
+        // landmark set; rows are then read contiguously instead of L scattered loads)
+        const int BL = c.bank_L, s0 = (int)c.rng.below(BL), k1 = std::min(L, BL - s0);
+        for (int l = 0; l < L; ++l) c.lm[l] = c.bank_lm[(s0 + l) % BL];
+        double sb = 0, sbb = 0;
+#pragma omp parallel for reduction(+ : sb, sbb) schedule(static)
+        for (int64_t q = 0; q < m; ++q) {
+            const float* br = c.bank.data() + (size_t)c.pts[q] * BL; float* Bq = c.Bbuf.data() + q * L; float tb = 0, tbb = 0;
+            std::memcpy(Bq, br + s0, sizeof(float) * k1); if (k1 < L) std::memcpy(Bq + k1, br, sizeof(float) * (L - k1));
+#pragma omp simd reduction(+ : tb, tbb)
+            for (int l = 0; l < L; ++l) { tb += Bq[l]; tbb += Bq[l] * Bq[l]; }
+            sb += tb; sbb += tbb;
+        }
+        c.sb_c = sb; c.sbb_c = sbb;
+    }
+    alignas(32) float lx[256], ly[256];
+    for (int l = 0; l < L; ++l) { lx[l] = y[2 * (int64_t)c.lm[l]]; ly[l] = y[2 * (int64_t)c.lm[l] + 1]; }
+    const double tp0 = omp_get_wtime(); c.tl[0] += tp0 - tps;
+    c.gs.resize((size_t)6 * m); float* gs = c.gs.data(); const float* B = c.Bbuf.data();
+    double sa = 0, saa = 0, sab = 0;
+#pragma omp parallel for reduction(+ : sa, saa, sab) schedule(static)
+    for (int64_t q = 0; q < m; ++q) {
+        const int64_t i = c.pts[q]; float t[3]; lmc_row(y[2 * i], y[2 * i + 1], lx, ly, B + q * L, L, t, gs + 6 * q);
+        sa += t[0]; saa += t[1]; sab += t[2];
+    }
+    const double tp1 = omp_get_wtime(); c.tl[1] += tp1 - tp0;
+    const double N_ = (double)m * L, ma = sa / N_, mb = c.sb_c / N_;
+    const double na = std::sqrt(std::max(saa - sa * ma, 0.0)) + 1e-12, nb = std::sqrt(std::max(c.sbb_c - c.sb_c * mb, 0.0)) + 1e-12;
+    const double r = (sab - sa * mb) / (na * nb); c.last_r = r;
+    // d(1 - corr)/dA / (2 A d) (y_i - y_l) summed over the landmarks = k0 sum(B v) + k1 sum(v) + k2 sum(A v)
+    const float k0 = (float)(-0.5 / (na * nb)), k1 = (float)(0.5 / na * (mb / nb - r * ma / na)), k2 = (float)(0.5 * r / (na * na));
+    c.own.resize((size_t)2 * n); float* own = c.own.data();
+    std::vector<double> gm((size_t)2 * c.kc, 0.0), part((size_t)T * 2 * c.kc, 0.0);
+    const float w = c.lmc_w * c.gscale, mix = c.coherent ? c.mix : 0.f; const float* bw = c.bw.data();
+#pragma omp parallel num_threads(T)
+    {
+        const int t = omp_get_thread_num(), nt = omp_get_num_threads(); double* pm = part.data() + (size_t)t * 2 * c.kc;
+        const int64_t i0 = n * t / nt, i1 = n * (t + 1) / nt; std::memset(own + 2 * i0, 0, sizeof(float) * 2 * (i1 - i0));
+        for (int64_t q = std::lower_bound(c.pts.begin(), c.pts.end(), i0) - c.pts.begin(); q < m && c.pts[q] < i1; ++q) {     // (sorted: no two threads share a point)
+            const int64_t i = c.pts[q]; const float* g = gs + 6 * q; const int a = c.assign[i];
+            const float g0 = k0 * g[0] + k1 * g[2] + k2 * g[4], g1 = k0 * g[1] + k1 * g[3] + k2 * g[5];
+            own[2 * i] += g0; own[2 * i + 1] += g1; pm[2 * a] += g0; pm[2 * a + 1] += g1;
+        }
+#pragma omp barrier
+#pragma omp single
+        for (int a = 0; a < c.kc; ++a) for (int d = 0; d < 2; ++d) { double v = 0; for (int u = 0; u < nt; ++u) v += part[(size_t)u * 2 * c.kc + 2 * a + d]; gm[2 * a + d] = v / c.cntc[a]; }
+#pragma omp for schedule(static)
+        for (int64_t i = 0; i < n; ++i) {
+            const int a = c.assign[i]; const float x = mix * bw[i];
+            ex[2 * i] = w * ((1.f - x) * own[2 * i] + x * (float)gm[2 * a]); ex[2 * i + 1] = w * ((1.f - x) * own[2 * i + 1] + x * (float)gm[2 * a + 1]);
+        }
+    }
+    c.tl[3] += omp_get_wtime() - tp1;
+}
 void point_lmc(Ctx& c, const float* y) {
     const double tps = omp_get_wtime();
-    const int64_t m = c.m; const int L = c.L, D = c.D;
+    const int64_t m = c.m; const int L = c.L, D = c.D; c.Abuf.resize((size_t)m * L);
     const bool fresh = (c.lmc_calls++ % c.reuse) == 0 || c.lut.empty() != !c.rank_global;
     if (!fresh) {
         // Reuse the previous sample (points, landmarks, data-side B): only the map side A and the cross sums change.
@@ -1072,32 +1191,34 @@ void cluster_lmc(Ctx& c, const float* y, const Pool& p, float* extra, bool has_e
     std::vector<double> g2((size_t)2 * nok);
     for (int u = 0; u < nok; ++u) { const int a = p.ok[u]; const double w = std::max(p.cntl[a], 1.f);
         g2[2 * u] = mu[2 * a] / w; g2[2 * u + 1] = mu[2 * a + 1] / w; }
-    std::vector<double> s2(np_), av(np_);
+    std::vector<double> dx(np_), dy(np_), av(np_), iv(np_);       // av = s^(1/4), iv = s^(-3/4), s = squared distance + 1e-8
     double sa = 0, sb = 0;
+    for (int64_t e = 0; e < np_; ++e) { dx[e] = g2[2 * p.iu0[e]] - g2[2 * p.iu1[e]]; dy[e] = g2[2 * p.iu0[e] + 1] - g2[2 * p.iu1[e] + 1]; }
+#pragma omp simd reduction(+ : sa, sb)
     for (int64_t e = 0; e < np_; ++e) {
-        const double d0 = g2[2 * p.iu0[e]] - g2[2 * p.iu1[e]], d1 = g2[2 * p.iu0[e] + 1] - g2[2 * p.iu1[e] + 1];
-        s2[e] = d0 * d0 + d1 * d1 + 1e-8; av[e] = std::pow(s2[e], 0.25); sa += av[e]; sb += p.dh[e];
+        const double q = std::sqrt(dx[e] * dx[e] + dy[e] * dy[e] + 1e-8), a = std::sqrt(q);
+        av[e] = a; iv[e] = 1.0 / (q * a); sa += a; sb += p.dh[e];
     }
     const double ma = sa / np_, mb = sb / np_;
     double saa = 0, sbb = 0, sab = 0;
+#pragma omp simd reduction(+ : saa, sbb, sab)
     for (int64_t e = 0; e < np_; ++e) { const double ac = av[e] - ma, bc = p.dh[e] - mb; saa += ac * ac; sbb += bc * bc; sab += ac * bc; }
     const double na = std::sqrt(saa) + 1e-12, nb = std::sqrt(sbb) + 1e-12, r = sab / (na * nb);
     c.last_rg = r;
     std::vector<double> gk((size_t)2 * nok, 0.0);
     for (int64_t e = 0; e < np_; ++e) {
         const double gdl = -((p.dh[e] - mb) / nb - r * (av[e] - ma) / na) / na;
-        const double coef = gdl * 0.5 * std::pow(s2[e], -0.75);
+        const double coef = gdl * 0.5 * iv[e], d0 = dx[e], d1 = dy[e];
         const int u = p.iu0[e], v = p.iu1[e];
-        const double d0 = g2[2 * u] - g2[2 * v], d1 = g2[2 * u + 1] - g2[2 * v + 1];
         gk[2 * u] += coef * d0; gk[2 * u + 1] += coef * d1; gk[2 * v] -= coef * d0; gk[2 * v + 1] -= coef * d1;
     }
     std::vector<float> gc((size_t)2 * kl, 0.f);
     for (int u = 0; u < nok; ++u) { const int a = p.ok[u]; const double w = std::max(p.cntl[a], 1.f);
         gc[2 * a] = (float)(c.gmics_w * c.gscale * gk[2 * u] / w); gc[2 * a + 1] = (float)(c.gmics_w * c.gscale * gk[2 * u + 1] / w); }
-    const double far = c.far_own ? inv_mean_r2(y, c.n, 2) : 0.0;
+    const float* bw = c.bw.data();
 #pragma omp parallel for
     for (int64_t i = 0; i < c.n; ++i) {
-        const int a = p.lab[i]; const float w = (float)bulk(y + 2 * i, 2, far);
+        const int a = p.lab[i]; const float w = bw[i];
         if (has_extra) { extra[2 * i] += w * gc[2 * a]; extra[2 * i + 1] += w * gc[2 * a + 1]; }
         else { extra[2 * i] = w * gc[2 * a]; extra[2 * i + 1] = w * gc[2 * a + 1]; }
     }
@@ -1107,22 +1228,23 @@ void cluster_lmc(Ctx& c, const float* y, const Pool& p, float* extra, bool has_e
 void step(Ctx& c, float* y, float* upd, float* gains, const float* attr, const float* rep, const float* extra,
           bool has_extra, float exag, float mom, float lr) {
     const int64_t n = c.n;
-    double s0 = 0, s1 = 0;
+    double s0 = 0, s1 = 0; const int64_t BL = 512, blocks = (n + BL - 1) / BL;
 #pragma omp parallel for reduction(+ : s0, s1) schedule(static)
-    for (int64_t i = 0; i < n; ++i) {
-        for (int d = 0; d < 2; ++d) {
-            float g = 4.f * (exag * attr[2 * i + d] - rep[2 * i + d]);
-            if (has_extra) g += extra[2 * i + d];
-            const float u = upd[2 * i + d];
-            const bool same = ((g > 0) == (u > 0)) && g != 0 && u != 0;
-            const float gn = same ? gains[2 * i + d] * 0.8f : gains[2 * i + d] + 0.2f;
-            gains[2 * i + d] = std::max(gn, 0.01f);
-            upd[2 * i + d] = mom * u - lr * gains[2 * i + d] * g;
+    for (int64_t b = 0; b < blocks; ++b) {
+        const int m = (int)std::min(BL, n - b * BL); const int64_t o = 2 * b * BL;
+        const float *__restrict at = attr + o, *__restrict re = rep + o, *__restrict xt = extra + o; float *__restrict yb = y + o, *__restrict ub = upd + o, *__restrict gb = gains + o;
+        const float ew = has_extra ? 1.f : 0.f;
+        for (int k = 0; k < 2 * m; ++k) {
+            const float g = 4.f * (exag * at[k] - re[k]) + ew * xt[k], u = ub[k], gn = ((g > 0.f) & (u > 0.f)) | ((g < 0.f) & (u < 0.f)) ? gb[k] * 0.8f : gb[k] + 0.2f, gm = std::max(gn, 0.01f);
+            gb[k] = gm; ub[k] = mom * u - lr * gm * g;
         }
-        const float nr = std::sqrt(upd[2 * i] * upd[2 * i] + upd[2 * i + 1] * upd[2 * i + 1]);
-        if (nr > 5.f) { upd[2 * i] *= 5.f / nr; upd[2 * i + 1] *= 5.f / nr; }
-        y[2 * i] += upd[2 * i]; y[2 * i + 1] += upd[2 * i + 1];
-        s0 += y[2 * i]; s1 += y[2 * i + 1];
+        float t0 = 0.f, t1 = 0.f;
+#pragma omp simd reduction(+ : t0, t1)
+        for (int i = 0; i < m; ++i) {
+            const float r2 = ub[2 * i] * ub[2 * i] + ub[2 * i + 1] * ub[2 * i + 1], sc = r2 > 25.f ? 5.f / std::sqrt(std::max(r2, 25.f)) : 1.f;
+            ub[2 * i] *= sc; ub[2 * i + 1] *= sc; yb[2 * i] += ub[2 * i]; yb[2 * i + 1] += ub[2 * i + 1]; t0 += yb[2 * i]; t1 += yb[2 * i + 1];
+        }
+        s0 += t0; s1 += t1;
     }
     const float m0 = (float)(s0 / n), m1 = (float)(s1 / n);
 #pragma omp parallel for schedule(static)
@@ -1155,7 +1277,7 @@ void* an_create(int64_t n, int D, const float* x, const int64_t* rowptr, const i
     }
     std::sort(c->fastN.begin(), c->fastN.end()); c->fastN.erase(std::unique(c->fastN.begin(), c->fastN.end()), c->fastN.end());
     c->attr.resize(2 * n); c->rep.resize(2 * n); c->extra.resize(2 * n); c->gl.resize(2 * n); c->interp.resize(5 * n);
-    c->Bbuf.resize((size_t)m * L); c->Abuf.resize((size_t)m * L); c->gq.resize(2 * m); c->XT.resize((size_t)D * L); c->GL.resize((size_t)std::max(kc, 1) * L);
+    c->Bbuf.resize((size_t)m * L); c->gq.resize(2 * m); c->XT.resize((size_t)D * L); c->GL.resize((size_t)std::max(kc, 1) * L);
     c->ylm.resize(2 * L); c->pts.resize(m); c->lm.resize(L);
     c->xsq.resize(n);
 #pragma omp parallel for
@@ -1198,7 +1320,10 @@ void an_run(void* h, float* y, float* upd, float* gains, int it0, int it1, int e
         c->gscale = sch ? c->sched[std::min<int>(it, (int)c->sched.size() - 1)] : 1.f;
         const bool lmc_on = sch ? c->gscale > 0.f : !early;
         if (!c->grp.empty() && !early) { const auto& g = c->grp[(it / c->grp_every) % c->grp.size()]; c->assign = g.assign; c->kc = g.kc; c->cntc = g.cntc; }
-        if (c->lmc_w > 0 && lmc_on) {
+        const bool cl = !c->pool.empty() && c->gmics_w > 0 && !early;
+        if (!d3 && ((c->lmc_w > 0 && lmc_on) || cl)) bulk_weights(*c, y);
+        if (c->lmc_w > 0 && lmc_on && !d3 && c->rank_global && c->bank_L >= c->L && c->L <= 256 && c->L % 8 == 0) { point_lmc_bank(*c, y, c->extra.data()); has_extra = true; }
+        else if (c->lmc_w > 0 && lmc_on) {
             if (d3) point_lmc3(*c, y); else point_lmc(*c, y);
             const float w = c->lmc_w * c->gscale; const double* g = c->gl.data(); float* ex = c->extra.data();
             const int64_t nd = (int64_t)c->dim * n;
@@ -1207,7 +1332,7 @@ void an_run(void* h, float* y, float* upd, float* gains, int it0, int it1, int e
             has_extra = true;
         }
         double t3 = omp_get_wtime();
-        if (!c->pool.empty() && c->gmics_w > 0 && !early) {
+        if (cl) {
             if (d3) cluster_lmc3(*c, y, c->pool[it % c->pool.size()], c->extra.data(), has_extra);
             else cluster_lmc(*c, y, c->pool[it % c->pool.size()], c->extra.data(), has_extra);
             has_extra = true;

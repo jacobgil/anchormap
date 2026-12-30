@@ -410,6 +410,7 @@ void lmc_finish3(Ctx& c, const float* y, double sa, double sb, double saa, doubl
 }
 
 void point_lmc3(Ctx& c, const float* y) {
+    c.Abuf.resize((size_t)c.m * c.L);
     const double tps = omp_get_wtime();
     const int64_t m = c.m; const int L = c.L, D = c.D;
     const bool fresh = (c.lmc_calls++ % c.reuse) == 0 || c.lut.empty() != !c.rank_global;
