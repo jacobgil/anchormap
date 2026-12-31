@@ -1,8 +1,10 @@
 """The CUDA library (anchormap/_cuda): what runs on it, what goes to the other engine, and that both behave alike to the caller."""
+import ctypes
 import glob
 import hashlib
 import os
 import pickle
+import platform
 import subprocess
 import sys
 import threading
@@ -13,6 +15,7 @@ import pytest
 
 from anchormap import AnchorMap, _cuda, _params, _rank_sizes
 from anchormap._api import _cuda_available
+from anchormap._cuda import _lib as _cuda_lib
 
 LIB = pytest.mark.skipif(_cuda.problem() is not None, reason=f'no CUDA library: {_cuda.problem()}')
 BOTH = pytest.mark.skipif(_cuda.problem() is not None or not _cuda_available(), reason='needs both GPU engines')
@@ -77,13 +80,52 @@ def test_settings_are_those_of_the_package():
 
 
 def test_the_gpu_code_is_that_of_the_sources():
-    """Fails when a kernel was changed without running tools/build_cuda.sh afterwards."""
-    root = _cuda.SOURCES
-    if not os.path.isdir(root):
-        pytest.skip('installed package')
+    """Fails when a kernel was changed without running tools/build_cuda.sh afterwards, or the binary is damaged."""
+    root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'cuda')
+    if not os.path.isfile(os.path.join(root, 'kernels.sha256')):
+        pytest.skip('the tests are not in a source tree')
+    want = {name: code for code, name in (line.split() for line in open(os.path.join(root, 'kernels.sha256')))}
     files = [os.path.join(root, 'src', 'kernels.cu')] + sorted(glob.glob(os.path.join(root, 'src', '*.cuh')))
-    code = b''.join(open(f, 'rb').read() for f in files)
-    assert hashlib.sha256(code).hexdigest() == open(os.path.join(root, 'kernels.sha256')).read().strip()
+    code = b''.join(open(f, 'rb').read().replace(b'\r\n', b'\n') for f in files)
+    assert hashlib.sha256(code).hexdigest() == want['sources']
+    assert hashlib.sha256(open(os.path.join(root, 'kernels.fatbin'), 'rb').read()).hexdigest() == want['kernels.fatbin']
+
+
+@pytest.mark.skipif(not (sys.platform == 'linux' and platform.machine() == 'x86_64'), reason='Linux on x86-64 only')
+def test_linux_has_a_library_that_loads():
+    """In the wheel jobs too: on a machine without an NVIDIA driver the library loads and says so."""
+    path = _cuda._library()
+    assert ctypes.CDLL(path).am_mem is not None
+    assert _cuda.problem() is None or 'driver' in _cuda.problem() or 'GPU' in _cuda.problem()
+
+
+@pytest.mark.skipif(sys.platform == 'linux' and platform.machine() == 'x86_64', reason='the library exists there')
+def test_other_platforms_have_none():
+    assert 'platform' in _cuda.problem()
+
+
+def _old_system(path):
+    """The library as an older system sees it: it asks for a version of the C library that is not there."""
+    code = open(_cuda._library(), 'rb').read()
+    assert code.count(b'\0GLIBC_2.2.5\0') == 1
+    open(path, 'wb').write(code.replace(b'\0GLIBC_2.2.5\0', b'\0GLIBC_9.9.9\0'))
+
+
+@pytest.mark.skipif(not (sys.platform == 'linux' and platform.machine() == 'x86_64'), reason='Linux on x86-64 only')
+@pytest.mark.parametrize('case, text', [('old system', 'GLIBC_9.9.9'), ('damaged', 'invalid ELF'), ('missing', 'No such file')])
+def test_a_library_that_does_not_load(case, text, tmp_path, monkeypatch):
+    """The fit runs on another engine, without a warning."""
+    path = str(tmp_path / 'library.so')
+    if case == 'old system':
+        _old_system(path)
+    elif case == 'damaged':
+        open(path, 'w').write('not a library ' * 100)
+    monkeypatch.setattr(_cuda, '_state', {}); monkeypatch.setattr(_cuda, '_library', lambda: path)
+    monkeypatch.setattr(_cuda_lib, '_L', None)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RuntimeWarning)
+        m = AnchorMap().fit(_data()); Y = m.transform(_data()[:5] + 0.1)
+    assert text in _cuda.problem() and m.info_['engine'] in ('triton', 'cpu') and np.isfinite(m.embedding_).all() and np.isfinite(Y).all()
 
 
 def test_no_library_no_harm(monkeypatch):

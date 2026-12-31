@@ -8,5 +8,6 @@ G="-gencode arch=compute_80,code=compute_80"
 for a in ${ARCHS:-75 80 86 89 90 120}; do G="$G -gencode arch=compute_$a,code=sm_$a"; done
 "${NVCC:-nvcc}" -U_GNU_SOURCE -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -std=c++17 -O3 -fatbin -Xfatbin -compress-all -prec-div=false -prec-sqrt=false \
   -ftz=true -diag-suppress 177 $G kernels.cu -o ../kernels.fatbin
-cat kernels.cu *.cuh | sha256sum | cut -d' ' -f1 > ../kernels.sha256        # tests_pkg/test_cuda_library.py: is the binary that of these sources?
+# checked by tests_pkg/test_cuda_library.py, also in the wheel jobs: the sources this binary was made from, and the binary
+{ cat kernels.cu *.cuh | sha256sum | sed 's/-$/sources/'; (cd ..; sha256sum kernels.fatbin); } > ../kernels.sha256
 ls -l ../kernels.fatbin
