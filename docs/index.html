@@ -155,7 +155,9 @@ footer{border-top:1px solid var(--rule);font-size:14px;color:var(--muted)}
 #scat{position:relative;height:380px}
 .lg{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:14px;color:var(--muted);margin-bottom:6px}
 .lg span{display:inline-flex;align-items:center;gap:6px}.lg i{width:11px;height:11px;border-radius:50%;display:inline-block}
-#rankPlot svg{display:block;max-width:100%}#rankPlot svg text{stroke:var(--sea);stroke-width:3px}
+#rankPlot{position:relative;max-width:860px}#rankPlot svg{display:block;max-width:100%}#rankPlot svg text{stroke:var(--sea);stroke-width:3px}
+#rankPlot g.pt{outline:none;cursor:default}#rankPlot g.pt:is(:hover,:focus) .halo{stroke:var(--ink);stroke-width:2}
+#rankTip{position:absolute;pointer-events:none;background:var(--panel);color:var(--ink);border:1px solid var(--rule);border-radius:4px;padding:6px 10px;font-size:14px;line-height:1.4;white-space:nowrap;z-index:2}
 .wt td,.wt th{padding:6px 8px}
 .wt .wc{display:inline-flex;align-items:center;gap:6px;justify-content:flex-end}
 .wt .wc i{display:inline-block;width:40px;height:8px;background:var(--grat);position:relative}
@@ -279,10 +281,9 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
   <p>180 public datasets, every library at its defaults (versions below the table), one run each. AnchorMap's defaults were chosen on 71 of the 180. On each dataset and score the 15 methods are ranked 1 to 15, and the ranks are averaged over the 179 datasets that all 15 finished (UMATO has no result on one).</p>
  </div>
  <div id="rankBlock" style="margin-bottom:34px">
-  <h3 style="margin-bottom:6px">Average rank among 15 methods, lower is better</h3>
-  <div class="lg"><span><i style="background:var(--route)"></i>overall</span><span><i style="background:var(--contour)"></i>local</span><span><i style="background:transparent;border:2px solid var(--ink)"></i>global</span></div>
+  <h3 style="margin-bottom:6px">Average rank among 15 methods: local against global</h3>
   <div id="rankPlot"></div>
-  <p class="note" style="margin:6px 0 30px">Dashed line: AnchorMap's overall rank. <span id="rankAxis"></span></p>
+  <p class="note" style="margin:6px 0 30px"><span id="rankAxis"></span> Local is the mean rank over LCMC, 10-NN recall, trustworthiness and continuity; global over distance correlation, DEMaP and class-centre order. The overall rank, over all seven, is in the table below.</p>
   <h3 style="margin-bottom:6px">Datasets won, of 179</h3>
   <p class="note" style="margin:0 0 8px">How often AnchorMap scores higher than each of five other methods. It keeps more neighbours (LCMC) than each of them on at least 161 of 179 datasets. It does not lead on every score: four methods have higher mean continuity, and one has a higher mean for class-centre order. Distance correlation is close: the two nearest methods are ahead on 79 and 94 datasets.</p>
   <div class="scroll"><table id="winTab" class="wt"></table></div>
@@ -686,13 +687,13 @@ getJ('results.json').then(R => {
   const COLS = [['lcmc_raw', 'LCMC'], ['knn10', '10-NN recall'], ['trust', 'Trust'], ['cont', 'Contin.'], ['spearman', 'Dist. Spearman'], ['demap', 'DEMaP'], ['centroid_spearman', 'Class-centre order']];
   const splits = Object.keys(R.quality), sp = splits[splits.length - 1];
   function tab() {
-    const RR = (R.ranks && R.ranks.rows) || {}, rk = m => RR[m] ? RR[m].all : null;   // overall average rank (all 7 scores)
+    const RR = (R.ranks && R.ranks.rows) || {}, rk = m => RR[m] ? RR[m].all : null, RC = [['all', 'Overall rank'], ['local', 'Local rank'], ['global', 'Global rank']], low = Object.fromEntries(RC.map(([k]) => [k, Math.min(...Object.values(RR).map(x => x[k]))]));
     const Q = R.quality[sp], ms = Object.keys(Q).filter(m => m !== 'AnchorMap CPU').sort((a, b) => (rk(a) ?? 99) - (rk(b) ?? 99) || Q[b].lcmc_raw - Q[a].lcmc_raw);
     const cols = COLS.filter(([k]) => ms.some(m => Q[m][k] != null));
     const best = {}; cols.forEach(([k]) => best[k] = Math.max(...ms.map(m => Q[m][k] ?? -1)));
-    $('#qtab').innerHTML = `<thead><tr><th>Method</th>${cols.map(([, l]) => `<th>${l}</th>`).join('')}<th>Average rank</th></tr></thead><tbody>` +
-      ms.map(m => `<tr${m.startsWith('AnchorMap') ? ' class="me"' : ''}><td>${esc(NAMES[m] || m)}</td>${cols.map(([k]) => { const v = Q[m][k];
-        return `<td${v != null && Math.abs(v - best[k]) < 5e-4 ? ' class="best"' : ''}>${v == null ? '–' : v.toFixed(3)}</td>`; }).join('')}<td>${rk(m) == null ? '–' : rk(m).toFixed(2)}</td></tr>`).join('') + '</tbody>';
+    $('#qtab').innerHTML = `<thead><tr><th>Method</th>${[...RC, ...cols].map(([, l]) => `<th>${l}</th>`).join('')}</tr></thead><tbody>` +
+      ms.map(m => `<tr${m.startsWith('AnchorMap') ? ' class="me"' : ''}><td>${esc(NAMES[m] || m)}</td>${RC.map(([k]) => `<td${RR[m] && RR[m][k] === low[k] ? ' class="best"' : ''}>${RR[m] ? RR[m][k].toFixed(2) : '–'}</td>`).join('')}${cols.map(([k]) => { const v = Q[m][k];
+        return `<td${v != null && Math.abs(v - best[k]) < 5e-4 ? ' class="best"' : ''}>${v == null ? '–' : v.toFixed(3)}</td>`; }).join('')}</tr>`).join('') + '</tbody>';
   }
   tab();
   $('#qnote').textContent = R.footnote || '';
@@ -705,30 +706,44 @@ getJ('results.json').then(R => {
   try { if (R.ranks) {
     const RK0 = R.ranks.rows || R.ranks, RK = Array.isArray(RK0) ? Object.fromEntries(RK0.map(x => [x.name || x.key, x.rank || x])) : RK0;
     const ms = Object.keys(RK).filter(m => !/CPU/.test(m)).sort((a, b) => RK[a].all - RK[b].all);
-    const box = $('#rankPlot'), vals = ms.flatMap(m => [RK[m].local, RK[m].global, RK[m].all]), v0 = Math.floor(Math.min(...vals) * 2) / 2, v1 = Math.ceil(Math.max(...vals) * 2) / 2;
-    const KEYS = [['all', 'overall'], ['local', 'local'], ['global', 'global']], first = Object.fromEntries(KEYS.map(([k]) => [k, Math.min(...ms.map(m => RK[m][k]))]));
+    /* one dot per method, both axes reversed: rank 1 lies towards the top right. One rank is equally long on both axes. */
+    const box = $('#rankPlot'), lim = k => { const v = ms.map(m => RK[m][k]); return [Math.min(...v) - 0.55, Math.max(...v) + 0.45]; }, [x0, x1] = lim('local'), [y0, y1] = lim('global');
+    const ticks = (a, b) => { const t = []; for (let v = Math.ceil(a); v <= b; v++) t.push(v); return t; };
+    const words = m => `overall ${RK[m].all.toFixed(2)}, local ${RK[m].local.toFixed(2)}, global ${RK[m].global.toFixed(2)}`;
+    const pen = document.createElement('canvas').getContext('2d');
     let lastW = 0;
     const rdraw = () => {
       const W = Math.max(300, box.clientWidth); if (W === lastW) return; lastW = W;
-      /* phones: name and values on a line of their own, the dots below over the whole width */
-      const small = W < 640, nh = small ? 22 : 0, rh = small ? 62 : 38, L = small ? 0 : 112, Rm = small ? 0 : 172, T = small ? 46 : 32, Hh = T + ms.length * rh + 4, X = v => L + 9 + (v - v0) / (v1 - v0) * (W - L - Rm - 18);
-      const cx = {all: W - 108, local: W - 54, global: W - 4}, ty = small ? 34 : 18;
+      const small = W < 560, L = 24, T = 28, u = (W - L - 4) / (x1 - x0), H = u * (y1 - y0), B = T + H, X = v => L + (x1 - v) * u, Y = v => T + (v - y0) * u;
+      const fs = small ? 13 : 15, rad = m => m === 'AnchorMap' ? (small ? 7 : 9) : (small ? 4.5 : 6);
       let g = '';
-      const tk = []; for (let v = Math.ceil(v0); v <= v1; v++) tk.push(v);
-      for (const v of tk) g += `<text x="${X(v)}" y="${ty}" text-anchor="middle">${v}</text>`;
-      for (const k in cx) g += `<text x="${cx[k]}" y="${small ? 12 : ty}" text-anchor="end"${k === 'all' ? ' style="font-weight:800"' : ''}>${k === 'all' ? 'overall' : k}</text>`;
-      const xa = X(RK.AnchorMap.all);     // AnchorMap's overall rank carried down
-      ms.forEach((m, i) => { const r = RK[m], y0 = T + i * rh, y = y0 + nh + (rh - nh) / 2, yt = small ? y0 + 17 : y + 5, me = m === 'AnchorMap';
-        if (me) g += `<rect x="0" y="${y0 + 1}" width="${W}" height="${rh - 2}" fill="var(--route)" opacity=".1"/>`;
-        for (const v of tk) g += `<line x1="${X(v)}" x2="${X(v)}" y1="${y0 + nh}" y2="${y0 + rh}" stroke="var(--muted)" opacity=".25"/>`;
-        if (i) g += `<line x1="${xa}" x2="${xa}" y1="${y0 + nh}" y2="${y0 + rh}" stroke="var(--route)" stroke-width="1.5" stroke-dasharray="3 4"/>`;
-        g += `<text class="nm" x="${small ? 4 : L - 8}" y="${yt}"${small ? '' : ' text-anchor="end"'}${me ? ' style="font-weight:800"' : ''}>${esc(NAMES[m] || m)}</text>`
-          + `<path d="M${X(r.local)} ${y - 10} L${X(r.all)} ${y} L${X(r.global)} ${y + 10}" fill="none" stroke="var(--muted)" stroke-width="1.5"/>`
-          + `<circle cx="${X(r.local)}" cy="${y - 10}" r="4.5" fill="var(--contour)"/><circle cx="${X(r.global)}" cy="${y + 10}" r="4" fill="var(--panel)" stroke="var(--ink)" stroke-width="2"/><circle cx="${X(r.all)}" cy="${y}" r="${small ? 6 : 7}" fill="var(--route)"/>`;
-        for (const k in cx) g += `<text x="${cx[k]}" y="${yt}" text-anchor="end"${r[k] === first[k] ? ' style="font-weight:800"' : ''}>${r[k].toFixed(2)}</text>`; });
-      box.innerHTML = `<svg viewBox="0 0 ${W} ${Hh}" width="${W}" height="${Hh}" role="img" aria-label="Average ranks of ${ms.length} methods">${g}</svg>`;
+      for (const v of ticks(x0, x1)) g += `<line x1="${X(v)}" x2="${X(v)}" y1="${T}" y2="${B}" stroke="var(--muted)" opacity=".22"/><text class="tk" x="${X(v)}" y="${B + 17}" text-anchor="middle">${v}</text>`;
+      for (const v of ticks(y0, y1)) g += `<line x1="${L}" x2="${W - 4}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--muted)" opacity=".22"/><text class="tk" x="${L - 6}" y="${Y(v) + 5}" text-anchor="end">${v}</text>`;
+      g += `<text class="ax" x="0" y="13" style="font-weight:700">Average global rank (↑ better)</text><text class="ax" x="${W - 4}" y="${B + 38}" text-anchor="end" style="font-weight:700">Average local rank (better →)</text>`;
+      /* labels: the first free place around the dot, near ones first; a leader line when it is a far one */
+      const dots = ms.map(m => ({m, x: X(RK[m].local), y: Y(RK[m].global), r: rad(m)})), put = [];
+      const clear = (b, d) => b[0] >= L + 2 && b[2] <= W - 2 && b[1] >= T && b[3] <= B - 2 && put.every(q => b[2] + 3 < q[0] || q[2] + 3 < b[0] || b[3] + 4 < q[1] || q[3] + 4 < b[1])
+        && dots.every(q => { const g = q === d ? 1 : 3, dx = Math.max(b[0] - q.x, 0, q.x - b[2]), dy = Math.max(b[1] - q.y, 0, q.y - b[3]); return Math.hypot(dx, dy) >= q.r + g; });
+      const crowd = d => dots.reduce((a, q) => a + (q === d ? 0 : 1 / Math.hypot(q.x - d.x, q.y - d.y)), 0), missed = [];
+      for (const d of [...dots].sort((a, b) => (b.m === 'AnchorMap') - (a.m === 'AnchorMap') || crowd(b) - crowd(a))) {
+        const me = d.m === 'AnchorMap', name = NAMES[d.m] || d.m; pen.font = `${me ? 800 : 500} ${fs}px Overpass,sans-serif`; const w = pen.measureText(name).width + 2, h = fs * 0.95; let ok = null;
+        for (const gap of [4, 14, 24, 36, 50]) { for (const [sx, sy] of [[1, 0], [-1, 0], [0, -1], [0, 1], [1, -1], [-1, -1], [1, 1], [-1, 1]]) {
+          const k = sx && sy ? 0.6 : 1, e = (d.r + gap) * k, bx = sx > 0 ? d.x + e : sx < 0 ? d.x - e - w : d.x - w / 2, by = sy > 0 ? d.y + e : sy < 0 ? d.y - e - h : d.y - h / 2, b = [bx, by, bx + w, by + h];
+          if (clear(b, d)) { ok = {b, gap}; break; } } if (ok) break; }
+        if (!ok) { missed.push(d.m); continue; }
+        put.push(ok.b); const b = ok.b; d.lab = `<text class="nm" x="${b[0] + 1}" y="${b[3] - h * 0.14}" style="font-size:${fs}px;font-weight:${me ? 800 : 500}">${esc(name)}</text>`;
+        if (ok.gap > 14) d.lead = `<line x1="${d.x}" y1="${d.y}" x2="${Math.max(b[0], Math.min(d.x, b[2]))}" y2="${Math.max(b[1], Math.min(d.y, b[3]))}" stroke="var(--muted)"/>`;
+      }
+      if (missed.length) console.error('rank plot: no room for the labels of ' + missed.join());
+      g += dots.map(d => d.lead || '').join('');
+      g += [...dots].reverse().map(d => `<g class="pt" tabindex="0" role="img" data-m="${esc(d.m)}" aria-label="${esc(NAMES[d.m] || d.m)}: ${words(d.m)}"><circle cx="${d.x}" cy="${d.y}" r="${d.r + 5}" fill="transparent"/><circle class="halo" cx="${d.x}" cy="${d.y}" r="${d.r}" fill="${d.m === 'AnchorMap' ? 'var(--route)' : 'var(--muted)'}"/>${d.lab || ''}</g>`).join('');
+      box.innerHTML = `<svg viewBox="0 0 ${W} ${B + 44}" width="${W}" height="${B + 44}" role="group" aria-label="Average local rank against average global rank of ${ms.length} methods">${g}</svg><div id="rankTip" hidden></div>`;
+      const tip = $('#rankTip'), show = d => { tip.innerHTML = `<b>${esc(NAMES[d.m] || d.m)}</b><br>overall ${RK[d.m].all.toFixed(2)}<br>local ${RK[d.m].local.toFixed(2)}<br>global ${RK[d.m].global.toFixed(2)}`; tip.hidden = false;
+        tip.style.left = Math.max(0, Math.min(W - tip.offsetWidth, d.x - tip.offsetWidth / 2)) + 'px'; tip.style.top = (d.y + d.r + 12 + tip.offsetHeight > B ? d.y - d.r - 12 - tip.offsetHeight : d.y + d.r + 12) + 'px'; };
+      box.querySelectorAll('g.pt').forEach(e => { const d = dots.find(q => q.m === e.dataset.m); e.onpointerenter = e.onfocus = () => show(d); e.onpointerleave = e.onblur = () => { tip.hidden = true; }; });
     };
-    $('#rankAxis').textContent = `The axis starts at ${v0}, not at 1.`;
+    $('#rankAxis').textContent = 'Rank 1 is best, so both axes are reversed and the best corner is the top right. The axes do not start at 1.';
+    document.fonts.ready.then(() => { lastW = 0; rdraw(); });      // label widths need the page's font
     new ResizeObserver(rdraw).observe(box); rdraw();
   } else $('#rankBlock').hidden = true; } catch (e) { console.error(e); $('#rankBlock').hidden = true; }
   try { const WN = R.wins || (R.ranks && R.ranks.wins); if (WN) { R.wins = WN;
