@@ -34,6 +34,7 @@
   then a map came out at about twice its scale with damaged neighbourhoods. The box now follows at once, and a point outside it counts
   as one on its border. 0.4.0 is not affected with its default number of iterations; it can be with other values of `n_iter` or
   `early_iters`.
+- GPU engine: a fit that ends with an error frees the memory of its CUDA graphs; before, PyTorch kept it reserved.
 
 ## 0.4.0
 

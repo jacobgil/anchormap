@@ -446,28 +446,30 @@ def _fused_loop(x, edges, y0, n, assign, rot, Ggeo, geo_assign, geo_w, clusters,
     loop = FusedLoop(runner, y, upd, gains, edges, torch.as_tensor(table, device=dev), flags, pull, spare, rep, x.contiguous(),
                      Ggeo.contiguous() if Ggeo is not None else None, geo_w, geo_assign, groupings, clusters,
                      min(n, max(p['lmc_points'], n // 2)), p['lmc_landmarks'], p['lmc_reuse'])
-    loop.refresh(0)
-    for it in range(total):
-        if (it - early_iters) in _teleports(p, 2):
-            moved = _teleport_groups(x, y, groupings, upd, p); info['teleported'] = info.get('teleported', 0) + moved
-            loop.refresh(it)
-            if moved:
-                plan.plan = None                # moved groups may lie outside the grid's box: a new one from the map as it is now
-        if restart and it == early_iters:       # in place: the graphs hold these buffers
-            upd.zero_(); gains.fill_(1.0)
-        cell = _cell_at(p, it, total)
-        if plan.f.cell != cell:
-            plan.f.cell = cell; plan.plan = None
-        if not rep.exact and (plan.plan is None or it % (2 if it < early_iters else REPLAN) == 0 or early_iters <= it < early_iters + 10):
-            if plan.plan is not None and it >= early_iters + 60:
-                plan.replan_lagged(y)
-            else:
-                plan.replan(y)
-            rep.plan(*plan.plan)
-        loop(it)
+    try:
+        loop.refresh(0)
+        for it in range(total):
+            if (it - early_iters) in _teleports(p, 2):
+                moved = _teleport_groups(x, y, groupings, upd, p); info['teleported'] = info.get('teleported', 0) + moved
+                loop.refresh(it)
+                if moved:
+                    plan.plan = None                # moved groups may lie outside the grid's box: a new one from the map as it is now
+            if restart and it == early_iters:       # in place: the graphs hold these buffers
+                upd.zero_(); gains.fill_(1.0)
+            cell = _cell_at(p, it, total)
+            if plan.f.cell != cell:
+                plan.f.cell = cell; plan.plan = None
+            if not rep.exact and (plan.plan is None or it % (2 if it < early_iters else REPLAN) == 0 or early_iters <= it < early_iters + 10):
+                if plan.plan is not None and it >= early_iters + 60:
+                    plan.replan_lagged(y)
+                else:
+                    plan.replan(y)
+                rep.plan(*plan.plan)
+            loop(it)
+    finally:
+        runner.close()                          # also when the fit fails
     _log('iteration', total, 'graph captures', runner.n_capt)
     info['graph_captures'] = runner.n_capt; info['graph_capture_s'] = round(runner.t_capt, 3)
-    runner.close()
     return y.clone()
 
 
