@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
 ### Changed
 
-- **2-D maps change.** Perplexity and neighbours per point (30 and 90) rise to 60 and 180 between 5,000 and 20,000 points, unless
+- **2-D maps change.** A fit gives a different map than 0.4.0 does with the same `random_state`; keep the fitted model, or 0.4.0,
+  where a map has to stay as it is. Perplexity and neighbours per point (30 and 90) rise to 60 and 180 between 5,000 and 20,000 points, unless
   they are given. Learning rate and local refinement follow the number of points in the same range, exaggeration ends over
   50 iterations instead of at once, and larger inputs get a weak long-range pull along the neighbour graph. The local refinement
   has a finer second stage on larger inputs and a last step that raises neighbour recall at sizes from 1 to 120. While that step still
@@ -15,7 +16,7 @@
   fit of a million points (50 columns) peaks at 6.6 GB instead of 4.2 GB.
 - The GPU engine's main loop, neighbour search and setup have new kernels and take less time. The CPU engine does more work
   than before; its kernels are faster in turn, so that a fit takes about as long as it did.
-- `transform` places new rows with the new last step of the refinement as well.
+- `transform` places new rows with the new last step of the refinement as well, without its global term, which acts in `fit` only.
 - The first GPU fit of a process loads libraries in background threads.
 - The package carries compiled GPU kernels for Triton 3.3.0 with PyTorch 2.7 (NVIDIA architectures sm75, 80, 86, 89, 90 and 120; only sm120
   has been run). With these versions the very first fit on a machine no longer waits for Triton to compile them. With any other version,
