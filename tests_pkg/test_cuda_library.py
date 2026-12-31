@@ -191,6 +191,18 @@ def test_a_failure_moves_the_fit_to_the_other_engine(monkeypatch):
             assert np.allclose(model.transform(X[:5] + 0.1), want, atol=0.02 * model.embedding_.std())
 
 
+@LIB
+def test_does_not_need_the_other_engine(monkeypatch):
+    """A PyTorch engine that cannot start does not concern a default fit, and the CPU takes what the library does not do."""
+    from anchormap import _api
+    monkeypatch.setattr(_api, '_gpu_problem', lambda: 'broken')
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RuntimeWarning)
+        assert AnchorMap().fit(_data()).info_['engine'] == 'cuda' and AnchorMap(device='cuda').fit(_data()).info_['engine'] == 'cuda'
+    with pytest.warns(RuntimeWarning, match='runs on the CPU'):
+        assert AnchorMap(n_components=3).fit(_data()).info_['engine'] == 'cpu'
+
+
 @BOTH
 def test_follows_pytorch_to_another_gpu(monkeypatch):
     import torch
