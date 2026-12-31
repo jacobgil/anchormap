@@ -409,7 +409,8 @@ def rank_grid(std):
 
 def rank_np(y, I, ref, cache, threads=1):
     """The rank step of fit for new rows at the positions y [m, 2] (the fitted points do not move): its sizes up to 60; every map
-    neighbour is pushed alike, the early pull has the weight it had in the fit. The map neighbours are searched once and ranked again at every step."""
+    neighbour is pushed alike, the early pull has the weight it had in the fit. The map neighbours are searched once and ranked again at every step.
+    Without the global term of fit: for new rows it cost more neighbours than it returned in distances."""
     from anchormap._native import lib, ptr
     from scipy.spatial import cKDTree
     Yr = ref['Y']; n = len(Yr)

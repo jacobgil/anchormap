@@ -245,6 +245,26 @@ def _move(py, pF, prm, phu, phg, n, a, unit, HOLD: tl.constexpr, BLOCK: tl.const
     tl.store(py + 2 * i + 1, tl.load(py + 2 * i + 1, mask=ok, other=0.0) + d1, mask=ok)
 
 
+@fast
+@triton.jit
+def _move_global(py, pat, pA, pstats, pF, prm, phu, phg, n, w, a, unit, L: tl.constexpr, HOLD: tl.constexpr):
+    # _move of one point with the global term: f = F R + w g, g the gradient of the correlation r between the ranks A of its distances to the
+    # L landmarks in the data (centred, unit norm over all points) and b = sqrt(distance on the map). pat: the landmarks at the start of the
+    # step, pstats: mean of b, 1 / norm of b - mean, r.
+    i = tl.program_id(0).to(tl.int64); k = tl.arange(0, L)
+    y0 = tl.load(py + 2 * i); y1 = tl.load(py + 2 * i + 1)
+    d0 = y0 - tl.load(pat + 2 * k); d1 = y1 - tl.load(pat + 2 * k + 1); r2 = d0 * d0 + d1 * d1
+    b = tl.sqrt(tl.sqrt(tl.maximum(r2, 1e-12))); mb = tl.load(pstats); ib = tl.load(pstats + 1); r = tl.load(pstats + 2)
+    c = tl.where(r2 > 1e-10, (tl.load(pA + i * L + k) - r * (b - mb) * ib) * ib * 0.5 / (b * b * b), 0.0)
+    Rk = tl.exp(tl.load(prm + i))
+    f0 = tl.load(pF + 2 * i) * Rk + w * tl.sum(c * d0, axis=0); f1 = tl.load(pF + 2 * i + 1) * Rk + w * tl.sum(c * d1, axis=0)
+    q = a * tl.minimum(Rk, unit) / (1.0 + tl.sqrt(f0 * f0 + f1 * f1)); e0 = q * f0; e1 = q * f1
+    if HOLD:
+        u0 = tl.load(phu + 2 * i); u1 = tl.load(phu + 2 * i + 1); s = tl.minimum(e0 * u0 + e1 * u1, 0.0) * tl.load(phg + i)
+        e0 = e0 - s * u0; e1 = e1 - s * u1
+    tl.store(py + 2 * i, y0 + e0); tl.store(py + 2 * i + 1, y1 + e1)
+
+
 class Level:
     """One level of the step: its constants, its lists and its force. discs: see _rank_sizes.levels (sizes of at most 64), nb: the data
     neighbours, nearest first, thinned like the sizes."""
@@ -315,3 +335,17 @@ def move(y, F, radius, hold_dir, hold, rate, unit):
     n = y.shape[0]; held = hold_dir is not None
     _move[((n + 255) // 256,)](y, F, radius, hold_dir if held else y, hold if held else radius, n, float(rate), float(unit), HOLD=held, BLOCK=256,
                                num_warps=1)
+
+
+def correlation(y, at, A):
+    """[mean of b, 1 / norm of b - mean, correlation of b with A], b [n, L] the square roots of the map distances to the landmarks `at`."""
+    b = (y[:, :1] - at[:, 0]).square_(); b += (y[:, 1:] - at[:, 1]).square_()
+    b = b.clamp_min_(1e-12).pow_(0.25); m = b.mean(); b -= m; norm = b.norm()
+    return torch.stack([m, 1.0 / norm, (A * b).sum() / norm]).float()
+
+
+def move_global(y, at, A, stats, w, F, radius, hold_dir, hold, rate, unit):
+    """One step of every point with the global term, in place: see _move_global."""
+    n, L = A.shape; held = hold_dir is not None
+    _move_global[(n,)](y, at, A, stats, F, radius, hold_dir if held else y, hold if held else radius, n, float(w), float(rate), float(unit), L=L, HOLD=held,
+                       num_warps=1)

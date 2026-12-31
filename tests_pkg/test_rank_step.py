@@ -150,16 +150,87 @@ def test_rank_step_raises_recall_and_keeps_the_layout(device):
 
 
 @GPU
-def test_the_engines_take_the_same_steps(monkeypatch):
+@pytest.mark.parametrize('with_global', [False, True])
+def test_the_engines_take_the_same_steps(with_global, monkeypatch):
     import torch
     from anchormap import _rank_sizes as S
     from anchormap._rankpolish import rankpolish
     from anchormap._rankpolish_cpu import rankpolish_cpu
     monkeypatch.setattr(S, 'STEPS', 5)                    # over many steps rounding differences grow in either engine
     r = np.random.default_rng(0); X = r.normal(size=(1500, 5)); y0 = (X[:, :2] * 9 + r.normal(size=(1500, 2))).astype(np.float32); nb = np_neighbours(X, 120)
-    a, wa = rankpolish(torch.as_tensor(y0, device='cuda'), torch.as_tensor(nb, device='cuda')); b, wb = rankpolish_cpu(y0, nb, 2); a = a.cpu().numpy()
+    ranks = ranks_of(X.astype(np.float32), 0, 'cpu') if with_global else None; c = lambda v: torch.as_tensor(v, device='cuda')
+    a, wa = rankpolish(c(y0), c(nb), ranks and tuple(map(c, ranks))); b, wb = rankpolish_cpu(y0, nb, 2, ranks); a = a.cpu().numpy()
     assert 0 < wa <= S.EARLY_WEIGHT and abs(wa / wb - 1) < 1e-4
     assert np.quantile(np.linalg.norm(a - b, axis=1), 0.99) < 0.05 * np.median(np.linalg.norm(a - y0, axis=1))
+
+
+def ranks_of(X, seed, device):
+    if device == 'cpu':
+        from anchormap._rankpolish_cpu import landmark_ranks_cpu
+        return landmark_ranks_cpu(X, seed, 2)
+    import torch
+    from anchormap._rankpolish import landmark_ranks
+    r = landmark_ranks(torch.as_tensor(X, device='cuda'), seed); return r and tuple(v.cpu().numpy() for v in r)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_landmark_ranks(device):
+    from anchormap import _rank_sizes as S
+    for n, d in ((128, 2), (1500, 21), (1500, 40)):
+        X = np.random.default_rng(n + d).normal(size=(n, d)).astype(np.float32); lm, A = ranks_of(X, 3, device)
+        assert len(set(lm.tolist())) == S.LANDMARKS and A.shape == (n, S.LANDMARKS) and np.array_equal(lm, S.landmarks(n, 3))
+        D = np.linalg.norm(X[:, None].astype(np.float64) - X[lm], axis=2).ravel(); want = np.empty(D.size); want[np.argsort(D)] = np.linspace(-1, 1, D.size)
+        assert abs(A.sum(dtype=np.float64)) < 1e-3 and abs((A.astype(np.float64) ** 2).sum() - 1) < 1e-4
+        apart = D > 0                                       # (a landmark and itself: equal distances, in any order)
+        assert np.abs(A.ravel() - want / np.linalg.norm(want))[apart].max() < 4 * 2 / D.size / np.linalg.norm(want)      # 4 ranks: near ties in float32
+    assert ranks_of(X[:127], 3, device) is None and S.landmarks(127, 3) is None
+    assert [round(S.global_weight(n), 4) for n in (200, 5000, 10000, 20000, 10 ** 6)] == [0.1, 0.1, 0.075, 0.05, 0.05]
+
+
+def correlation(y, lm, A):
+    """Correlation of the ranks A with the square roots of the map distances to the landmarks, and its gradient for the points with the landmarks,
+    the mean and the norm held fixed (float64)."""
+    y = np.asarray(y, np.float64); d = y[:, None] - y[lm]; r2 = (d ** 2).sum(2); b = np.maximum(r2, 1e-12) ** 0.25; c = b - b.mean(); s = np.linalg.norm(c); r = (A * c).sum() / s
+    return r, (np.where(r2 > 1e-10, (A - r * c / s) / s * 0.5 / b ** 3, 0)[..., None] * d).sum(1)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_global_term_matches_plain_sums(device, monkeypatch):
+    """One step with the global term against a step without it, at a weight that leaves nothing else of the force."""
+    from anchormap import _rank_sizes as S
+    monkeypatch.setattr(S, 'STEPS', 1); r = np.random.default_rng(0); n = 1500; X = r.normal(size=(n, 6)).astype(np.float32); y0 = (X[:, :2] * 7 + r.normal(size=(n, 2))).astype(np.float32)
+    nb = np_neighbours(X, 60); near = np_neighbours(y0, 20); lm, A = ranks_of(X, 1, device); _, g = correlation(y0, lm, A.astype(np.float64))
+    R = np.exp(np.log(((y0[:, None].astype(np.float64) - y0[near[:, 12:17]]) ** 2).sum(-1)).mean(1) / 2); out = {}
+
+    def step(ranks):
+        if device == 'cpu':
+            from anchormap._rankpolish_cpu import rankpolish_cpu
+            return rankpolish_cpu(y0, nb, 2, ranks, hold=0.0)[0]
+        import torch
+        from anchormap._rankpolish import rankpolish
+        c = lambda v: torch.as_tensor(v, device='cuda')
+        return rankpolish(c(y0), c(nb), ranks and tuple(map(c, ranks)), hold=0.0)[0].cpu().numpy()
+    q = S.RATE * np.minimum(R, S.CAP * y0.std())                      # a move m = q f / (1 + |f|), so f = m / (q - |m|)
+    for name, ranks in (('with', (lm, A)), ('without', None)):
+        m = step(ranks).astype(np.float64) - y0; out[name] = m / (q - np.linalg.norm(m, axis=1))[:, None]
+    want = S.GLOBAL_WEIGHT[0][1] * n * y0.std() * g; got = out['with'] - out['without']; e = np.linalg.norm(got - want, axis=1)
+    assert np.quantile(e, 0.99) < 0.01 * np.linalg.norm(want, axis=1).mean() + 1e-3
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_global_term_keeps_the_correlation(device):
+    r = np.random.default_rng(2); n = 1200; X = r.normal(size=(n, 8)).astype(np.float32); y0 = (X[:, :2] * 7 + 3 * r.normal(size=(n, 2))).astype(np.float32); nb = np_neighbours(X, 120)
+    lm, A = ranks_of(X, 1, device); got = []
+    for ranks in ((lm, A), None):
+        if device == 'cpu':
+            from anchormap._rankpolish_cpu import rankpolish_cpu
+            y = rankpolish_cpu(y0, nb, 2, ranks)[0]
+        else:
+            import torch
+            from anchormap._rankpolish import rankpolish
+            c = lambda v: torch.as_tensor(v, device='cuda'); y = rankpolish(c(y0), c(nb), ranks and tuple(map(c, ranks)))[0].cpu().numpy()
+        got.append(correlation(y, lm, A.astype(np.float64))[0])
+    assert got[0] > got[1] + 0.003, got
 
 
 @GPU

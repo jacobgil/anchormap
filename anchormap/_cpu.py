@@ -15,7 +15,7 @@ from anchormap._cpu_setup import (_pca, knn, cdist, classical_mds, smacof, local
 from anchormap import _cpu_kernels as CK
 from anchormap._params import exaggeration
 from anchormap._rank_sizes import NEIGHBOURS
-from anchormap._rankpolish_cpu import rankpolish_cpu
+from anchormap._rankpolish_cpu import landmark_ranks_cpu, rankpolish_cpu
 
 
 def fit_cpu(X, p, threads=None, log=None):
@@ -275,7 +275,10 @@ class _CPURun:
                 y = wpolish_cpu(x, y, self.threads, axes=axes, **p['polish_fine'])
             self._log('polish')
             if nb is not None:
-                y, self.info['_ref']['early'] = rankpolish_cpu(y, nb, self.threads)
+                ranks = landmark_ranks_cpu(self.info['_ref']['X'], seed, self.threads)      # in the order of the input rows; here: by centre
+                if ranks is not None:
+                    ranks = inv[ranks[0]], ranks[1][perm]
+                y, self.info['_ref']['early'] = rankpolish_cpu(y, nb, self.threads, ranks)
                 self._log('rank step')
         self._log('done')
         return y[inv]

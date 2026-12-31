@@ -2,6 +2,8 @@
 import math
 from collections import namedtuple
 
+import numpy as np
+
 STEPS = 88
 RATE = 0.6               # a step moves a point by rate x |f| / (1 + |f|) local radii (f: its force in units of that radius), falling to 0
 CAP = 0.15               # the radius counts at most this many map standard deviations (a large part of a small map otherwise)
@@ -20,6 +22,10 @@ HOLD = 1.0               # strength of the hold
 # Early pull: on the first EARLY_K data neighbours, during the first EARLY_SHARE of the steps, from about map rank EARLY_RANK on. Its weight is
 # EARLY_WEIGHT, or EARLY_FAR / f where that is less, f the mean distance of these neighbours as a share of the map (in map ranks).
 EARLY_K, EARLY_SHARE, EARLY_RANK, EARLY_WEIGHT, EARLY_FAR = 10, 0.3, 60, 0.4, 0.005
+# Global term: LANDMARKS points stand for the whole; from GLOBAL_MIN points on. Its weight at up to the first and from the second number of points of
+# GLOBAL_WEIGHT on, linear in log n between. The constants of the correlation are renewed every GLOBAL_EVERY steps.
+LANDMARKS, GLOBAL_MIN, GLOBAL_EVERY = 64, 128, 30
+GLOBAL_WEIGHT = (5000, 0.10), (20000, 0.05)
 
 # discs: [(size, lo, hi, weight)], lo..hi the map ranks that set the disc's radius; ranks: map neighbours needed; room: the ranks whose mean
 # log distance is the unit of a step. Counts of the wide level are in units of STRIDE.
@@ -56,6 +62,16 @@ def early(level, n):
     with the weight w u / (u + half) min(1, share u)."""
     smax = level.discs[-1][0]; k = min(K, smax)
     return min(EARLY_K, smax), math.ceil(EARLY_SHARE * STEPS), EARLY_RANK / k, k / n
+
+
+def global_weight(n):
+    (a, wa), (b, wb) = GLOBAL_WEIGHT
+    return wa + (wb - wa) * min(1.0, max(0.0, math.log(n / a) / math.log(b / a)))
+
+
+def landmarks(n, seed):
+    """The rows that serve as landmarks, the same for both engines (None: too few points for the global term)."""
+    return np.random.default_rng(seed).choice(n, LANDMARKS, replace=False) if n >= GLOBAL_MIN else None
 
 
 def levels(k, n):

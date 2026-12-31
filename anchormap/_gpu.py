@@ -24,7 +24,7 @@ from anchormap._gpu_loop import MAX_POINTS, ROW, FusedLoop, pull_target
 from anchormap._gpu_parts import _Planner
 from anchormap._params import exaggeration
 from anchormap._rank_sizes import NEIGHBOURS
-from anchormap._rankpolish import rankpolish
+from anchormap._rankpolish import landmark_ranks, rankpolish
 from anchormap._wpolish import wpolish
 from anchormap import _gpu_lmc as LK
 
@@ -40,13 +40,13 @@ def fit_gpu(X, p, threads=None, log=None):
         torch.set_num_threads(int(threads))
     with torch.no_grad():
         X = torch.as_tensor(X, device='cuda', dtype=torch.float32)
-        y, nb = _fit(X, p, info, _log)
+        y, nb, ranks = _fit(X, p, info, _log)
         if p.get('polish') and p['dim'] == 2:
             y = wpolish(X, y, **p['polish'])
             if p.get('polish_fine', {}).get('passes'):
                 y = wpolish(X, y, batch=256, **p['polish_fine'])
             if nb is not None:
-                y, info['_ref']['early'] = rankpolish(y, nb)
+                y, info['_ref']['early'] = rankpolish(y, nb, ranks)
             _log('polish')
         return y.cpu().numpy(), info
 
@@ -93,8 +93,9 @@ def _fit(X, p, info, _log):
     info['_ref'] = dict(X=xk.cpu().numpy(), mean=None if mu_k is None else mu_k.cpu().numpy(),
                         V=None if V_k is None else V_k.cpu().numpy(),
                         scale=dist[:, :min(p['local_neighbors'], k_nb)].mean(1).cpu().numpy())
-    del xk, V_k
     nb = idx[:, :NEIGHBOURS].int() if p.get('rank') else None
+    ranks = landmark_ranks(xk, seed) if p.get('rank') and p['dim'] == 2 else None
+    del xk, V_k
     if k_all > k_nb:
         idx = idx[:, :k_nb].contiguous(); dist = dist[:, :k_nb].contiguous()
     knn10 = idx[:, :10].contiguous()
@@ -224,7 +225,7 @@ def _fit(X, p, info, _log):
     edges = [ei, ej, ew]; del ei, ej, ew        # handed over: the loop frees the edge lists once its own form is built
     y = (_fused_loop if fused else _loop)(x, edges, y0, n, assign, rot, Ggeo, geo_assign, geo_w, pool, late, spare, knn10, p, info, _log)
     _log('done')
-    return y[inv], nb
+    return y[inv], nb, ranks
 
 
 def _fit_2d(D, mass):

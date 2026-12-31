@@ -236,6 +236,31 @@ static float early_weight(const float* y, int64_t n, const int32_t* cand, int C,
     return (float)std::min<double>(top, far / std::max(s / ((double)n * e.k), 1e-6));
 }
 
+// The global term (_rankpolish.py): f += w g, g the gradient of the correlation between the ranks A [n, L] of the distances to the landmarks in the
+// data (mean 0, unit norm) and b = sqrt(distance on the map). at: the landmarks at the start of the step, all x, then all y. mean, inv, corr:
+// mean of b, 1 / norm of b - mean, the correlation. L is a multiple of 8.
+struct Global { const int32_t* lm; const float* A; int L, every; float w, mean, inv, corr; std::vector<float> at; };
+static inline void root(vf r2, vf& b, vf& i2) { const vf q = rsqrt(r2), d = r2 * q; b = d * rsqrt(d); i2 = q * q; }          // sqrt(distance), 1 / r2
+static inline void add_global(const Global& g, const float* A, float px, float py, float& fx, float& fy) {
+    const vf X = set(px), Y = set(py), m = set(g.mean), s = set(-g.corr * g.inv), k = set(0.5f * g.inv * g.w), tiny = set(1e-12f), far = set(1e-10f);
+    const float *ax = g.at.data(), *ay = ax + g.L; vf gx = set(0.f), gy = gx;
+    for (int c = 0; c < g.L; c += 8) {
+        const vf u = X - load(ax + c), v = Y - load(ay + c), r2 = max(fma(u, u, v * v), tiny); vf b, i2; root(r2, b, i2);
+        const vf e = only_ge(fma(b - m, s, load(A + c)) * k * (b * i2), r2, far);
+        gx = fma(e, u, gx); gy = fma(e, v, gy);
+    }
+    fx += sum(gx); fy += sum(gy);
+}
+// sums of b, b^2 and A b for one point
+static inline void add_moments(const Global& g, const float* A, float px, float py, double* t) {
+    const float *ax = g.at.data(), *ay = ax + g.L; const vf X = set(px), Y = set(py), tiny = set(1e-12f); vf s = set(0.f), q = s, a = s;
+    for (int c = 0; c < g.L; c += 8) {
+        const vf u = X - load(ax + c), v = Y - load(ay + c); vf b, i2; root(max(fma(u, u, v * v), tiny), b, i2);
+        s = s + b; q = fma(b, b, q); a = fma(b, load(A + c), a);
+    }
+    t[0] += sum(s); t[1] += sum(q); t[2] += sum(a);
+}
+
 struct Opts {
     int klo, khi, stride, C, steps, rerank, every2; float rate, unit, entropy, strange, gamma; int T;
 };
@@ -245,7 +270,7 @@ struct Opts {
 // cand [n, C]: the candidates of a point, kept sorted by map distance. The two top bits of an entry: the candidate is not a data neighbour
 // (STR1: not among the first L1.smax, STR2: not among the first stride L2.smax).
 static const uint32_t STR1 = 1u << 31, STR2 = 1u << 30, ID = STR2 - 1;
-static void steps(float* y, int64_t n, const int32_t* nb, int K, const Lev& L1, const Lev& L2, const Opts& o, Early& early, float top, float far) {
+static void steps(float* y, int64_t n, const int32_t* nb, int K, const Lev& L1, const Lev& L2, const Opts& o, Early& early, float top, float far, Global* gl) {
     const int C = o.C, T = o.T, g = o.stride, mb = L1.mb, mb2 = L2.mb; const bool two = L2.S > 0;
     const int64_t n2 = 2 * n;
     std::vector<int32_t> cand((size_t)n * C);
@@ -266,6 +291,7 @@ static void steps(float* y, int64_t n, const int32_t* nb, int K, const Lev& L1, 
     }
     std::vector<float> F((size_t)T * n2, 0.f), rm(n);
     const float kc = (float)(o.khi - o.klo + 1);
+    std::vector<double> moments((size_t)T * 8);
     // one team for all steps (a team per loop cost more than the loops on small inputs)
 #pragma omp parallel num_threads(T)
     {
@@ -306,6 +332,23 @@ static void steps(float* y, int64_t n, const int32_t* nb, int K, const Lev& L1, 
                 }
                 Fl[2 * i] += fx; Fl[2 * i + 1] += fy;
             }
+            if (gl) {
+#pragma omp single
+                for (int c = 0; c < gl->L; ++c) { gl->at[c] = y[2 * (int64_t)gl->lm[c]]; gl->at[gl->L + c] = y[2 * (int64_t)gl->lm[c] + 1]; }
+                if (t % gl->every == 0) {
+                    double m[3] = {0, 0, 0};
+#pragma omp for schedule(static)
+                    for (int64_t i = 0; i < n; ++i) add_moments(*gl, gl->A + i * gl->L, y[2 * i], y[2 * i + 1], m);
+                    std::copy(m, m + 3, &moments[(size_t)omp_get_thread_num() * 8]);
+#pragma omp barrier
+#pragma omp single
+                    {
+                        double s[3] = {0, 0, 0}; for (int u = 0; u < nt; ++u) for (int c = 0; c < 3; ++c) s[c] += moments[(size_t)u * 8 + c];
+                        const double N = (double)n * gl->L, inv = 1.0 / std::sqrt(std::max(s[1] - s[0] * s[0] / N, 1e-30));
+                        gl->mean = (float)(s[0] / N); gl->inv = (float)inv; gl->corr = (float)(s[2] * inv);
+                    }
+                }
+            }
             const float sc = o.rate * (1.f - (float)t / (float)o.steps);
             const int BL = 512; const int64_t blocks = (n + BL - 1) / BL;
 #pragma omp for schedule(static)
@@ -321,6 +364,7 @@ static void steps(float* y, int64_t n, const int32_t* nb, int K, const Lev& L1, 
                 float* __restrict yb = y + 2 * s0;
                 for (int c = 0; c < m; ++c) {
                     float fx = f[2 * c] * R[c], fy = f[2 * c + 1] * R[c];
+                    if (gl) add_global(*gl, gl->A + (s0 + c) * gl->L, yb[2 * c], yb[2 * c + 1], fx, fy);
                     const float st = sc * std::min(R[c], o.unit) / (1.f + std::sqrt(fx * fx + fy * fy));
                     f[2 * c] = fx * st; f[2 * c + 1] = fy * st;
                 }
@@ -342,11 +386,12 @@ static void steps(float* y, int64_t n, const int32_t* nb, int K, const Lev& L1, 
 // y [n, 2] is refined in place. nb [n, K]: data neighbours, nearest first. sizes / lo / hi / coef [S + S2]: the discs of the first level,
 // then those of the wide level (in thinned counts; S2 = 0: none). mb, mb2: ranked map neighbours of the levels. klo, khi: band of the disc
 // whose radius is the unit of a step, `unit` its cap. C: candidates (at least mb and stride x mb2, less than n). ek .. far: the early pull
-// (rk::Early, rk::early_weight; ek <= sizes[S - 1]); its weight is returned.
+// (rk::Early, rk::early_weight; ek <= sizes[S - 1]); its weight is returned. lm [L], A [n, L], wg: landmarks, ranks and weight of the global term
+// (rk::Global; L = 0: none), its constants renewed every gevery steps.
 float an_rankpolish(float* y, int64_t n, const int32_t* nb, int K, const int32_t* sizes, const int32_t* lo, const int32_t* hi, const float* coef,
                    int S, int S2, int mb, int mb2, int klo, int khi, int stride, int C, int steps, int rerank, int every2,
                    float rate, float unit, float entropy, float strange, float push, float gamma, int ek, int esteps, float half, float share, float top,
-                   float far, int T) {
+                   float far, const int32_t* lm, const float* A, int L, float wg, int gevery, int T) {
     rk::Early early{ek, esteps, klo, khi, half, share, 0.f};
     const rk::Opts o{klo, khi, stride, C, steps, rerank, every2, rate, unit, entropy, strange, gamma, T};
     const rk::Lev L1{sizes, lo, hi, coef, S, mb, sizes[S - 1], push};
@@ -366,16 +411,49 @@ float an_rankpolish(float* y, int64_t n, const int32_t* nb, int K, const int32_t
     for (size_t c = 0; c < (size_t)G * G; ++c) start[c + 1] += start[c];
     for (int64_t i = 0; i < n; ++i) { const int32_t r = start[cell[i]]++; perm[r] = (int32_t)i; inv[i] = r; }
     std::vector<float> yp(2 * (size_t)n);
-    std::vector<int32_t> nbp((size_t)n * K);
+    std::vector<int32_t> nbp((size_t)n * K), lmp(L); std::vector<float> Ap((size_t)n * L);
+    for (int c = 0; c < L; ++c) lmp[c] = inv[lm[c]];
 #pragma omp parallel for schedule(static) num_threads(T)
     for (int64_t r = 0; r < n; ++r) {
         const int64_t i = perm[r];
         yp[2 * r] = y[2 * i]; yp[2 * r + 1] = y[2 * i + 1];
         for (int q = 0; q < K; ++q) nbp[r * K + q] = inv[nb[i * K + q]];
+        std::copy(A + i * L, A + (i + 1) * L, Ap.data() + r * L);
     }
-    rk::steps(yp.data(), n, nbp.data(), K, L1, L2, o, early, top, far);
+    rk::Global gl{lmp.data(), Ap.data(), L, gevery, wg, 0.f, 0.f, 0.f, std::vector<float>(2 * (size_t)L)};
+    rk::steps(yp.data(), n, nbp.data(), K, L1, L2, o, early, top, far, L ? &gl : nullptr);
     for (int64_t r = 0; r < n; ++r) { const int64_t i = perm[r]; y[2 * i] = yp[2 * r]; y[2 * i + 1] = yp[2 * r + 1]; }
     return early.w;
+}
+
+// A [n, L]: the ranks of the distances from the points x [n, d] to the landmarks x[lm] among all n L of them, mean 0 and unit norm.
+void an_landmark_ranks(const float* x, int64_t n, int d, const int32_t* lm, int L, float* A, int T) {
+    using namespace sv;
+    const int64_t N = n * L; std::vector<uint64_t> a(N), b(N);              // distance (bits of a float >= 0: ordered like it), entry
+#pragma omp parallel for schedule(static) num_threads(T)
+    for (int64_t i = 0; i < n; ++i) for (int l = 0; l < L; ++l) {
+        const float *p = x + i * d, *q = x + (int64_t)lm[l] * d; vf s = set(0.f), t = s; int c = 0; float r = 0.f;
+        for (; c + 16 <= d; c += 16) { const vf u = load(p + c) - load(q + c), v = load(p + c + 8) - load(q + c + 8); s = fma(u, u, s); t = fma(v, v, t); }
+        for (; c < d; ++c) r += (p[c] - q[c]) * (p[c] - q[c]);
+        r += sum(s + t); uint32_t k; std::memcpy(&k, &r, 4); a[i * L + l] = (uint64_t)k << 32 | (uint32_t)(i * L + l);
+    }
+    const int BITS = 11, B = 1 << BITS; std::vector<int64_t> at((size_t)T * B);
+#pragma omp parallel num_threads(T)
+    {
+        const int u = omp_get_thread_num(), nt = omp_get_num_threads(); const int64_t lo = N * u / nt, hi = N * (u + 1) / nt; int64_t* h = &at[(size_t)u * B];
+        for (int s = 32; s < 64; s += BITS) {       // radix sort by the distance, stable
+            std::fill(h, h + B, 0); for (int64_t k = lo; k < hi; ++k) ++h[a[k] >> s & (B - 1)];
+#pragma omp barrier
+#pragma omp single
+            { int64_t e = 0; for (int v = 0; v < B; ++v) for (int w = 0; w < nt; ++w) { const int64_t m = at[(size_t)w * B + v]; at[(size_t)w * B + v] = e; e += m; } }
+            for (int64_t k = lo; k < hi; ++k) b[h[a[k] >> s & (B - 1)]++] = a[k];
+#pragma omp barrier
+#pragma omp single
+            a.swap(b);
+        }
+        const double c = 1.0 / std::sqrt((double)N * (N + 1.0) / (3.0 * (N - 1.0)));
+        for (int64_t k = lo; k < hi; ++k) A[(uint32_t)a[k]] = (float)((2.0 * (double)k / (double)(N - 1) - 1.0) * c);
+    }
 }
 
 // New rows on a finished map (transform): the points q [m, 2] take the steps of the first level against the fitted points y, which stay.

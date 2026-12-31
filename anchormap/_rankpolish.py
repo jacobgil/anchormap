@@ -13,6 +13,11 @@ Early pull: during the first steps the 10 nearest data neighbours of a point als
 log distance. It draws in neighbours that the layout left far apart, while the steps are still long. No push balances it, so it is
 weak, and weaker still the farther such neighbours stand on the map as a whole (_rank_sizes.py: EARLY_...).
 
+Global term: every step also moves a point along the gradient of the correlation, over the pairs of all points with 64 fixed random landmarks,
+between the ranks of the distances in the data and the square roots of the distances on the map (the measure of the main optimisation's global
+pull). Single points otherwise drift where the discs send them, whatever that does to the layout; the loss of rank correlation is largest on
+small inputs, and so is the weight (_rank_sizes.py: GLOBAL_...).
+
 A constant push from the nearest map neighbour (ENTROPY) keeps points from coinciding. The large sizes work on lists thinned by rank
 (every STRIDE-th neighbour) and act on every WIDE_EVERY-th step only.
 
@@ -86,18 +91,33 @@ def _hold(y, cand, nb, gamma):
     return (c / share.clamp_min(1e-9)).contiguous(), (gamma * share).clamp_max(1.0).contiguous()
 
 
+def landmark_ranks(x, seed):
+    """(landmarks [L], ranks [n, L]) for the global term: ranks of the distances from the points x [n, d] to the landmarks among all n L of them,
+    centred and scaled to unit norm. None: too few points."""
+    lm = S.landmarks(len(x), seed)
+    if lm is None:
+        return None
+    lm = torch.as_tensor(lm, device=x.device)
+    order = torch.cdist(x, x[lm], compute_mode='use_mm_for_euclid_dist').flatten().argsort()
+    A = torch.empty(len(order), device=x.device); A[order] = torch.linspace(-1, 1, len(order), device=x.device); del order
+    A -= A.mean(); A /= A.norm()
+    return lm, A.view(len(x), -1)
+
+
 @torch.no_grad()
-def rankpolish(y, nb, hold=S.HOLD):
-    """y [n, 2] the map, nb [n, k] the data neighbours of every point, nearest first (S.NEIGHBOURS of them, or all there are).
-    Returns the refined map (same device) and the weight of the early pull; fewer than 64 points: y unchanged."""
+def rankpolish(y, nb, ranks=None, hold=S.HOLD):
+    """y [n, 2] the map, nb [n, k] the data neighbours of every point, nearest first (S.NEIGHBOURS of them, or all there are),
+    ranks: landmark_ranks of the data (None: no global term). Returns the refined map (same device) and the weight of the early pull; fewer than 64 points: y unchanged."""
     from anchormap._gpu_setup import morton_order
-    from anchormap._rankpolk import Level, early_pull, early_weight, move, rank, strangers
+    from anchormap._rankpolk import Level, correlation, early_pull, early_weight, move, move_global, rank, strangers
     n = y.shape[0]
     if n < 64:
         return y, 0.0
     # Points along a Morton curve of the map: a point and its neighbours, on the map and in the data, sit close in memory.
     order = morton_order(y); inv = torch.empty_like(order); inv[order] = torch.arange(n, device=y.device)
     y = y[order].contiguous(); inv32 = inv.int(); nb = torch.cat([inv32[nb[order[s:s + 65536]]] for s in range(0, n, 65536)])
+    if ranks is not None:
+        lm, A = inv[ranks[0]], ranks[1][order].contiguous(); weight_global = S.global_weight(n) * n * float(y.std())
     a, b = S.levels(nb.shape[1], n); C = S.candidates(a, b, n)
     cand = _map_neighbours_exact(y, C) if n <= EXACT_N else _map_neighbours_windows(y, C)
     level = Level(a, nb, S.ENTROPY)
@@ -119,5 +139,12 @@ def rankpolish(y, nb, hold=S.HOLD):
             if t == 0:
                 weight = early_weight(y, level.nb, radius, map_share)
             early_pull(y, level.nb, radius, F, weight, half, map_share)
-        move(y, F, radius, hold_dir, share, S.RATE * (1.0 - t / S.STEPS), unit)
+        rate = S.RATE * (1.0 - t / S.STEPS)
+        if ranks is None:
+            move(y, F, radius, hold_dir, share, rate, unit)
+            continue
+        at = y[lm]                              # the landmarks at the start of the step
+        if t % S.GLOBAL_EVERY == 0:
+            stats = correlation(y, at, A)
+        move_global(y, at, A, stats, weight_global, F, radius, hold_dir, share, rate, unit)
     return y[inv], float(weight)
