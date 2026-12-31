@@ -9,10 +9,14 @@ only neighbours near the edge of the disc feel a force: they are pulled in, and 
 by (nearly) the same total amount, those that are not data neighbours harder than the others. Neighbours well inside and far
 outside get nothing, which is why the layout as a whole stays where the main optimisation left it.
 
+Early pull: during the first steps the 10 nearest data neighbours of a point also pull from outside its discs, with a constant force in
+log distance. It draws in neighbours that the layout left far apart, while the steps are still long. No push balances it, so it is
+weak, and weaker still the farther such neighbours stand on the map as a whole (_rank_sizes.py: EARLY_...).
+
 A constant push from the nearest map neighbour (ENTROPY) keeps points from coinciding. The large sizes work on lists thinned by rank
 (every STRIDE-th neighbour) and act on every WIDE_EVERY-th step only.
 
-Hold: the step has no force from a data neighbour far outside the discs, so a point with neighbours in two places would sink into the
+Hold: apart from that pull no force comes from a data neighbour far outside the discs, so a point with neighbours in two places would sink into the
 nearer group. At the start every point gets the mean direction to those of its first 15 data neighbours that lie beyond its
 candidates; the part of a move against that direction is removed, the more the larger the share of such neighbours.
 """
@@ -83,14 +87,14 @@ def _hold(y, cand, nb, gamma):
 
 
 @torch.no_grad()
-def rankpolish(y, nb, hold=0.0):
+def rankpolish(y, nb, hold=S.HOLD):
     """y [n, 2] the map, nb [n, k] the data neighbours of every point, nearest first (S.NEIGHBOURS of them, or all there are).
-    Returns the refined map (same device); fewer than 64 points: y unchanged."""
+    Returns the refined map (same device) and the weight of the early pull; fewer than 64 points: y unchanged."""
     from anchormap._gpu_setup import morton_order
-    from anchormap._rankpolk import Level, move, rank, strangers
+    from anchormap._rankpolk import Level, early_pull, early_weight, move, rank, strangers
     n = y.shape[0]
     if n < 64:
-        return y
+        return y, 0.0
     # Points along a Morton curve of the map: a point and its neighbours, on the map and in the data, sit close in memory.
     order = morton_order(y); inv = torch.empty_like(order); inv[order] = torch.arange(n, device=y.device)
     y = y[order].contiguous(); inv32 = inv.int(); nb = torch.cat([inv32[nb[order[s:s + 65536]]] for s in range(0, n, 65536)])
@@ -102,7 +106,7 @@ def rankpolish(y, nb, hold=0.0):
     hold_dir, share = _hold(y, cand, nb, hold) if hold > 0 else (None, None)
     cand = cand.int().contiguous()
     mask, wide_mask = strangers(cand, known, level.smax)
-    unit = S.CAP * float(y.std())
+    unit = S.CAP * float(y.std()); _, early, half, map_share = S.early(a, n)
     F = torch.empty(n, 2, device=y.device); radius = torch.empty(n, device=y.device)
     for t in range(S.STEPS):
         w = wide if t % S.WIDE_EVERY == 0 else None
@@ -111,5 +115,9 @@ def rankpolish(y, nb, hold=0.0):
         level.add_force(y, F.zero_(), radius=radius)
         if w is not None:
             w.add_force(y, F, mult=float(S.WIDE_EVERY))
+        if t < early:
+            if t == 0:
+                weight = early_weight(y, level.nb, radius, map_share)
+            early_pull(y, level.nb, radius, F, weight, half, map_share)
         move(y, F, radius, hold_dir, share, S.RATE * (1.0 - t / S.STEPS), unit)
-    return y[inv]
+    return y[inv], float(weight)

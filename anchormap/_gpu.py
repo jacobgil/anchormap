@@ -46,7 +46,7 @@ def fit_gpu(X, p, threads=None, log=None):
             if p.get('polish_fine', {}).get('passes'):
                 y = wpolish(X, y, batch=256, **p['polish_fine'])
             if nb is not None:
-                y = rankpolish(y, nb, **p['rank'])
+                y, info['_ref']['early'] = rankpolish(y, nb)
             _log('polish')
         return y.cpu().numpy(), info
 

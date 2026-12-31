@@ -75,6 +75,9 @@ static void map_knn(const float* y, int64_t n, int C, int32_t* out, int T) {
 struct Lev {
     const int32_t* sizes; const int32_t* lo; const int32_t* hi; const float* coef; int S, mb, smax; float push;
 };
+// The early pull (_rank_sizes.py): weight w u / (u + half) min(1, share u), u = d^2 / R^2, on the first k data neighbours, in the first `steps`
+// steps; klo..khi: band of map ranks of the disc of radius R.
+struct Early { int k, steps, klo, khi; float half, share, w; };
 using namespace sv;
 struct Buf {                            // work space of one thread; lists are read and written in whole vectors
     std::vector<float> dx, dy, r2, l, b, ex, ey, rn, a, w5, l5, q5, ir; std::vector<int32_t> ci, ni;
@@ -148,9 +151,9 @@ static inline void apply(bool both, const float* v, const float* r2, const float
 }
 // Force of one level on point i (added to fx, fy) and its reactions on the other ends (added to Fl). cei [mb]: map neighbours by rank, wi
 // their push weights (readable to the next whole vector), nbi [smax]: data neighbours. Leaves log2 r^2 of the map neighbours in B.l.
-// both = false: no reactions (Fl unused).
+// both = false: no reactions (Fl unused). e: the early pull (null: none).
 static inline void level(bool both, const Lev& L, Buf& B, const float* y, float px, float py, const int32_t* cei, const int32_t* nbi, const float* wi,
-                         float entropy, float* Fl, float& fx, float& fy) {
+                         float entropy, const Early* e, float* Fl, float& fx, float& fy) {
     static const Disc* const D = discs(std::make_integer_sequence<int, DISC_MAX + 1>());
     float *l = B.l.data(), *b = B.b.data(), *a = B.a.data(), *rn = B.rn.data(), *r2 = B.r2.data(), *ir = B.ir.data(), *l5 = B.l5.data(), *w5 = B.w5.data(), *q5 = B.q5.data() + 8;
     const int S = L.S, mb = L.mb;
@@ -184,6 +187,14 @@ static inline void level(bool both, const Lev& L, Buf& B, const float* y, float 
         const float gg = g / std::max(ws, 1.f);
         for (int c = b0; c <= b1; ++c) b[c] += wi[c] * gg;
     }
+    if (e) {
+        float lr = 0.f; for (int c = e->klo; c <= e->khi; ++c) lr += l[c];
+        const vf ir = set(std::exp2(-lr / (float)(e->khi - e->klo + 1))), half = set(e->half), share = set(e->share), w = set(e->w);
+        for (int c = 0; c < e->k; c += 8) {
+            const vf u = load(rn + c) * ir, v = (w * u) * rcp(u + half) * min(u * share, set(1.f));
+            store(a + c, load(a + c) + first(v, std::min(8, e->k - c)));
+        }
+    }
     float ux, uy;
     apply(both, a, rn, B.ex.data(), B.ey.data(), nbi, L.smax, -1.f, Fl, ux, uy); fx -= ux; fy -= uy;
     for (int c = 0; c < mb; c += 8) store(b + c, fma(load(wi + c), sum5(q5 + c), load(b + c)));
@@ -209,6 +220,22 @@ static void hold(const float* y, int64_t n, const int32_t* cand, int C, const in
     }
 }
 
+// Weight of the early pull for the map y: at most `top`, and far / f, f the mean of min(1, share u) over the pairs. cand [n, C]: map neighbours.
+static float early_weight(const float* y, int64_t n, const int32_t* cand, int C, const int32_t* nb, int K, const Early& e, float top, float far, int T) {
+    std::vector<float> f(n);
+#pragma omp parallel for schedule(static) num_threads(T)
+    for (int64_t i = 0; i < n; ++i) {
+        const float px = y[2 * i], py = y[2 * i + 1]; float lr = 0.f, s = 0.f;
+        auto d2 = [&](int32_t j) { const float dx = px - y[2 * (int64_t)j], dy = py - y[2 * (int64_t)j + 1]; return std::max(dx * dx + dy * dy, 1e-12f); };
+        for (int c = e.klo; c <= e.khi; ++c) lr += std::log2(d2(cand[i * C + c]));
+        const float ir = e.share * std::exp2(-lr / (float)(e.khi - e.klo + 1));
+        for (int q = 0; q < e.k; ++q) s += std::min(1.f, d2(nb[i * K + q]) * ir);
+        f[i] = s;
+    }
+    double s = 0; for (int64_t i = 0; i < n; ++i) s += f[i];
+    return (float)std::min<double>(top, far / std::max(s / ((double)n * e.k), 1e-6));
+}
+
 struct Opts {
     int klo, khi, stride, C, steps, rerank, every2; float rate, unit, entropy, strange, gamma; int T;
 };
@@ -218,13 +245,14 @@ struct Opts {
 // cand [n, C]: the candidates of a point, kept sorted by map distance. The two top bits of an entry: the candidate is not a data neighbour
 // (STR1: not among the first L1.smax, STR2: not among the first stride L2.smax).
 static const uint32_t STR1 = 1u << 31, STR2 = 1u << 30, ID = STR2 - 1;
-static void steps(float* y, int64_t n, const int32_t* nb, int K, const Lev& L1, const Lev& L2, const Opts& o) {
+static void steps(float* y, int64_t n, const int32_t* nb, int K, const Lev& L1, const Lev& L2, const Opts& o, Early& early, float top, float far) {
     const int C = o.C, T = o.T, g = o.stride, mb = L1.mb, mb2 = L2.mb; const bool two = L2.S > 0;
     const int64_t n2 = 2 * n;
     std::vector<int32_t> cand((size_t)n * C);
     map_knn(y, n, C, cand.data(), T);
     std::vector<Hold> hd(o.gamma > 0.f ? (size_t)n : 0);
     if (o.gamma > 0.f) hold(y, n, cand.data(), C, nb, K, std::min(15, K), o.gamma, hd.data(), T);
+    early.w = early_weight(y, n, cand.data(), C, nb, K, early, top, far, T);
     const int k1 = L1.smax, k2 = two ? g * L2.smax : k1;
 #pragma omp parallel for schedule(static) num_threads(T)
     for (int64_t i = 0; i < n; ++i) {
@@ -268,13 +296,13 @@ static void steps(float* y, int64_t n, const int32_t* nb, int K, const Lev& L1, 
                 }
                 float fx = 0.f, fy = 0.f;
                 for (int c = 0; c < mb; ++c) { const uint32_t e = (uint32_t)ci[c]; id[c] = (int32_t)(e & ID); w[c] = 1.f + o.strange * (float)(e >> 31); }
-                level(true, L1, B1, y, px, py, id.data(), nbi, w.data(), o.entropy, Fl, fx, fy);
+                level(true, L1, B1, y, px, py, id.data(), nbi, w.data(), o.entropy, t < early.steps ? &early : nullptr, Fl, fx, fy);
                 float lk = 0.f; for (int c = o.klo; c <= o.khi; ++c) lk += B1.l[c];
                 rm[i] = 0.5f * lk / kc;
                 if (wide) {
                     for (int c = 0; c < mb2; ++c) { const uint32_t e = (uint32_t)ci[g - 1 + c * g]; ce2[c] = (int32_t)(e & ID); w2[c] = 1.f + o.strange * (float)(e >> 30 & 1u); }
                     for (int q = 0; q < L2.smax; ++q) nb2[q] = nbi[g - 1 + q * g];
-                    level(true, L2, B2, y, px, py, ce2.data(), nb2.data(), w2.data(), 0.f, Fl, fx, fy);
+                    level(true, L2, B2, y, px, py, ce2.data(), nb2.data(), w2.data(), 0.f, nullptr, Fl, fx, fy);
                 }
                 Fl[2 * i] += fx; Fl[2 * i + 1] += fy;
             }
@@ -313,10 +341,13 @@ static void steps(float* y, int64_t n, const int32_t* nb, int K, const Lev& L1, 
 
 // y [n, 2] is refined in place. nb [n, K]: data neighbours, nearest first. sizes / lo / hi / coef [S + S2]: the discs of the first level,
 // then those of the wide level (in thinned counts; S2 = 0: none). mb, mb2: ranked map neighbours of the levels. klo, khi: band of the disc
-// whose radius is the unit of a step, `unit` its cap. C: candidates (at least mb and stride x mb2, less than n).
-void an_rankpolish(float* y, int64_t n, const int32_t* nb, int K, const int32_t* sizes, const int32_t* lo, const int32_t* hi, const float* coef,
+// whose radius is the unit of a step, `unit` its cap. C: candidates (at least mb and stride x mb2, less than n). ek .. far: the early pull
+// (rk::Early, rk::early_weight; ek <= sizes[S - 1]); its weight is returned.
+float an_rankpolish(float* y, int64_t n, const int32_t* nb, int K, const int32_t* sizes, const int32_t* lo, const int32_t* hi, const float* coef,
                    int S, int S2, int mb, int mb2, int klo, int khi, int stride, int C, int steps, int rerank, int every2,
-                   float rate, float unit, float entropy, float strange, float push, float gamma, int T) {
+                   float rate, float unit, float entropy, float strange, float push, float gamma, int ek, int esteps, float half, float share, float top,
+                   float far, int T) {
+    rk::Early early{ek, esteps, klo, khi, half, share, 0.f};
     const rk::Opts o{klo, khi, stride, C, steps, rerank, every2, rate, unit, entropy, strange, gamma, T};
     const rk::Lev L1{sizes, lo, hi, coef, S, mb, sizes[S - 1], push};
     const rk::Lev L2{sizes + S, lo + S, hi + S, coef + S, S2, mb2, S2 > 0 ? sizes[S + S2 - 1] : 0, push};
@@ -342,14 +373,18 @@ void an_rankpolish(float* y, int64_t n, const int32_t* nb, int K, const int32_t*
         yp[2 * r] = y[2 * i]; yp[2 * r + 1] = y[2 * i + 1];
         for (int q = 0; q < K; ++q) nbp[r * K + q] = inv[nb[i * K + q]];
     }
-    rk::steps(yp.data(), n, nbp.data(), K, L1, L2, o);
+    rk::steps(yp.data(), n, nbp.data(), K, L1, L2, o, early, top, far);
     for (int64_t r = 0; r < n; ++r) { const int64_t i = perm[r]; y[2 * i] = yp[2 * r]; y[2 * i + 1] = yp[2 * r + 1]; }
+    return early.w;
 }
 
 // New rows on a finished map (transform): the points q [m, 2] take the steps of the first level against the fitted points y, which stay.
-// nb [m, K]: their data neighbours, cand [m, C]: their map neighbours, both among the fitted points. No stranger weights, no hold.
+// nb [m, K]: their data neighbours, cand [m, C]: their map neighbours, both among the fitted points. No stranger weights, no hold; w: weight
+// of the early pull in the fit.
 void an_tf_rank(float* q, int64_t m, const float* y, const int32_t* nb, int K, const int32_t* cand, int C, const int32_t* sizes, const int32_t* lo,
-                const int32_t* hi, const float* coef, int S, int mb, int klo, int khi, int steps, float rate, float unit, float entropy, float push, int T) {
+                const int32_t* hi, const float* coef, int S, int mb, int klo, int khi, int steps, float rate, float unit, float entropy, float push,
+                int ek, int esteps, float half, float share, float w, int T) {
+    const rk::Early early{ek, esteps, klo, khi, half, share, w};
     const rk::Lev L{sizes, lo, hi, coef, S, mb, sizes[S - 1], push};
 #pragma omp parallel num_threads(T)
     {
@@ -370,7 +405,7 @@ void an_tf_rank(float* q, int64_t m, const float* y, const int32_t* nb, int K, c
                 }
                 for (int c = 0; c < mb; ++c) ce[c] = d[c].second;
                 float fx = 0.f, fy = 0.f, lk = 0.f;
-                rk::level(false, L, B, y, px, py, ce.data(), nb + i * K, one.data(), entropy, nullptr, fx, fy);
+                rk::level(false, L, B, y, px, py, ce.data(), nb + i * K, one.data(), entropy, t < esteps ? &early : nullptr, nullptr, fx, fy);
                 for (int c = klo; c <= khi; ++c) lk += B.l[c];
                 const float R = std::exp2(0.5f * lk / (float)(khi - klo + 1)); fx *= R; fy *= R;
                 const float st = rate * (1.f - (float)t / (float)steps) * std::min(R, unit) / (1.f + std::sqrt(fx * fx + fy * fy));

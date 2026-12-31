@@ -2,11 +2,12 @@
 import math
 from collections import namedtuple
 
-STEPS = 80
+STEPS = 88
 RATE = 0.6               # a step moves a point by rate x |f| / (1 + |f|) local radii (f: its force in units of that radius), falling to 0
 CAP = 0.15               # the radius counts at most this many map standard deviations (a large part of a small map otherwise)
 K = 15                   # points of the disc whose radius is the unit of a step
 SIZES = 60, 1.1          # largest size, ratio of consecutive sizes
+SIZE_WEIGHTS = (8, 1.02), (30, 0.99)     # weight of a size below 60: constant outside, linear in log s between (then scaled to a mean of 1)
 WIDE = 100, 120          # sizes of the wide level
 STRIDE, WIDE_EVERY, WIDE_GAIN = 2, 4, 4.0
 ENTROPY = 1e-3
@@ -15,6 +16,10 @@ STRANGE = 20.0           # a point at the edge that is no data neighbour is push
 SLACK = 32               # map neighbours kept beyond the largest rank in use: they are searched once and re-ranked
 RERANK = 4               # every so many steps
 NEIGHBOURS = max(WIDE)   # data neighbours the step takes
+HOLD = 1.0               # strength of the hold
+# Early pull: on the first EARLY_K data neighbours, during the first EARLY_SHARE of the steps, from about map rank EARLY_RANK on. Its weight is
+# EARLY_WEIGHT, or EARLY_FAR / f where that is less, f the mean distance of these neighbours as a share of the map (in map ranks).
+EARLY_K, EARLY_SHARE, EARLY_RANK, EARLY_WEIGHT, EARLY_FAR = 10, 0.3, 60, 0.4, 0.005
 
 # discs: [(size, lo, hi, weight)], lo..hi the map ranks that set the disc's radius; ranks: map neighbours needed; room: the ranks whose mean
 # log distance is the unit of a step. Counts of the wide level are in units of STRIDE.
@@ -39,6 +44,20 @@ def slope(s, sizes):
     return math.exp(math.lgamma(2 * s) - 2 * math.lgamma(s) - s * math.log(4.0)) / (s * sizes)
 
 
+def size_weights(sizes):
+    """SIZE_WEIGHTS at the given sizes, their mean scaled to 1."""
+    (a, wa), (b, wb) = SIZE_WEIGHTS
+    w = [wa + (wb - wa) * min(1.0, max(0.0, math.log(s / a) / math.log(b / a))) for s in sizes]
+    return [v * len(w) / sum(w) for v in w]
+
+
+def early(level, n):
+    """(neighbours, steps, half point, rank share) of the early pull: with u = d^2 / R^2, R the radius of the disc of K points, a pair is pulled
+    with the weight w u / (u + half) min(1, share u)."""
+    smax = level.discs[-1][0]; k = min(K, smax)
+    return min(EARLY_K, smax), math.ceil(EARLY_SHARE * STEPS), EARLY_RANK / k, k / n
+
+
 def levels(k, n):
     """(level, wide level) for n points with k data neighbours; the wide level has no discs when the input is too small for it."""
     smax = min(SIZES[0], k, (n - 4) // 2); room = min(K, smax)
@@ -47,9 +66,9 @@ def levels(k, n):
     if wide and STRIDE * (band(wide[-1])[1] + 1) + 1 >= n:
         wide = []
     total = len(sizes) + len(wide)
-    one = lambda ss, gain: [(s, *band(s), gain * slope(s, total)) for s in ss]
-    level = Discs(one(sizes, 1.0), max(band(smax)[1], band(room)[1]) + 1, band(room))
-    return level, Discs(one(wide, WIDE_GAIN), band(wide[-1])[1] + 1 if wide else 0, band(min(room, wide[-1])) if wide else None)
+    one = lambda ss, gains: [(s, *band(s), g * slope(s, total)) for s, g in zip(ss, gains)]
+    level = Discs(one(sizes, size_weights(sizes)), max(band(smax)[1], band(room)[1]) + 1, band(room))
+    return level, Discs(one(wide, [WIDE_GAIN] * len(wide)), band(wide[-1])[1] + 1 if wide else 0, band(min(room, wide[-1])) if wide else None)
 
 
 def candidates(level, wide, n):

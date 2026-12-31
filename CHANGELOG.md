@@ -7,7 +7,8 @@
 - **2-D maps change.** Perplexity and neighbours per point (30 and 90) rise to 60 and 180 between 5,000 and 20,000 points, unless
   they are given. Learning rate and local refinement follow the number of points in the same range, exaggeration ends over
   50 iterations instead of at once, and larger inputs get a weak long-range pull along the neighbour graph. The local refinement
-  has a finer second stage on larger inputs and a last step that raises neighbour recall at sizes from 1 to 120. Both engines do this.
+  has a finer second stage on larger inputs and a last step that raises neighbour recall at sizes from 1 to 120. While that step still
+  moves points far, a weak extra pull draws in close neighbours the layout left far apart. Both engines do this.
   3-D maps and the `'local'` preset keep their settings. GPU memory for very large inputs rises with the longer neighbour lists: a
   fit of a million points (50 columns) peaks at 5.6 GB instead of 4.1 GB.
 - The GPU engine's main loop, neighbour search and setup have new kernels and take less time. The CPU engine does more work

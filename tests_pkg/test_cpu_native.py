@@ -137,8 +137,8 @@ def test_split_repulsion_adds_up():
 
 
 # ---- rank step ---------------------------------------------------------------------------------------------------
-@pytest.mark.parametrize('n', [90, 1200])
-def test_one_rank_step(n):
+@pytest.mark.parametrize('n,pull', [(90, 1), (1200, 1), (1200, 0)])
+def test_one_rank_step(n, pull):
     from anchormap import _rank_sizes as S
     r = np.random.default_rng(n); X = r.normal(size=(n, 5)).astype(np.float32); y = (X[:, :2] * 5 + r.normal(size=(n, 2))).astype(np.float32); K = min(S.NEIGHBOURS, n - 1)
     nb = nearest(X, K)[0]; a, b = S.levels(K, n); C = S.candidates(a, b, n); near = nearest(y, C)[0]; Y = y.astype(np.float64); F = np.zeros((n, 2))
@@ -155,9 +155,14 @@ def test_one_rank_step(n):
             pair(t[:, :s], -g); v = w[:, lo:hi + 1]; pair(m[:, lo:hi + 1], S.PUSH * g.sum(1)[:, None] * v / np.maximum(v.sum(1), 1)[:, None])
         if st == 1:
             pair(m[:, :1], np.full((n, 1), S.ENTROPY)); R = np.exp(np.log(at(m[:, lv.room[0]:lv.room[1] + 1])).mean(1) / 2)
+    k = a.discs[-1][0]; near_k, _, half, share = S.early(a, n); assert k >= S.K and (half, share) == (S.EARLY_RANK / S.K, S.K / n)
+    u = at(nb[:, :near_k]) / R[:, None] ** 2; far = np.minimum(1, share * u); weight = min(S.EARLY_WEIGHT, S.EARLY_FAR / far.mean())
+    if pull:
+        pair(nb[:, :near_k], -weight * u / (u + half) * far)
     f = F * R[:, None]; unit = 0.5; want = S.RATE * np.minimum(R, unit)[:, None] * f / (1 + np.linalg.norm(f, axis=1))[:, None]
     sizes, lo, hi = (np.array([v[i] for v in a.discs + b.discs], np.int32) for i in range(3)); coef = np.array([v[3] for v in a.discs] + [S.WIDE_EVERY * v[3] for v in b.discs], np.float32)
     for threads in (1, 3):
-        z = y.copy(); lib().an_rankpolish(ptr(z), n, ptr(np.ascontiguousarray(nb, np.int32)), K, ptr(sizes), ptr(lo), ptr(hi), ptr(coef), len(a.discs), len(b.discs), a.ranks, b.ranks, *a.room, S.STRIDE, C, 1,
-                                          S.RERANK, S.WIDE_EVERY, S.RATE, unit, S.ENTROPY, S.STRANGE, S.PUSH, 0.0, threads)
+        z = y.copy(); got = lib().an_rankpolish(ptr(z), n, ptr(np.ascontiguousarray(nb, np.int32)), K, ptr(sizes), ptr(lo), ptr(hi), ptr(coef), len(a.discs), len(b.discs), a.ranks, b.ranks, *a.room, S.STRIDE, C, 1,
+                                          S.RERANK, S.WIDE_EVERY, S.RATE, unit, S.ENTROPY, S.STRANGE, S.PUSH, 0.0, near_k, pull, half, share, S.EARLY_WEIGHT, S.EARLY_FAR, threads)
+        assert abs(got / weight - 1) < 1e-5
         err = np.abs(z.astype(np.float64) - Y - want).max(1); assert np.quantile(err, 0.99) < 1e-4 * np.abs(want).max() and err.max() < 1e-2 * np.abs(want).max()

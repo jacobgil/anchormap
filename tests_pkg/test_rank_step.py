@@ -68,6 +68,60 @@ def test_ranking_and_force_match_plain_sums(n):
             assert torch.allclose(radius, r, atol=1e-3)
 
 
+def plain_early(y, near, nb, n):
+    """Weight and force of the early pull in float64 (NumPy): near, nb map and data neighbours."""
+    from anchormap import _rank_sizes as S
+    y = np.asarray(y, np.float64); d = y[:, None] - y[nb[:, :10]]; d2 = np.maximum((d ** 2).sum(-1), 1e-12)
+    R2 = np.exp(np.log(((y[:, None] - y[near[:, 12:17]]) ** 2).sum(-1)).mean(1))[:, None]; u = d2 / R2                # disc of 15 points
+    share = np.minimum(1, 15 / n * u); w = min(S.EARLY_WEIGHT, S.EARLY_FAR / share.mean())
+    f = (2 * w * u / (u + S.EARLY_RANK / 15) * share / d2)[..., None] * d; F = -f.sum(1); np.add.at(F, nb[:, :10].ravel(), f.reshape(-1, 2))
+    return w, F
+
+
+@GPU
+@pytest.mark.parametrize('n,spread', [(70, 0.3), (2000, 0.01), (2000, 1.0)])
+def test_early_pull_matches_plain_sums(n, spread):
+    import torch
+    from anchormap import _rank_sizes as S
+    from anchormap._rankpolk import early_pull, early_weight
+    r = np.random.default_rng(n); X = r.normal(size=(n, 2)); y = (X + spread * r.normal(size=(n, 2))).astype(np.float32) * 5
+    nb = np_neighbours(X, 60 if n > 70 else 33); near = np_neighbours(y, 20); w, F = plain_early(y, near, nb, n); level = S.levels(nb.shape[1], n)[0]
+    near_r = np.log(((y[:, None].astype(np.float64) - y[near[:, 12:17]]) ** 2).sum(-1)).mean(1) / 2
+    yt, t, radius = (torch.as_tensor(np.ascontiguousarray(v), device='cuda') for v in (y, nb.T.astype(np.int32), near_r.astype(np.float32)))
+    near_k, steps, half, share = S.early(level, n); assert (near_k, steps) == (10, 27)
+    got = early_weight(yt, t, radius, share); assert abs(float(got) / w - 1) < 1e-4
+    out = torch.zeros(n, 2, device='cuda'); early_pull(yt, t, radius, out, got, half, share)
+    assert np.abs(out.cpu().numpy() - F).max() < 1e-4 * np.abs(F).max()
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_early_pull_reaches_strays(device, monkeypatch):
+    """Points put into a wrong group move towards their data neighbours; without the pull no force reaches that far."""
+    from anchormap import _rank_sizes as S
+    r = np.random.default_rng(1); lab = np.repeat([0, 1], 1000); at = np.array([[0, 0], [30, 0]])
+    X = np.c_[lab * 50.0, r.normal(size=(2000, 2))]; y0 = (at[lab] + 3 * X[:, 1:]).astype(np.float32); stray = np.arange(5) * 7
+    y0[stray, 0] += 30; nb = np_neighbours(X, 120); far = {}
+
+    def step():
+        if device == 'cpu':
+            from anchormap._rankpolish_cpu import rankpolish_cpu
+            return rankpolish_cpu(y0, nb, 2, hold=0.0)
+        import torch
+        from anchormap._rankpolish import rankpolish
+        y, w = rankpolish(torch.as_tensor(y0, device='cuda'), torch.as_tensor(nb, device='cuda'), hold=0.0); return y.cpu().numpy(), w
+    for weight in (S.EARLY_WEIGHT, 0.0):
+        monkeypatch.setattr(S, 'EARLY_WEIGHT', weight); y, w = step(); assert np.isfinite(y).all() and (w > 0) == (weight > 0)
+        far[weight] = y[stray, 0].mean() - y[:1000, 0].mean()
+    assert far[0.4] < far[0.0] - 0.2
+
+
+def test_size_weights_keep_the_mean():
+    from anchormap import _rank_sizes as S
+    s = S.ladder(60, 1.1); w = np.array(S.size_weights(s)); assert abs(w.mean() - 1) < 1e-12 and np.all(np.diff(w) <= 1e-12)
+    assert np.isclose(w[0] / w[-1], 1.02 / 0.99) and np.isclose(w[s.index(8)], w[0]) and np.isclose(w[s.index(60)], w[-1])
+    assert S.size_weights([1, 2]) == [1.0, 1.0]
+
+
 def np_neighbours(X, k):
     X = np.asarray(X, np.float64); q = (X * X).sum(1); D = q[:, None] + q - 2 * X @ X.T; np.fill_diagonal(D, np.inf)
     return np.argsort(D, 1, kind='stable')[:, :k]
@@ -81,10 +135,10 @@ def test_rank_step_raises_recall_and_keeps_the_layout(device):
     if device == 'cuda':
         import torch
         from anchormap._rankpolish import rankpolish
-        y = rankpolish(torch.as_tensor(y0, device='cuda'), torch.as_tensor(nb, device='cuda'), hold=1.0).cpu().numpy()
+        y = rankpolish(torch.as_tensor(y0, device='cuda'), torch.as_tensor(nb, device='cuda'), hold=1.0)[0].cpu().numpy()
     else:
         from anchormap._rankpolish_cpu import rankpolish_cpu
-        y = rankpolish_cpu(y0, nb, 2, hold=1.0)
+        y = rankpolish_cpu(y0, nb, 2, hold=1.0)[0]
 
     def recall(y, k):
         m = np_neighbours(y, k)
@@ -103,7 +157,8 @@ def test_the_engines_take_the_same_steps(monkeypatch):
     from anchormap._rankpolish_cpu import rankpolish_cpu
     monkeypatch.setattr(S, 'STEPS', 5)                    # over many steps rounding differences grow in either engine
     r = np.random.default_rng(0); X = r.normal(size=(1500, 5)); y0 = (X[:, :2] * 9 + r.normal(size=(1500, 2))).astype(np.float32); nb = np_neighbours(X, 120)
-    a = rankpolish(torch.as_tensor(y0, device='cuda'), torch.as_tensor(nb, device='cuda'), hold=0.5).cpu().numpy(); b = rankpolish_cpu(y0, nb, 2, hold=0.5)
+    a, wa = rankpolish(torch.as_tensor(y0, device='cuda'), torch.as_tensor(nb, device='cuda')); b, wb = rankpolish_cpu(y0, nb, 2); a = a.cpu().numpy()
+    assert 0 < wa <= S.EARLY_WEIGHT and abs(wa / wb - 1) < 1e-4
     assert np.quantile(np.linalg.norm(a - b, axis=1), 0.99) < 0.05 * np.median(np.linalg.norm(a - y0, axis=1))
 
 
@@ -133,13 +188,14 @@ def test_fit_runs_the_step_only_on_polished_maps(device, monkeypatch):
 
 
 @GPU
-def test_the_engines_take_the_same_steps_for_new_rows(monkeypatch):
+@pytest.mark.parametrize('weight', [0.0, 0.4])
+def test_the_engines_take_the_same_steps_for_new_rows(weight, monkeypatch):
     import torch
     from anchormap import _rank_sizes as S, _transform as T, _transform_gpu as TG
     monkeypatch.setattr(S, 'STEPS', 10)
     r = np.random.default_rng(0); X = r.normal(size=(1500, 5)); Y = (X[:, :2] * 9 + r.normal(size=(1500, 2))).astype(np.float32)
     nb = np_neighbours(X, 90)[:200]; y0 = Y[:200] + r.normal(size=(200, 2)).astype(np.float32)
-    a = T.rank_np(y0, nb, dict(Y=Y), {}, 2); b = TG.rank_step(*(torch.as_tensor(v, device='cuda') for v in (y0, nb, Y))).cpu().numpy()
+    a = T.rank_np(y0, nb, dict(Y=Y, early=weight), {}, 2); b = TG.rank_step(*(torch.as_tensor(v, device='cuda') for v in (y0, nb, Y)), weight).cpu().numpy()
     assert np.abs(a - y0).max() > 0.1 and np.quantile(np.linalg.norm(a - b, axis=1), 0.95) < 0.02 * np.median(np.linalg.norm(a - y0, axis=1))
 
 

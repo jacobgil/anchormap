@@ -213,6 +213,22 @@ def _force_kernel(py, pce, pnb, pstr, pF, prm, n, klo, khi, fsmax, fmb, ffive, e
 
 @fast
 @triton.jit
+def _early_kernel(py, pnb, prm, pw, pF, n, half, share, K: tl.constexpr):
+    # The early pull (_rank_sizes.early): the first K data neighbours (lists by column) of 32 consecutive points, on both ends
+    i = tl.program_id(0) * 32 + tl.arange(0, 32); nn = n.to(tl.int32); ok = i < nn; i = tl.minimum(i, nn - 1)
+    xi = tl.load(py + 2 * i); yi = tl.load(py + 2 * i + 1); ir = tl.exp(-2.0 * tl.load(prm + i)); w = tl.load(pw)
+    F0 = tl.zeros([32], dtype=tl.float32); F1 = tl.zeros([32], dtype=tl.float32)
+    for k in range(0, K):
+        j = tl.load(pnb + k * nn + i)
+        ex = xi - tl.load(py + 2 * j); ey = yi - tl.load(py + 2 * j + 1); r2 = tl.maximum(ex * ex + ey * ey, 1e-12); u = r2 * ir
+        a = 2.0 * w * u / (u + half) * tl.minimum(share * u, 1.0) / r2; fx = a * ex; fy = a * ey
+        F0 -= fx; F1 -= fy
+        tl.atomic_add(pF + 2 * j, fx, mask=ok, sem='relaxed'); tl.atomic_add(pF + 2 * j + 1, fy, mask=ok, sem='relaxed')
+    tl.atomic_add(pF + 2 * i, F0, mask=ok, sem='relaxed'); tl.atomic_add(pF + 2 * i + 1, F1, mask=ok, sem='relaxed')
+
+
+@fast
+@triton.jit
 def _move(py, pF, prm, phu, phg, n, a, unit, HOLD: tl.constexpr, BLOCK: tl.constexpr):
     # f = F R (R: the local radius), step a min(R, unit) f / (1 + |f|), minus the part against the hold direction
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -278,6 +294,20 @@ def rank(y, cand, level, mask, wide=None, wide_mask=None, stride=2):
     level.by_column()
     if W:
         wide.by_column()
+
+
+def early_weight(y, nb, radius, share):
+    """Weight [1] of the early pull for the map the step starts from. nb [k, n]: data neighbours by column, radius: log radius of the
+    disc of K points."""
+    d2 = (y - y[nb[:S.EARLY_K].long()]).square().sum(-1)
+    far = (share * d2 * torch.exp(-2 * radius)).clamp_max(1.0).mean()
+    return (S.EARLY_FAR / far.clamp_min(1e-6)).clamp_max(S.EARLY_WEIGHT).reshape(1)
+
+
+def early_pull(y, nb, radius, F, weight, half, share):
+    """Adds the early pull to F."""
+    n = y.shape[0]
+    _early_kernel[((n + 31) // 32,)](y, nb, radius, weight, F, float(n), half, share, K=S.EARLY_K, num_warps=1)
 
 
 def move(y, F, radius, hold_dir, hold, rate, unit):

@@ -176,7 +176,7 @@ def adapt_to_n(p, n, fixed=()):
         p['polish'] = dict(pol, passes=2, **{k: pol[k] + (v - pol[k]) * f for k, v in LARGE_POLISH.items()})
         p['polish']['k'] = int(round(p['polish']['k']))
         p['polish_fine'] = dict(p['polish'], size=256, passes=int(round(LARGE_FINE_PASSES * f)), seed=1)
-        p['rank'] = dict(hold=f)         # the last step (_rankpolish.py)
+        p['rank'] = True                 # the last step (_rankpolish.py)
     w = PULL['w'] * size_share(n, SMALL, PULL_LARGE)
     if w > 0:
         p['pull'] = dict(PULL, w=w)

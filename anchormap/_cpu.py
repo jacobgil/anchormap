@@ -275,7 +275,7 @@ class _CPURun:
                 y = wpolish_cpu(x, y, self.threads, axes=axes, **p['polish_fine'])
             self._log('polish')
             if nb is not None:
-                y = rankpolish_cpu(y, nb, self.threads, **p['rank'])
+                y, self.info['_ref']['early'] = rankpolish_cpu(y, nb, self.threads)
                 self._log('rank step')
         self._log('done')
         return y[inv]

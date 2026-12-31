@@ -95,7 +95,7 @@ def make_reference(engine_ref, prep_basis, Y, p, exaggeration, n_features):
                 close=int(min(p['local_neighbors'], k)), perplexity=float(p['perplexity']),
                 local_mix=float(p['local_mix']), top=int(p['aff_top'] or 0), exaggeration=float(exaggeration),
                 n_features=int(n_features), polish=dict(p['polish']) if p.get('polish') and Y.shape[1] == 2 else None,
-                rank=bool(p.get('rank')) and Y.shape[1] == 2)
+                rank=bool(p.get('rank')) and Y.shape[1] == 2, early=float(engine_ref.get('early', 0.0)))
 
 
 def project(X, ref):
@@ -409,7 +409,7 @@ def rank_grid(std):
 
 def rank_np(y, I, ref, cache, threads=1):
     """The rank step of fit for new rows at the positions y [m, 2] (the fitted points do not move): its sizes up to 60; every map
-    neighbour is pushed alike. The map neighbours are searched once and ranked again at every step."""
+    neighbour is pushed alike, the early pull has the weight it had in the fit. The map neighbours are searched once and ranked again at every step."""
     from anchormap._native import lib, ptr
     from scipy.spatial import cKDTree
     Yr = ref['Y']; n = len(Yr)
@@ -423,7 +423,7 @@ def rank_np(y, I, ref, cache, threads=1):
     nb = np.ascontiguousarray(I, np.int32)
     sizes, lo, hi = (np.array([d[i] for d in a.discs], np.int32) for i in range(3)); coef = np.array([d[3] for d in a.discs], np.float32)
     lib().an_tf_rank(ptr(y), len(y), ptr(Yr), ptr(nb), nb.shape[1], ptr(cand), C, ptr(sizes), ptr(lo), ptr(hi), ptr(coef), len(sizes), a.ranks,
-                     *a.room, S.STEPS, S.RATE, S.CAP * std, S.ENTROPY, S.PUSH, int(threads or 1))
+                     *a.room, S.STEPS, S.RATE, S.CAP * std, S.ENTROPY, S.PUSH, *S.early(a, n), ref['early'], int(threads or 1))
     return y
 
 

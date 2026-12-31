@@ -297,8 +297,8 @@ def refine(y, idx, dist, yr, pol, win, wd):
     return y
 
 
-def rank_step(y, idx, yr):
-    """_transform.rank_np on the GPU. No matrix products: their rounding depends on how many rows there are."""
+def rank_step(y, idx, yr, weight):
+    """_transform.rank_np on the GPU (weight: of the early pull). No matrix products: their rounding depends on how many rows there are."""
     n = len(yr)
     if n < 64 or len(y) == 0:
         return y
@@ -310,7 +310,7 @@ def rank_step(y, idx, yr):
     for q, (_, lo, hi, _) in enumerate(a.discs):
         band[q, lo:hi + 1] = 1.0 / (hi - lo + 1)
     coef = coef * (torch.arange(K, device=dev) < size)                                  # [sizes, K]
-    yn = yr[idx[:, :K]]; yc = yr[cand]; unit = S.CAP * std; lo, hi = a.room
+    yn = yr[idx[:, :K]]; yc = yr[cand]; unit = S.CAP * std; lo, hi = a.room; near, early, half, share = S.early(a, n)
     for t in range(S.STEPS):
         d = y[:, None] - yc
         r2, o = d.square().sum(2).clamp_min(1e-12).topk(a.ranks, 1, largest=False)
@@ -319,7 +319,11 @@ def rank_step(y, idx, yr):
         u = rn[:, None] * torch.exp(-(lg[:, None] * band).sum(2))[:, :, None]                         # [m, sizes, K]
         g = coef * (4 * u / (1 + u).square()) ** size
         push = S.PUSH * (g.sum(2)[:, :, None] * band).sum(1); push[:, 0] += S.ENTROPY
-        f = ((2 * push / r2)[:, :, None] * d).sum(1) - ((2 * g.sum(1) / rn)[:, :, None] * e).sum(1)
+        pull = g.sum(1)
+        if t < early:
+            u = rn[:, :near] * torch.exp(-lg[:, lo:hi + 1].mean(1, keepdim=True))
+            pull[:, :near] += weight * u / (u + half) * (share * u).clamp_max(1.0)
+        f = ((2 * push / r2)[:, :, None] * d).sum(1) - ((2 * pull / rn)[:, :, None] * e).sum(1)
         R = torch.exp(lg[:, lo:hi + 1].mean(1, keepdim=True) / 2); f = f * R
         y = y + S.RATE * (1 - t / S.STEPS) * R.clamp_max(unit) * f / (1 + f.norm(dim=1, keepdim=True))
     return y
@@ -366,6 +370,6 @@ def place(Z, ref, field, cache, n_iter, local=True):
                     if flat and ref.get('polish'):
                         y[t:e] = refine(y[t:e], idx[t:e], dist[t:e], yr, ref['polish'], win, wd)
                         if ref.get('rank'):
-                            y[t:e] = rank_step(y[t:e], idx[t:e], yr)
+                            y[t:e] = rank_step(y[t:e], idx[t:e], yr, ref['early'])
             I[s:s + CHUNK] = idx.cpu().numpy(); D[s:s + CHUNK] = dist.cpu().numpy(); Y[s:s + CHUNK] = y.cpu().numpy()
     return I, D, Y
