@@ -1,11 +1,11 @@
 # Benchmark
 
 Every number on the [project page](https://jacobgil.github.io/anchormap/) and in the README comes from this folder.
-180 public datasets (images, text and LLM embeddings, single-cell RNA, tabular data, synthetic shapes), 14 methods, each
-library at its defaults, one run per dataset (seed 0), and all maps scored by the same code. The 180 are the 71 of the
-earlier benchmark (`datasets71.txt`) and 109 added since.
+180 public datasets (images, text and LLM embeddings, single-cell RNA, tabular data, synthetic shapes), 15 methods, each
+library at its defaults, one run per dataset (seed 0), and all maps scored by the same code. AnchorMap's
+default settings were chosen on 71 of the 180 datasets (`datasets71.txt`).
 
-The `anchormap` rows were produced with AnchorMap 0.3.0.
+The `anchormap` rows were produced with AnchorMap 0.5.0, the `meridian` rows with MERIDIAN 0.31.1.
 
 - `results/scores.csv`: one row per dataset and method, the 7 scores below. `anchormap` is AnchorMap at its defaults
   (GPU engine).
@@ -39,7 +39,7 @@ more than 10,000 points).
 python bench/ranks180.py                 # reads results/scores.csv
 ```
 
-For each dataset and score, the 14 methods are ranked 1 (best) to 14, and the ranks are averaged over the 179 datasets
+For each dataset and score, the 15 methods are ranked 1 (best) to 15, and the ranks are averaged over the 179 datasets
 on which every method finished. Local
 is the mean over the four local scores, global over the three global ones, overall over all seven.
 
@@ -76,11 +76,13 @@ python bench/ranks180.py
 ## Speed
 
 `python bench/timing.py main <datasets>`: for each dataset and method, one warm-up run in the same process (compilation,
-CUDA context, caches), then the best of the timed runs. GPU: one NVIDIA RTX 5070 Ti. CPU: 4 threads for AnchorMap, 6 for the other methods. Times include the
+CUDA context, caches), then the best of the timed runs. GPU: one NVIDIA RTX 5070 Ti. CPU: 4 threads for AnchorMap and
+MERIDIAN, 6 for the other methods. Times include the
 neighbour search and moving the data to the GPU.
 
 ## Methods
 
 AnchorMap; openTSNE (t-SNE); DREAMS (berenslab/DREAMS, branch `tp`); UMAP; PaCMAP and LocalMAP (`pacmap`); TriMap;
-PHATE; UMATO; PCA; NCVis+ (SeanPedersen/ncvis-plus, commit `e2d6af1`); cuML UMAP and cuML
+PHATE; UMATO; PCA; NCVis+ (SeanPedersen/ncvis-plus, commit `e2d6af1`); MERIDIAN 0.31.1
+(openevidence/meridian); cuML UMAP and cuML
 t-SNE; TorchDR UMAP. Versions are pinned in `competitors.sh`.

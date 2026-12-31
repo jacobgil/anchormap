@@ -11,7 +11,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RUNS = os.environ.get('BENCH_RUNS') or os.path.join(os.path.dirname(HERE), 'runs')
 OURS = os.environ.get('OURS', 'anchormap')
 BASE = ['ncvisplus', 'tsne', 'dreams', 'umap', 'pacmap', 'trimap', 'pca', 'umato', 'phate', 'localmap',
-        'torchdr_umap', 'cuml_umap', 'cuml_tsne']
+        'torchdr_umap', 'cuml_umap', 'cuml_tsne', 'meridian']
 ds = open(os.path.join(HERE, 'datasets180.txt')).read().split()
 f = pd.read_csv(os.path.join(RUNS, 'final_scores.csv')).drop_duplicates(['data', 'method'], keep='last').drop(columns=['trust'])
 t = pd.read_csv(os.path.join(RUNS, 'tc_scores.csv')).drop_duplicates(['data', 'method'], keep='last')

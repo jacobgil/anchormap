@@ -54,7 +54,7 @@ def run_method(name, X, opts, seed):
     if name == 'ncvisplus':   # NCVis+ (github.com/SeanPedersen/ncvis-plus @ e2d6af1), its defaults (RINND kNN)
         from ncvis_plus import NCVisPlus
         return NCVisPlus(random_state=seed, n_jobs=threads).fit_transform(np.ascontiguousarray(X, dtype=np.float32))
-    if name in ('meridian', 'meridiancpu'):   # MERIDIAN 0.4.0 (pip install meridian-embed==0.4.0), its defaults
+    if name in ('meridian', 'meridiancpu'):   # MERIDIAN 0.31.1 (pip install meridian-embed==0.31.1), its defaults
         os.environ.setdefault('NUMBA_NUM_THREADS', str(threads))
         from meridian import MERIDIAN
         return np.asarray(MERIDIAN(device='cuda' if name == 'meridian' else 'cpu', seed=seed).fit_transform(np.ascontiguousarray(X, dtype=np.float32)))
