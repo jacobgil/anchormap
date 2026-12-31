@@ -155,7 +155,7 @@ footer{border-top:1px solid var(--rule);font-size:14px;color:var(--muted)}
 #scat{position:relative;height:380px}
 .lg{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:14px;color:var(--muted);margin-bottom:6px}
 .lg span{display:inline-flex;align-items:center;gap:6px}.lg i{width:11px;height:11px;border-radius:50%;display:inline-block}
-#rankPlot svg,#closePlot svg{display:block;max-width:100%}#rankPlot svg text,#closePlot svg text{stroke:var(--sea);stroke-width:3px}
+#rankPlot svg{display:block;max-width:100%}#rankPlot svg text{stroke:var(--sea);stroke-width:3px}
 .wt td,.wt th{padding:6px 8px}
 .wt .wc{display:inline-flex;align-items:center;gap:6px;justify-content:flex-end}
 .wt .wc i{display:inline-block;width:40px;height:8px;background:var(--grat);position:relative}
@@ -276,31 +276,29 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
 <section class="band sea" id="bench"><div class="wrap">
  <div class="sec-head">
   <h2 id="benchTitle">First of 15 methods, on local structure and on global structure</h2>
-  <p>180 public datasets, every library at its defaults (MERIDIAN is version 0.31.1), one run each. AnchorMap's defaults were chosen on 71 of the 180. On each dataset and score the 15 methods are ranked 1 to 15, and the ranks are averaged over the 179 datasets that all 15 finished (UMATO has no result on one).</p>
+  <p>180 public datasets, every library at its defaults (versions below the table), one run each. AnchorMap's defaults were chosen on 71 of the 180. On each dataset and score the 15 methods are ranked 1 to 15, and the ranks are averaged over the 179 datasets that all 15 finished (UMATO has no result on one).</p>
  </div>
  <div id="rankBlock" style="margin-bottom:34px">
-  <h3 style="margin-bottom:6px">Close-up: AnchorMap and MERIDIAN</h3>
-  <p class="note" style="margin:0 0 4px">Average rank, lower is better. A close-up of the plot below: <span id="closeAxis"></span></p>
-  <div id="closePlot" style="margin-bottom:30px"></div>
   <h3 style="margin-bottom:6px">Average rank among 15 methods, lower is better</h3>
   <div class="lg"><span><i style="background:var(--route)"></i>overall</span><span><i style="background:var(--contour)"></i>local</span><span><i style="background:transparent;border:2px solid var(--ink)"></i>global</span></div>
   <div id="rankPlot"></div>
   <p class="note" style="margin:6px 0 30px">Dashed line: AnchorMap's overall rank. <span id="rankAxis"></span></p>
   <h3 style="margin-bottom:6px">Datasets won, of 179</h3>
-  <p class="note" style="margin:0 0 8px">How often AnchorMap scores higher. It keeps more neighbours than MERIDIAN on 161 of 179 datasets. Weak spots: MERIDIAN (on 134 of 179) and UMAP-style maps have better continuity. Distance correlation is close: AnchorMap leads MERIDIAN on 100 datasets and trails on 79; NCVis+ leads AnchorMap on 94 and has the highest mean for class-centre order.</p>
+  <p class="note" style="margin:0 0 8px">How often AnchorMap scores higher than each of five other methods. It keeps more neighbours (LCMC) than each of them on at least 161 of 179 datasets. It does not lead on every score: four methods have higher mean continuity, and one has a higher mean for class-centre order. Distance correlation is close: the two nearest methods are ahead on 79 and 94 datasets.</p>
   <div class="scroll"><table id="winTab" class="wt"></table></div>
  </div>
  <div class="rows" id="wins" style="display:none;align-content:start;max-width:760px;margin-bottom:28px"></div>
  <div class="scroll"><table id="qtab"></table></div>
  <p class="note" id="qnote"></p>
+ <p class="note" id="versions">Versions: AnchorMap 0.5.0, openTSNE 1.0.2 (t-SNE), umap-learn 0.5.6, pacmap 0.8.0 (PaCMAP and LocalMAP), trimap 1.1.4, phate 1.0.11, umato 1.0.0, DREAMS (branch tp), NCVis+ (commit e2d6af1), MERIDIAN 0.31.1, cuML 26.10.0 (UMAP and t-SNE), TorchDR 0.5 (UMAP), scikit-learn 1.4.2 (PCA).</p>
  <details open style="margin-top:22px"><summary style="cursor:pointer;font-weight:600">What the columns measure</summary><div class="kv" id="defs" style="margin-top:12px"></div></details>
 </div></section>
 
 <section class="band" id="speed"><div class="wrap">
  <div class="sec-head">
   <h2 id="spTitle">Fast on CPU and GPU</h2>
-  <p>Warm runs (the second fit in a process). GPU: one RTX 5070 Ti. CPU: 4 threads for AnchorMap and MERIDIAN, 6 for the other methods. Time includes the neighbour search and moving the data to the GPU.</p>
-  <p>Over the ten datasets AnchorMap is 2.2 times as fast as MERIDIAN on the GPU and 3.4 times on the CPU. The first GPU fit of a new process is slower, because PyTorch has to load: 2.3 s from start to finished map, against 0.90 s for MERIDIAN.</p>
+  <p>Warm runs (the second fit in a process). GPU: one RTX 5070 Ti. CPU: 4 threads for AnchorMap, 4 or 6 for the other methods. Time includes the neighbour search and moving the data to the GPU.</p>
+  <p>AnchorMap takes 0.22 s on the GPU and 2.9 s on the CPU (medians over the ten datasets). The first GPU fit of a new process is slower, because PyTorch has to load: 2.3 s from start to finished map.</p>
  </div>
  <div class="two">
   <div><div class="rows" id="spRows"></div></div>
@@ -351,14 +349,14 @@ Y_new, novelty = model.transform(X_new, return_novelty=True)</pre>
 <section class="band" id="how"><div class="wrap">
  <div class="sec-head">
   <h2>t-SNE, plus anchors that hold the large-scale layout</h2>
-  <p>Five parts; the ablation table below shows what changing each one does. Each step is linear in the number of points. Both engines run the same recipe: fused Triton kernels and CUDA graphs on the GPU, C++ with OpenMP on the CPU; their mean scores over the 180 datasets differ by at most 0.005.</p>
+  <p>Six parts; the ablation table below shows what changing each one does. Each step is linear in the number of points. Both engines run the same recipe: fused Triton kernels and CUDA graphs on the GPU, C++ with OpenMP on the CPU; their mean scores over the 180 datasets differ by at most 0.005.</p>
   <p>New to dimensionality reduction? <a href="https://jacobgil.github.io/mapping-high-dimensional-data/">This short film</a> covers the history from PCA to AnchorMap.</p>
  </div>
  <div class="formbox" id="formBox">
   <div class="fcv"><canvas id="formCv" aria-label="AnchorMap forming the map, iteration by iteration"></canvas><span class="fit" id="formIt"></span></div>
   <div class="ftxt">
    <h3>Watch it form</h3>
-   <p>The same run, iteration by iteration. For 25 iterations only the neighbours act, with exaggerated attraction: pieces of the surface form wherever they start. Then the anchors ramp in, point landmarks and cluster centres together, and pull the pieces into the layout of the data; the map settles while they hold it there. The start layout, built from the micro-centres, already puts the pieces roughly in place.</p>
+   <p>The same run, iteration by iteration. For 25 iterations only the neighbours act, with exaggerated attraction: pieces of the surface form wherever they start. Then the exaggeration fades while the anchors ramp in, point landmarks and cluster centres together, and pull the pieces into the layout of the data; the map settles while they hold it there. The start layout, built from the micro-centres, already puts the pieces roughly in place.</p>
    <div class="ftrack" id="formTrack" role="slider" tabindex="0" aria-label="Iteration" aria-valuemin="0" aria-valuemax="375"><i class="p0"></i><i class="p1"></i><i class="p2"></i><b id="formHead"></b></div>
    <div class="flab"><span>micro-centre start, neighbours</span><span>anchors + cluster centres ramp in</span><span>both hold, map settles</span></div>
    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px"><button class="chip" id="formPlay" type="button">Play</button><div class="seg" id="formData"></div></div>
@@ -407,7 +405,7 @@ Y_new, novelty = model.transform(X_new, return_novelty=True)</pre>
    <p><b>UMATO</b>: Jeon, Ko, Lee, Jo and Seo, <i>Uniform manifold approximation with two-phase optimization</i>, IEEE VIS (2022).</p>
    <p><b>DREAMS</b>: Kury, Kobak and Damrich, <i>DREAMS: Preserving both local and global structure in dimensionality reduction</i>, TMLR (2026).</p>
    <p><b>NCVis+</b>: <a href="https://github.com/SeanPedersen/ncvis-plus">github.com/SeanPedersen/ncvis-plus</a>, building on NCVis: Artemenkov and Panov, <i>NCVis: Noise contrastive approach for scalable visualization</i>, The Web Conference (2020).</p>
-   <p><b>MERIDIAN</b>: Tarashansky, <i>MERIDIAN: Multi-scale particle-mesh manifold embedding</i>, software v0.31.1 (2026), <a href="https://github.com/openevidence/meridian">github.com/openevidence/meridian</a>.</p>
+   <p><b>MERIDIAN</b>: Tarashansky, <i>MERIDIAN: Multi-scale particle-mesh manifold embedding</i>, <a href="https://github.com/openevidence/meridian">github.com/openevidence/meridian</a> (2026).</p>
    <p><b>cuML UMAP and t-SNE</b> (RAPIDS): Nolet et al., <i>Bringing UMAP closer to the speed of light with GPU acceleration</i>, AAAI 35 (2021). <b>TorchDR</b>: Van Assel et al., <a href="https://github.com/TorchDR/TorchDR">github.com/TorchDR/TorchDR</a> (2024). <b>PCA</b>: scikit-learn, Pedregosa et al., JMLR 12 (2011).</p>
   </div>
   <div>
@@ -707,43 +705,29 @@ getJ('results.json').then(R => {
   try { if (R.ranks) {
     const RK0 = R.ranks.rows || R.ranks, RK = Array.isArray(RK0) ? Object.fromEntries(RK0.map(x => [x.name || x.key, x.rank || x])) : RK0;
     const ms = Object.keys(RK).filter(m => !/CPU/.test(m)).sort((a, b) => RK[a].all - RK[b].all);
-    const box = $('#rankPlot'), vals = ms.flatMap(m => [RK[m].local, RK[m].global, RK[m].all]), v0 = Math.floor(Math.min(...vals) * 2) / 2 - 0.5, v1 = Math.ceil(Math.max(...vals) * 2) / 2;
+    const box = $('#rankPlot'), vals = ms.flatMap(m => [RK[m].local, RK[m].global, RK[m].all]), v0 = Math.floor(Math.min(...vals) * 2) / 2, v1 = Math.ceil(Math.max(...vals) * 2) / 2;
     const KEYS = [['all', 'overall'], ['local', 'local'], ['global', 'global']], first = Object.fromEntries(KEYS.map(([k]) => [k, Math.min(...ms.map(m => RK[m][k]))]));
     let lastW = 0;
     const rdraw = () => {
       const W = Math.max(300, box.clientWidth); if (W === lastW) return; lastW = W;
-      const small = W < 640, rh = 38, L = small ? 104 : 128, Rm = small ? 50 : 196, T = 42, Hh = T + ms.length * rh + 4, X = v => L + 8 + (v - v0) / (v1 - v0) * (W - L - Rm - 18);
-      const cx = small ? {all: W - 6} : {all: W - 128, local: W - 66, global: W - 6};
+      /* phones: name and values on a line of their own, the dots below over the whole width */
+      const small = W < 640, nh = small ? 22 : 0, rh = small ? 62 : 38, L = small ? 0 : 112, Rm = small ? 0 : 172, T = small ? 46 : 32, Hh = T + ms.length * rh + 4, X = v => L + 9 + (v - v0) / (v1 - v0) * (W - L - Rm - 18);
+      const cx = {all: W - 108, local: W - 54, global: W - 4}, ty = small ? 34 : 18;
       let g = '';
-      for (let v = Math.ceil(v0); v <= v1; v += small && v1 - v0 > 7 ? 2 : 1) g += `<line x1="${X(v)}" x2="${X(v)}" y1="${T - 8}" y2="${Hh}" stroke="var(--muted)" opacity=".25"/><text x="${X(v)}" y="${T - 14}" text-anchor="middle">${v}</text>`;
-      for (const k in cx) g += `<text x="${cx[k]}" y="${T - 14}" text-anchor="end"${k === 'all' ? ' style="font-weight:800"' : ''}>${k === 'all' ? 'overall' : k}</text>`;
-      ms.forEach((m, i) => { const r = RK[m], y = T + i * rh + rh / 2, me = m === 'AnchorMap';
-        if (me) g += `<rect x="0" y="${y - rh / 2 + 1}" width="${W}" height="${rh - 2}" fill="var(--route)" opacity=".1"/>`;
-        g += `<text x="${L - 10}" y="${y + 5}" text-anchor="end"${me ? ' style="font-weight:800"' : ''}>${esc(NAMES[m] || m)}</text>`
+      const tk = []; for (let v = Math.ceil(v0); v <= v1; v++) tk.push(v);
+      for (const v of tk) g += `<text x="${X(v)}" y="${ty}" text-anchor="middle">${v}</text>`;
+      for (const k in cx) g += `<text x="${cx[k]}" y="${small ? 12 : ty}" text-anchor="end"${k === 'all' ? ' style="font-weight:800"' : ''}>${k === 'all' ? 'overall' : k}</text>`;
+      const xa = X(RK.AnchorMap.all);     // AnchorMap's overall rank carried down
+      ms.forEach((m, i) => { const r = RK[m], y0 = T + i * rh, y = y0 + nh + (rh - nh) / 2, yt = small ? y0 + 17 : y + 5, me = m === 'AnchorMap';
+        if (me) g += `<rect x="0" y="${y0 + 1}" width="${W}" height="${rh - 2}" fill="var(--route)" opacity=".1"/>`;
+        for (const v of tk) g += `<line x1="${X(v)}" x2="${X(v)}" y1="${y0 + nh}" y2="${y0 + rh}" stroke="var(--muted)" opacity=".25"/>`;
+        if (i) g += `<line x1="${xa}" x2="${xa}" y1="${y0 + nh}" y2="${y0 + rh}" stroke="var(--route)" stroke-width="1.5" stroke-dasharray="3 4"/>`;
+        g += `<text class="nm" x="${small ? 4 : L - 8}" y="${yt}"${small ? '' : ' text-anchor="end"'}${me ? ' style="font-weight:800"' : ''}>${esc(NAMES[m] || m)}</text>`
           + `<path d="M${X(r.local)} ${y - 10} L${X(r.all)} ${y} L${X(r.global)} ${y + 10}" fill="none" stroke="var(--muted)" stroke-width="1.5"/>`
-          + `<circle cx="${X(r.local)}" cy="${y - 10}" r="4.5" fill="var(--contour)"/><circle cx="${X(r.global)}" cy="${y + 10}" r="4" fill="var(--panel)" stroke="var(--ink)" stroke-width="2"/><circle cx="${X(r.all)}" cy="${y}" r="7" fill="var(--route)"/>`;
-        for (const k in cx) g += `<text x="${cx[k]}" y="${y + 5}" text-anchor="end"${r[k] === first[k] ? ' style="font-weight:800"' : ''}>${r[k].toFixed(2)}</text>`; });
-      const xa = X(RK.AnchorMap.all);     // AnchorMap's overall rank carried down, so that the distance to every other method can be read
-      g += `<line x1="${xa}" x2="${xa}" y1="${T + rh / 2 + 8}" y2="${Hh}" stroke="var(--route)" stroke-width="1.5" stroke-dasharray="3 4"/>`;
+          + `<circle cx="${X(r.local)}" cy="${y - 10}" r="4.5" fill="var(--contour)"/><circle cx="${X(r.global)}" cy="${y + 10}" r="4" fill="var(--panel)" stroke="var(--ink)" stroke-width="2"/><circle cx="${X(r.all)}" cy="${y}" r="${small ? 6 : 7}" fill="var(--route)"/>`;
+        for (const k in cx) g += `<text x="${cx[k]}" y="${yt}" text-anchor="end"${r[k] === first[k] ? ' style="font-weight:800"' : ''}>${r[k].toFixed(2)}</text>`; });
       box.innerHTML = `<svg viewBox="0 0 ${W} ${Hh}" width="${W}" height="${Hh}" role="img" aria-label="Average ranks of ${ms.length} methods">${g}</svg>`;
     };
-    /* close-up: the first method and MERIDIAN only, axis limits from the data */
-    const cb = $('#closePlot'), CP = ['AnchorMap', 'meridian'], cv = CP.flatMap(m => KEYS.map(([k]) => RK[m][k])), c0 = Math.floor((Math.min(...cv) - 0.1) * 10) / 10, c1 = Math.ceil((Math.max(...cv) + 0.1) * 10) / 10;
-    let lastC = 0;
-    const cdraw = () => {
-      const W = Math.max(300, cb.clientWidth); if (W === lastC) return; lastC = W;
-      const rh = 46, L = 72, T = 34, B = T + 3 * rh, X = v => L + (v - c0) / (c1 - c0) * (W - L - 16), nt = Math.round((c1 - c0) * 10), st = (W - L) / nt < 32 ? 2 : 1;
-      let g = '';
-      for (let i = 0; i <= nt; i += st) { const v = c0 + i / 10; g += `<line x1="${X(v)}" x2="${X(v)}" y1="${T - 4}" y2="${B}" stroke="var(--muted)" opacity=".25"/><text x="${X(v)}" y="${B + 18}" text-anchor="middle">${v.toFixed(1)}</text>`; }
-      KEYS.forEach(([k, lab], i) => { const y = T + i * rh + rh / 2, pr = CP.map(m => [m, RK[m][k]]).sort((a, b) => a[1] - b[1]), far = X(pr[1][1]) - X(pr[0][1]) > 100;
-        g += `<text x="0" y="${y + 5}"${k === 'all' ? ' style="font-weight:800"' : ''}>${lab}</text><line x1="${X(pr[0][1])}" x2="${X(pr[1][1])}" y1="${y}" y2="${y}" stroke="var(--muted)" stroke-width="3"/>`;
-        pr.forEach(([m, v], j) => { const me = m === 'AnchorMap', b = me ? 'font-weight:800' : '';
-          g += `<circle cx="${X(v)}" cy="${y}" r="8" fill="${me ? 'var(--route)' : 'var(--ink)'}"/><text x="${X(v) + (j ? 14 : -14)}" y="${y + 5}" text-anchor="${j ? 'start' : 'end'}" style="${b}">${v.toFixed(2)}</text>`;
-          if (!i) g += `<text x="${X(v) + (far ? 0 : j ? -8 : 8)}" y="${y - 17}" text-anchor="${far ? 'middle' : j ? 'start' : 'end'}" style="${b}">${esc(NAMES[m] || m)}</text>`; }); });
-      cb.innerHTML = `<svg viewBox="0 0 ${W} ${B + 24}" width="${W}" height="${B + 24}" role="img" aria-label="${KEYS.map(([k, lab]) => `Average ${lab} rank: AnchorMap ${RK.AnchorMap[k].toFixed(2)}, MERIDIAN ${RK.meridian[k].toFixed(2)}`).join('. ')}">${g}</svg>`;
-    };
-    $('#closeAxis').textContent = `the axis runs only from ${c0.toFixed(1)} to ${c1.toFixed(1)}.`;
-    new ResizeObserver(cdraw).observe(cb); cdraw();
     $('#rankAxis').textContent = `The axis starts at ${v0}, not at 1.`;
     new ResizeObserver(rdraw).observe(box); rdraw();
   } else $('#rankBlock').hidden = true; } catch (e) { console.error(e); $('#rankBlock').hidden = true; }
@@ -891,7 +875,7 @@ getJ('why/ablation.json').then(A => {
   const full = A.rows.find(r => r.key === 'full');
   const C = [['knn', '10-NN recall'], ['trust', 'Trust'], ['cont', 'Continuity'], ['sp', 'Dist. Spearman'], ['demap', 'DEMaP'], ['centr', 'Class-centre order'], ['triplet', 'Group order']].filter(([k]) => full && full['rank_' + k] != null);
   const NM = Array.isArray(A.methods) ? A.methods.length : (A.methods || 15);
-  $('#ablNote').textContent = `Average rank among ${NM} methods (AnchorMap with one part changed, against the other 14 methods${A.meridian ? `, with MERIDIAN ${A.meridian}` : ''}; 1 is best) over ${A.datasets.length} datasets, GPU, seed 0.${A.version ? ` Measured on version ${A.version}; the parts are the same in this version, the last step of the refinement is new.` : ''} In brackets: the change from the full method; magenta is worse.`;
+  $('#ablNote').innerHTML = `Average rank among ${NM} methods (AnchorMap with one part changed, against the other 14 methods; 1 is best) over ${A.datasets.length} datasets, GPU, seed 0.${A.version !== '0.5.0' ? ` <b>Measured on version ${A.version}, to be rerun.</b>` : A.engine ? ` All rows, the full method included, ran on the ${A.engine} engine.` : ''} In brackets: the change from the full method; magenta is worse.`;
   const cell = (r, k) => { const rk = r['rank_' + k]; if (rk == null) return '<td>–</td>'; if (r.key === 'full') return `<td><b>${rk.toFixed(1)}</b></td>`;
     const d = r['d_rank_' + k], w = Math.min(50, Math.abs(d) / 2 * 50), z = Math.abs(d) < 0.05;
     return `<td>${rk.toFixed(1)} <span class="dr">(${z ? '±0' : (d > 0 ? '+' : '−') + Math.abs(d).toFixed(1)})</span><span class="db"><i style="${d > 0 ? `left:50%;width:${w}%;background:var(--route)` : `right:50%;width:${w}%;background:#3a8fbf`}"></i><b></b></span></td>`; };
@@ -901,16 +885,18 @@ getJ('why/ablation.json').then(A => {
 
 /* ---------- how it works ---------- */
 const STEPS = [
- ['Neighbour graph', '90 nearest neighbours per point, rising to 180 between 5,000 and 20,000 points (exact on the GPU up to 200,000 points; an index refined through neighbours of neighbours above that; HNSW on the CPU for large data). The attraction weights mix t-SNE perplexity weights and UMAP-style weights over the closest 15, about half and half. The GPU engine keeps all the edges; the CPU engine keeps each point\'s strongest third.',
+ ['Neighbour graph', '90 nearest neighbours per point, rising to about 180 between 5,000 and 20,000 points (exact on the GPU up to 200,000 points; an index refined through neighbours of neighbours above that; HNSW on the CPU for large data). The attraction weights mix t-SNE perplexity weights and UMAP-style weights over the closest 15, about half and half. The GPU engine keeps all the edges up to 400,000 points and the nearer half above; the CPU engine keeps each point\'s strongest third.',
   `<svg viewBox="0 0 260 150"><g stroke="var(--rule)" stroke-width="1.5">${[[130,75,70,40],[130,75,190,30],[130,75,200,100],[130,75,80,120],[130,75,150,130],[130,75,60,78]].map(([a,b,c,d])=>`<line x1="${a}" y1="${b}" x2="${c}" y2="${d}"/>`).join('')}</g><g stroke="var(--route)" stroke-width="3">${[[130,75,105,58],[130,75,155,62],[130,75,140,98]].map(([a,b,c,d])=>`<line x1="${a}" y1="${b}" x2="${c}" y2="${d}"/>`).join('')}</g>${[[70,40],[190,30],[200,100],[80,120],[150,130],[60,78],[105,58],[155,62],[140,98]].map(([x,y])=>`<circle cx="${x}" cy="${y}" r="6" fill="var(--muted)"/>`).join('')}<circle cx="130" cy="75" r="9" fill="var(--ink)"/></svg>`],
- ['t-SNE forces', 'Attraction along the graph edges; repulsion between all pairs, through a fast convolution on a regular grid with quadratic interpolation, or exactly for small datasets on the GPU. Each step costs time proportional to the number of points.',
+ ['t-SNE forces', 'Attraction along the graph edges; repulsion between all pairs, through a fast convolution on a regular grid with quadratic interpolation, or exactly for small datasets on the GPU. Above 5,000 points a weak long-range pull along the neighbour graph joins in after 30% of the main iterations (full strength from 10,000 points).',
   `<svg viewBox="0 0 260 150">${Array.from({length:9},(_,i)=>`<line x1="${30+i*25}" y1="10" x2="${30+i*25}" y2="140" stroke="var(--rule)"/><line x1="30" y1="${15+i*15.6}" x2="230" y2="${15+i*15.6}" stroke="var(--rule)"/>`).join('')}${[[62,40],[70,52],[58,60],[160,90],[172,100],[168,84],[120,120],[200,40]].map(([x,y])=>`<circle cx="${x}" cy="${y}" r="5" fill="var(--route)"/>`).join('')}<rect x="80" y="62" width="75" height="47" fill="none" stroke="var(--contour)" stroke-width="2.5"/></svg>`],
  ['Micro-centres: the skeleton for the global layout', 'About 1,000 micro-centres are placed in the data, each standing for a small patch of points. They are what the global terms measure against: 70% of each point\'s global pull is the average over its group, so patches move together with less noise; groupings of four sizes take turns. The cluster-level term groups the micro-centres at 16 scales, from 8 to 256 clusters. The first layout is also built from them (MDS of the micro-centres, points placed by local affine maps).',
   `<svg viewBox="0 0 260 150"><g fill="var(--muted)" opacity=".55">${Array.from({length:70},(_,i)=>{const c=[[50,40],[95,70],[140,45],[185,80],[220,115],[120,115]][i%6];return `<circle cx="${c[0]+Math.cos(i*2.1)*(6+i%5*3)}" cy="${c[1]+Math.sin(i*2.1)*(5+i%4*3)}" r="3"/>`}).join('')}</g><path d="M50 40 L95 70 L140 45 M95 70 L120 115 M140 45 L185 80 L220 115" fill="none" stroke="var(--contour)" stroke-width="2.5"/>${[[50,40],[95,70],[140,45],[185,80],[220,115],[120,115]].map(([x,y])=>`<path d="M${x} ${y-8} L${x+8} ${y} L${x} ${y+8} L${x-8} ${y} Z" fill="var(--route)" stroke="var(--panel)" stroke-width="2"/>`).join('')}</svg>`],
- ['Anchors: distances that must hold', 'Half the points and 64 landmarks are sampled, redrawn every 4 steps, and the map distances are pulled toward the data distances, compared as ranks. The data distances are straight-line with a small share (7%) measured along the data; if the data is a rolled-up sheet, that share rises. The cluster-level term does the same for the means of the micro-centre clusters: this is what puts whole groups in the right order.',
+ ['Anchors: distances that must hold', 'Half the points (all of them in small datasets) and 64 landmarks are sampled, redrawn every 4 steps, and the map distances are pulled toward the data distances, compared as ranks. The data distances are straight-line with a small share (7%) measured along the data; if the data is a rolled-up sheet, that share rises. The cluster-level term does the same for the means of the micro-centre clusters: this is what puts whole groups in the right order.',
   `<svg viewBox="0 0 260 150">${[[40,30],[220,40],[200,130],[50,120]].map(([x,y])=>`<path d="M${x-8} ${y+6} L${x} ${y-8} L${x+8} ${y+6} Z" fill="var(--ink)"/>`).join('')}<circle cx="125" cy="78" r="8" fill="var(--route)"/>${[[40,30],[220,40],[200,130],[50,120]].map(([x,y])=>`<line x1="125" y1="78" x2="${x}" y2="${y}" stroke="var(--route)" stroke-dasharray="4 4" stroke-width="2"/>`).join('')}</svg>`],
- ['Ramp in, then hold', 'For the first 25 iterations only the neighbours act, with exaggerated attraction, and clusters form. The anchors then ramp in over 50 iterations and stay on to the end, 375 iterations in all. At iteration 125 a group that sits away from its neighbours in the data is moved next to them, once. A final refinement then sharpens neighbourhoods inside small windows of the map, and a last step moves points a little so that each has more of its data neighbours around it.',
-  `<svg viewBox="0 0 260 150"><line x1="20" y1="120" x2="245" y2="120" stroke="var(--rule)"/><rect x="20" y="28" width="15" height="92" fill="var(--muted)" opacity=".18"/><rect x="35" y="28" width="15" height="92" fill="var(--route)" opacity=".16"/><path d="M20 120 L35 120 L50 40 L245 40" fill="none" stroke="var(--route)" stroke-width="3.5" stroke-linejoin="round"/><text x="20" y="142">0</text><text x="50" y="142" text-anchor="middle">75</text><text x="245" y="142" text-anchor="end">375 iterations</text><text x="245" y="32" text-anchor="end">anchor weight</text></svg>`],
+ ['Ramp in, then hold', 'For the first 25 iterations only the neighbours act, with exaggerated attraction, and clusters form. Over the next 50 the exaggeration fades while the anchors ramp in; the anchors then stay on to the end, 375 iterations in all. At iteration 125 a group that sits away from its neighbours in the data is moved next to them, once.',
+  `<svg viewBox="0 0 260 150"><line x1="20" y1="120" x2="245" y2="120" stroke="var(--rule)"/><rect x="20" y="28" width="15" height="92" fill="var(--muted)" opacity=".18"/><rect x="35" y="28" width="15" height="92" fill="var(--route)" opacity=".16"/><path d="M20 120 L35 120 L50 40 L245 40" fill="none" stroke="var(--route)" stroke-width="3.5" stroke-linejoin="round"/><path d="M20 34 L35 34 L38 70 L42 94 L46 108 L50 113 L245 113" fill="none" stroke="var(--contour)" stroke-width="2.5" stroke-linejoin="round"/><text x="245" y="106" text-anchor="end">exaggeration</text><text x="20" y="142">0</text><text x="50" y="142" text-anchor="middle">75</text><text x="245" y="142" text-anchor="end">375 iterations</text><text x="245" y="32" text-anchor="end">anchor weight</text></svg>`],
+ ['Refine the neighbourhoods', 'The finished map is sharpened in small overlapping windows, where points that are far apart in the data repel each other more. A last step then moves points so that each has more of its data neighbours nearby, at neighbourhood sizes from 1 to 120; a weak pull on 64 landmarks keeps this step from disturbing the layout.',
+  `<svg viewBox="0 0 260 150"><g fill="none" stroke="var(--contour)" stroke-width="2.5"><rect x="22" y="22" width="74" height="74"/><rect x="58" y="50" width="74" height="74" stroke-dasharray="5 4"/></g><g fill="var(--muted)">${[[36,38],[52,34],[44,54],[70,66],[84,60],[76,84],[90,82],[108,106],[116,92],[34,80]].map(([x,y])=>`<circle cx="${x}" cy="${y}" r="4.5"/>`).join('')}</g><g fill="none" stroke="var(--rule)" stroke-width="2"><circle cx="196" cy="75" r="17"/><circle cx="196" cy="75" r="32"/><circle cx="196" cy="75" r="47"/></g>${[[196,18,196,38],[250,100,232,90],[152,112,166,98]].map(([a,b,c,d])=>`<line x1="${a}" y1="${b}" x2="${c}" y2="${d}" stroke="var(--route)" stroke-width="2.5" stroke-dasharray="4 3"/><circle cx="${c}" cy="${d}" r="5.5" fill="var(--route)"/>`).join('')}${[[186,66],[208,82],[176,84]].map(([x,y])=>`<circle cx="${x}" cy="${y}" r="5.5" fill="var(--route)"/>`).join('')}<circle cx="196" cy="75" r="7" fill="var(--ink)"/>${[[10,140],[140,14],[250,140]].map(([x,y])=>`<path d="M${x-7} ${y+5} L${x} ${y-7} L${x+7} ${y+5} Z" fill="var(--ink)"/>`).join('')}</svg>`],
 ];
 $('#steps').innerHTML = STEPS.map(([t, p, s]) => `<div class="step">${s}<div><h3>${t}</h3><p>${p}</p></div></div>`).join('');
 const FLAGS = [['preset', "'default', 'global' (strongest layout), 'local' (plain t-SNE objective)"], ['n_components', '2 or 3'], ['device', "'auto', 'cuda' or 'cpu'"],

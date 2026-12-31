@@ -63,13 +63,14 @@ trustworthiness, continuity; global: distance Spearman, DEMaP, class-centre orde
 | PCA | 0.099 | 0.110 | 0.813 | 0.930 | 0.690 | 0.629 | 0.816 | 10.41 / 13.81 / 5.88 |
 
 Bold marks the best of the 15 methods; the highest continuity, 0.960, belongs to TorchDR UMAP, which is not listed here.
-MERIDIAN is 0.31.1, AnchorMap 0.5.0. AnchorMap's default settings were chosen on 71 of the 180 datasets. All scores, the
+AnchorMap's default settings were chosen on 71 of the 180 datasets. All scores, the
 scripts and the commands to reproduce them are in [`bench/`](bench/README.md).
+Versions: AnchorMap 0.5.0, openTSNE 1.0.2 (t-SNE), umap-learn 0.5.6, pacmap 0.8.0 (PaCMAP and LocalMAP), trimap 1.1.4, phate 1.0.11, umato 1.0.0, DREAMS (branch tp), NCVis+ (commit e2d6af1), MERIDIAN 0.31.1, cuML 26.10.0 (UMAP and t-SNE), TorchDR 0.5 (UMAP), scikit-learn 1.4.2 (PCA).
 
 Speed, warm (the second fit in a process), median over 10 datasets of 1,440 to 100,000 points: AnchorMap 0.22 s on a GPU
-(RTX 5070 Ti; cuML UMAP 0.34 s, MERIDIAN 0.45 s, cuML t-SNE 0.61 s) and 2.9 s on 4 CPU threads (NCVis+ 1.9 s, UMAP 12 s and
-openTSNE 38 s on 6 threads, MERIDIAN 6.9 s on 4). MNIST (70,000 points): 0.74 s on the GPU, 9.4 s on the CPU. The first GPU
-fit of a new process also loads PyTorch: 2.3 s from start to finished map, MERIDIAN 0.90 s. A fit of a million points (50 columns)
+(RTX 5070 Ti; cuML UMAP 0.34 s, MERIDIAN 0.45 s, cuML t-SNE 0.61 s) and 2.9 s on 4 CPU threads (on 4 or 6 threads: NCVis+ 1.9 s,
+MERIDIAN 6.9 s, UMAP 12 s, openTSNE 38 s). MNIST (70,000 points): 0.74 s on the GPU, 9.4 s on the CPU. The first GPU
+fit of a new process also loads PyTorch: 2.3 s from start to finished map. A fit of a million points (50 columns)
 peaks at 6.6 GB of GPU memory.
 
 The [project page](https://jacobgil.github.io/anchormap/) has the full tables and a 17-dataset gallery.
@@ -78,26 +79,26 @@ The [project page](https://jacobgil.github.io/anchormap/) has the full tables an
 
 AnchorMap is t-SNE at its core, plus anchors that hold the large-scale layout:
 
-1. **Neighbour graph.** 90 nearest neighbours per point (180 from 20,000 points); the attraction weights mix t-SNE perplexity weights and
+1. **Neighbour graph.** 90 nearest neighbours per point (about 180 from 20,000 points); the attraction weights mix t-SNE perplexity weights and
    UMAP-style weights over the closest 15, about half and half.
 2. **t-SNE forces.** Attraction along the graph, repulsion between all pairs through an FFT grid (exact pairs for small
-   data), openTSNE's optimiser.
+   data), openTSNE's optimiser. Above 5,000 points a weak long-range pull along the graph joins in after 30% of the main
+   iterations (full strength from 10,000 points).
 3. **Groups.** E-means places about 1,000 micro-centres in the data and gathers them into groups of four sizes, which take
    turns during the run. 70% of a point's global pull is the mean over its group, so patches move together; the
    few points far outside the bulk of the map follow their own pull instead, so they do not drift away. The
    cluster-level term groups the micro-centres at 16 scales.
-4. **Anchors.** Each step, map distances from half the points to 64 random landmarks are pulled toward the
+4. **Anchors.** Each step, map distances from half the points (all of them in small datasets) to 64 random landmarks are pulled toward the
    data distances (straight-line, with a small share measured along the data; more for a rolled-up sheet); the same holds for the means of the micro-centre clusters (MiCS).
 5. **Ramp in, then hold.** The anchors are off for the first 25 iterations while clusters form, ramp in over the next
-   50, and stay on to the end of the 375 iterations.
+   50 while the exaggerated attraction fades, and stay on to the end of the 375 iterations.
 6. **Local refinement.** The finished map is refined in small overlapping windows. Points that are far apart in the data
-   repel each other more, which clears false neighbours. A last step then moves points a little so that each has more of
-   its data neighbours, from the first to the 120th, among its nearest points on the map.
+   repel each other more, which clears false neighbours. A last step then moves points so that each has more of its data
+   neighbours nearby, at neighbourhood sizes from 1 to 120; a weak pull on 64 landmarks keeps it from disturbing the layout.
 
-Each part was tested by removing it, on 71 of the datasets; the
-[project page](https://jacobgil.github.io/anchormap/) has the table. Some parts are trade-offs: without the anchors the
-map ranks higher on neighbour recall and much lower on global distances. The GPU engine is PyTorch with Triton
-kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
+The parts were tested by changing them one at a time, on 71 of the datasets; the
+[project page](https://jacobgil.github.io/anchormap/) has the table (measured on 0.4.0, to be rerun). Some parts are trade-offs: without the anchors the
+map ranks higher on neighbour recall and much lower on global distances. The GPU engine is PyTorch with Triton kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
 
 ## Parameters
 
@@ -106,7 +107,7 @@ kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
 | `preset` | `'default'` | `'default'`, `'global'` (strongest global structure), `'local'` (plain t-SNE objective) |
 | `n_components` | 2 | 2 or 3 |
 | `device` | `'auto'` | `'cuda'`, `'cpu'` or `'auto'` (GPU when PyTorch with CUDA and Triton is available) |
-| `perplexity`, `n_neighbors` | 30, 90 | neighbourhood scale and neighbours per point (2-D maps: rising to 60, 180 between 5,000 and 20,000 points) |
+| `perplexity`, `n_neighbors` | 30, 90 | neighbourhood scale and neighbours per point (2-D maps: rising to about 60, 180 between 5,000 and 20,000 points) |
 | `global_weight` | 12 | strength of the anchors (21 in the `'global'` preset, 0 = off) |
 | `global_fade` | 0 | optional fade of the anchors over the end of the run |
 | `global_target` | `'sheet'` | `'sheet'`, `'euclidean'`, `'geodesic'`, `'test'` or `'auto'` |

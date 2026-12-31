@@ -5,7 +5,7 @@ Every number on the [project page](https://jacobgil.github.io/anchormap/) and in
 library at its defaults, one run per dataset (seed 0), and all maps scored by the same code. AnchorMap's
 default settings were chosen on 71 of the 180 datasets (`datasets71.txt`).
 
-The `anchormap` rows were produced with AnchorMap 0.5.0, the `meridian` rows with MERIDIAN 0.31.1.
+The versions of all methods are listed under Methods.
 
 - `results/scores.csv`: one row per dataset and method, the 7 scores below. `anchormap` is AnchorMap at its defaults
   (GPU engine).
@@ -76,13 +76,13 @@ python bench/ranks180.py
 ## Speed
 
 `python bench/timing.py main <datasets>`: for each dataset and method, one warm-up run in the same process (compilation,
-CUDA context, caches), then the best of the timed runs. GPU: one NVIDIA RTX 5070 Ti. CPU: 4 threads for AnchorMap and
-MERIDIAN, 6 for the other methods. Times include the
+CUDA context, caches), then the best of the timed runs. GPU: one NVIDIA RTX 5070 Ti. CPU threads: 4 for AnchorMap and MERIDIAN, 6 for openTSNE,
+UMAP and NCVis+. Times include the
 neighbour search and moving the data to the GPU.
 
 ## Methods
 
-AnchorMap; openTSNE (t-SNE); DREAMS (berenslab/DREAMS, branch `tp`); UMAP; PaCMAP and LocalMAP (`pacmap`); TriMap;
-PHATE; UMATO; PCA; NCVis+ (SeanPedersen/ncvis-plus, commit `e2d6af1`); MERIDIAN 0.31.1
-(openevidence/meridian); cuML UMAP and cuML
-t-SNE; TorchDR UMAP. Versions are pinned in `competitors.sh`.
+AnchorMap 0.5.0; openTSNE 1.0.2 (t-SNE); DREAMS (berenslab/DREAMS, branch `tp`); umap-learn 0.5.6; pacmap 0.8.0 (PaCMAP and
+LocalMAP); trimap 1.1.4; phate 1.0.11; umato 1.0.0; scikit-learn 1.4.2 (PCA); NCVis+ (SeanPedersen/ncvis-plus, commit
+`e2d6af1`); MERIDIAN 0.31.1 (openevidence/meridian); cuML 26.10.0 (UMAP and t-SNE); TorchDR 0.5 (UMAP). The install
+commands are in `competitors.sh`.

@@ -1087,15 +1087,15 @@
  "headline": [
   {
    "v": "0.481",
-   "c": "<b>neighbours kept</b> (LCMC, mean of 179 datasets); MERIDIAN 0.463, t-SNE 0.428, UMAP 0.280"
+   "c": "<b>neighbours kept</b> (LCMC, mean of 179 datasets), the highest of 15 methods; t-SNE 0.428, UMAP 0.280"
   },
   {
    "v": "0.781",
-   "c": "<b>distance correlation</b> (Spearman); MERIDIAN 0.774, t-SNE 0.502, UMAP 0.478"
+   "c": "<b>distance correlation</b> (Spearman), the highest of 15 methods; t-SNE 0.502, UMAP 0.478"
   },
   {
    "v": "0.749",
-   "c": "<b>geodesic distances</b> (DEMaP); MERIDIAN 0.742, t-SNE 0.581, UMAP 0.614"
+   "c": "<b>geodesic distances</b> (DEMaP), the highest of 15 methods; t-SNE 0.581, UMAP 0.614"
   }
  ],
  "defs": [
@@ -1132,7 +1132,7 @@
    "For each dataset and score the 15 methods are ranked 1 (best) to 15; the ranks are averaged over datasets. Local: LCMC, trustworthiness, continuity, 10-NN recall. Global: distance Spearman, DEMaP, class-centre order."
   ]
  ],
- "footnote": "Numbers are the mean over datasets with each library's defaults and seed 0; every embedding was produced and scored by the scripts in the repository (bench/). GPU timings include data transfer; AnchorMap and MERIDIAN on the processor were timed with 4 threads, the other CPU methods with 6.",
+ "footnote": "Numbers are the mean over datasets with each library's defaults and seed 0; every embedding was produced and scored by the scripts in the repository (bench/). GPU timings include data transfer; CPU methods were timed with 4 threads (AnchorMap) or with 4 or 6 (the others).",
  "first_fit": {
   "anchormap": 2.3387452363967896,
   "anchormapcpu": 3.1661940813064575,
