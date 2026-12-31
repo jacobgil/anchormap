@@ -19,7 +19,8 @@
 - `transform` places new rows with the new last step of the refinement as well, without its global term, which acts in `fit` only.
 - The first GPU fit of a process loads libraries in background threads.
 - The package carries compiled GPU kernels for Triton 3.3.0 with PyTorch 2.7 (NVIDIA architectures sm75, 80, 86, 89, 90 and 120; only sm120
-  has been run). With these versions the very first fit on a machine no longer waits for Triton to compile them. With any other version,
+  has been run). With these versions the very first fit on a machine no longer waits for Triton to compile them; only two small
+  kernels of the neighbour weights are still compiled then (under half a second). With any other version,
   or if a kernel is missing, Triton compiles as before. `tools/build_kernels.py` makes the files.
 
 ### Fixed
