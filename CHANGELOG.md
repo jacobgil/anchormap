@@ -12,8 +12,7 @@
   moves points far, a weak extra pull draws in close neighbours the layout left far apart. A weak global term, on the distances to 64
   landmark points, keeps the step from moving single points against the layout of the whole; it is strongest up to 5,000 points. Both
   engines do this.
-  3-D maps and the `'local'` preset keep their settings. GPU memory for very large inputs rises with the longer neighbour lists: a
-  fit of a million points (50 columns) peaks at 6.6 GB instead of 4.2 GB.
+  3-D maps and the `'local'` preset keep their settings. GPU memory for very large inputs rises with the longer neighbour lists.
 - The GPU engine's main loop, neighbour search and setup have new kernels and take less time. The CPU engine does more work
   than before; its kernels are faster in turn, so that a fit takes about as long as it did.
 - `transform` places new rows with the new last step of the refinement as well, without its global term, which acts in `fit` only.
