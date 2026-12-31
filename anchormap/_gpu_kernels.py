@@ -505,6 +505,12 @@ if HAVE_TRITON:
             r = 0.5 * t * (t + 1.0)
         return r
 
+    @triton.jit
+    def _offset(g, c):
+        # of a point from its centre node, in cells: at most 1/2 for points in the grid's box. A point outside counts as one on the
+        # border; without the limit its weights would grow with the square of the distance
+        return tl.minimum(tl.maximum(g - c, -0.5), 0.5)
+
     @fast
     @triton.jit
     def _spread3_kernel(y, grid, n, lo0, lo1, inv_h, G, N, BLOCK: tl.constexpr):
@@ -517,7 +523,7 @@ if HAVE_TRITON:
         g1 = (y1 - lo1) * inv_h
         c0 = tl.minimum(tl.maximum(tl.floor(g0 + 0.5), 1.0), G - 2.0)
         c1 = tl.minimum(tl.maximum(tl.floor(g1 + 0.5), 1.0), G - 2.0)
-        t0 = g0 - c0; t1 = g1 - c1
+        t0 = _offset(g0, c0); t1 = _offset(g1, c1)
         base = (c0.to(tl.int32) - 1) * N + (c1.to(tl.int32) - 1)
         NN = N * N
         for aa in tl.static_range(3):
@@ -543,7 +549,7 @@ if HAVE_TRITON:
         g1 = (y1 - lo1) * inv_h
         c0 = tl.minimum(tl.maximum(tl.floor(g0 + 0.5), 1.0), G - 2.0)
         c1 = tl.minimum(tl.maximum(tl.floor(g1 + 0.5), 1.0), G - 2.0)
-        t0 = g0 - c0; t1 = g1 - c1
+        t0 = _offset(g0, c0); t1 = _offset(g1, c1)
         base = (c0.to(tl.int32) - 1) * N + (c1.to(tl.int32) - 1)
         NN = N * N
         wx0 = _lag3_w(t0, 0); wx1 = _lag3_w(t0, 1); wx2 = _lag3_w(t0, 2)
@@ -729,7 +735,7 @@ if HAVE_TRITON:
         c0 = tl.minimum(tl.maximum(tl.floor(g0 + 0.5), 1.0), G - 2.0)
         c1 = tl.minimum(tl.maximum(tl.floor(g1 + 0.5), 1.0), G - 2.0)
         c2 = tl.minimum(tl.maximum(tl.floor(g2 + 0.5), 1.0), G - 2.0)
-        t0 = g0 - c0; t1 = g1 - c1; t2 = g2 - c2
+        t0 = _offset(g0, c0); t1 = _offset(g1, c1); t2 = _offset(g2, c2)
         NN = N * N
         base = (c0.to(tl.int32) - 1) * NN + (c1.to(tl.int32) - 1) * N + (c2.to(tl.int32) - 1)
         NNN = NN * N
@@ -759,7 +765,7 @@ if HAVE_TRITON:
         c0 = tl.minimum(tl.maximum(tl.floor(g0 + 0.5), 1.0), G - 2.0)
         c1 = tl.minimum(tl.maximum(tl.floor(g1 + 0.5), 1.0), G - 2.0)
         c2 = tl.minimum(tl.maximum(tl.floor(g2 + 0.5), 1.0), G - 2.0)
-        t0 = g0 - c0; t1 = g1 - c1; t2 = g2 - c2
+        t0 = _offset(g0, c0); t1 = _offset(g1, c1); t2 = _offset(g2, c2)
         NN = N * N
         NNN = NN * N
         base = (c0.to(tl.int32) - 1) * NN + (c1.to(tl.int32) - 1) * N + (c2.to(tl.int32) - 1)

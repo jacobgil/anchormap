@@ -25,6 +25,11 @@
   differences) lost their differences before.
 - Very small or very large values (beyond 1e-9 or 1e9) are rescaled; they crashed the CPU engine or gave errors.
 - Input whose rows are all identical raises a `ValueError`; it crashed the CPU engine.
+- GPU engine, 2-D maps: partway through a fit, groups placed away from their data neighbours move to them. The grid of the repulsion
+  could keep its old box for a few iterations after that, and points outside it distorted the repulsion of all others, so that now and
+  then a map came out at about twice its scale with damaged neighbourhoods. The box now follows at once, and a point outside it counts
+  as one on its border. 0.4.0 is not affected with its default number of iterations; it can be with other values of `n_iter` or
+  `early_iters`.
 
 ## 0.4.0
 

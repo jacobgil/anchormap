@@ -9,7 +9,8 @@ from anchormap._gpu_heads import heads_loss, heads_grads
 
 class _Planner:
     """FFT repulsion on a grid that is re-planned only every ``every`` iterations: the grid covers the map with a
-    margin, so points stay inside between plans (any that leave are clamped to the border cells)."""
+    margin, so points stay inside between plans (any that leave count as points on its border). After a jump of the map set plan to
+    None and call replan."""
 
     def __init__(self, alpha, margin=0.15, cell=0.25, max_n=2048, ab=None, quad=False, dim=2, exact_n=0, split=None):
         from anchormap._gpu_kernels import FFTRepulsionQuad, FFTRepulsionQuad3D
@@ -27,6 +28,7 @@ class _Planner:
         self.robust = False      # robust box off on the GPU (slower and mixed on EMNIST, 2026-12-05)
 
     def replan(self, y):
+        self._lag = None         # replan_lagged must not go back to an extent from before this plan
         lo = y.min(0).values; hi = y.max(0).values
         n = y.shape[0]
         if self.dim == 3:

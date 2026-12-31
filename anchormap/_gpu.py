@@ -448,8 +448,10 @@ def _fused_loop(x, edges, y0, n, assign, rot, Ggeo, geo_assign, geo_w, clusters,
     loop.refresh(0)
     for it in range(total):
         if (it - early_iters) in _teleports(p, 2):
-            info['teleported'] = info.get('teleported', 0) + _teleport_groups(x, y, groupings, upd, p)
+            moved = _teleport_groups(x, y, groupings, upd, p); info['teleported'] = info.get('teleported', 0) + moved
             loop.refresh(it)
+            if moved:
+                plan.plan = None                # moved groups may lie outside the grid's box: a new one from the map as it is now
         if restart and it == early_iters:       # in place: the graphs hold these buffers
             upd.zero_(); gains.fill_(1.0)
         cell = _cell_at(p, it, total)
@@ -573,7 +575,9 @@ def _loop(x, edges, y0, n, assign, rot, Ggeo, geo_assign, geo_w, pool, late, spa
             break
         early = it < early_iters
         if (it - early_iters) in _teleports(p, dim):
-            info['teleported'] = info.get('teleported', 0) + _teleport_groups(x, y, groupings, upd, p)
+            moved = _teleport_groups(x, y, groupings, upd, p); info['teleported'] = info.get('teleported', 0) + moved
+            if moved:
+                rep.plan = None
         if rot and not early and it % rot_every == 0:
             assign, cnt1 = groupings[(it // rot_every) % len(groupings)]
         exag = float(ex_tab[it])

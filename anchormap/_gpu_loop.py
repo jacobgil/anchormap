@@ -24,7 +24,7 @@ import triton
 import triton.language as tl
 
 from anchormap import _gpu_lmc as LK
-from anchormap._gpu_kernels import _exact4_kernel, _lag3_w, edge_share
+from anchormap._gpu_kernels import _exact4_kernel, _lag3_w, _offset, edge_share
 from anchormap._gpu_launch import fast
 
 ROW = 16                                            # width of a row of the iteration table; its columns:
@@ -78,7 +78,7 @@ def _attract(rowptr, ep, y4, out, ysum, ka, kb, sc, CB: tl.constexpr, PULL: tl.c
 def _cell(y0, y1, lo0, lo1, inv_h, G):
     g0 = (y0 - lo0) * inv_h; g1 = (y1 - lo1) * inv_h
     c0 = tl.minimum(tl.maximum(tl.floor(g0 + 0.5), 1.0), G - 2.0); c1 = tl.minimum(tl.maximum(tl.floor(g1 + 0.5), 1.0), G - 2.0)
-    return c0, c1, g0 - c0, g1 - c1
+    return c0, c1, _offset(g0, c0), _offset(g1, c1)
 
 
 @fast
