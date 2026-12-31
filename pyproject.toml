@@ -39,14 +39,14 @@ gpu = ["torch>=2.1"]
 test = ["pytest"]
 
 [tool.setuptools]
-packages = ["anchormap", "anchormap._native"]
+packages = ["anchormap", "anchormap._native", "anchormap._kernels"]
 
 [tool.setuptools.dynamic]
 version = {attr = "anchormap.__version__"}
 
 [tool.setuptools.package-data]
 "anchormap._native" = ["*.cpp", "*.hpp", "*.h", "*.inc", "*.md"]
-"anchormap" = ["_kernels/*.bin"]
+"anchormap._kernels" = ["*.bin"]
 
 [tool.cibuildwheel]
 build = "cp39-* cp310-* cp311-* cp312-* cp313-*"
