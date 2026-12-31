@@ -12,8 +12,7 @@
   moves points far, a weak extra pull draws in close neighbours the layout left far apart. A weak global term, on the distances to 64
   landmark points, keeps the step from moving single points against the layout of the whole; it is strongest up to 5,000 points. Both
   engines do this.
-  3-D maps and the `'local'` preset keep their settings. GPU memory for very large inputs rises with the longer neighbour lists: a
-  fit of a million points (50 columns) peaks at 6.6 GB instead of 4.2 GB.
+  3-D maps and the `'local'` preset keep their settings. GPU memory for very large inputs rises with the longer neighbour lists.
 - **New CUDA library for default 2-D fits.** On Linux x86-64 with an NVIDIA GPU, 2-D fits at default settings and `transform` on 2-D maps
   run on a library of the package's own. It needs the NVIDIA driver, not PyTorch or Triton; a GPU machine without PyTorch now uses the
   GPU for these fits, where it used the CPU before. API and defaults are the same, and `info_['engine']` says which engine ran
@@ -22,8 +21,8 @@
   neighbours per row, a process in which PyTorch works on another GPU than the first or that was forked after a GPU fit, and
   machines where the library cannot start. `ANCHORMAP_CUDA_LIBRARY=0` switches it off. It has machine code for these NVIDIA generations:
   Turing (sm75), Ampere (sm80, sm86), Ada (sm89), Hopper (sm90) and Blackwell (sm120, the GeForce RTX 50 series); only sm120 has been run
-  on real hardware. Any other GPU goes to the PyTorch / Triton engine, or to the CPU where PyTorch is not installed. It contains parts of NVIDIA's CUB (licence included in the package).
-  `tools/build_cuda.sh` makes the GPU code. Maps of the two GPU engines differ for the same seed, and neither repeats a map bit by bit.
+  on real hardware. Any other GPU goes to the PyTorch / Triton engine, or to the CPU where PyTorch is not installed.
+  The library contains parts of NVIDIA's CUB (licence included in the package). `tools/build_cuda.sh` makes the GPU code. Maps of the two GPU engines differ for the same seed, and neither repeats a map bit by bit.
 - The PyTorch / Triton engine's main loop, neighbour search and setup have new kernels and take less time. The CPU engine does more work
   than before; its kernels are faster in turn, so that a fit takes about as long as it did.
 - `transform` places new rows with the new last step of the refinement as well, without its global term, which acts in `fit` only.
