@@ -246,6 +246,7 @@ def test_a_point_with_neighbours_in_two_places_is_held():
 
 @pytest.mark.parametrize('device', DEVICES)
 def test_fit_runs_the_step_only_on_polished_maps(device, monkeypatch):
+    monkeypatch.setenv('ANCHORMAP_CUDA_LIBRARY', '0')           # the step of the PyTorch engine
     if device == 'cuda':
         from anchormap import _gpu as module
         name = 'rankpolish'

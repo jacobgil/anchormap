@@ -35,6 +35,12 @@ def test_shipped_files_are_readable(path):
     assert all(str(meta['target']['arch']) in path and '/' not in json.dumps(meta) for meta, _ in kernels.values())
 
 
+@pytest.fixture(autouse=True)
+def pytorch_engine(monkeypatch):
+    """These tests are about the PyTorch / Triton engine; default fits would run on the CUDA library."""
+    monkeypatch.setenv('ANCHORMAP_CUDA_LIBRARY', '0')
+
+
 @pytest.fixture
 def recompile(monkeypatch, tmp_path):
     """Kernels are asked for again (as in a new process), with an empty Triton cache."""

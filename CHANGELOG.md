@@ -14,7 +14,16 @@
   engines do this.
   3-D maps and the `'local'` preset keep their settings. GPU memory for very large inputs rises with the longer neighbour lists: a
   fit of a million points (50 columns) peaks at 6.6 GB instead of 4.2 GB.
-- The GPU engine's main loop, neighbour search and setup have new kernels and take less time. The CPU engine does more work
+- **New CUDA library for default 2-D fits.** On Linux x86-64 with an NVIDIA GPU, 2-D fits at default settings and `transform` on 2-D maps
+  run on a library of the package's own. It needs the NVIDIA driver, not PyTorch or Triton; a GPU machine without PyTorch now uses the
+  GPU for these fits, where it used the CPU before. API and defaults are the same, and `info_['engine']` says which engine ran
+  (`'cuda'`, `'triton'` or `'cpu'`). These go to the PyTorch / Triton engine as before, without any setting: 3-D maps, the presets
+  `'global'` and `'local'`, any setting away from its default, more than 1,000,000 rows or 16,384 columns, `transform` with more than 240
+  neighbours per row, a process in which PyTorch works on another GPU than the first or that was forked after a GPU fit, and
+  machines where the library cannot start. `ANCHORMAP_CUDA_LIBRARY=0` switches it off. The library has code for NVIDIA architectures
+  sm75, 80, 86, 89, 90 and 120; only sm120 has been run. It contains parts of NVIDIA's CUB (licence included in the package).
+  `tools/build_cuda.sh` makes the GPU code. Maps of the two GPU engines differ for the same seed, and neither repeats a map bit by bit.
+- The PyTorch / Triton engine's main loop, neighbour search and setup have new kernels and take less time. The CPU engine does more work
   than before; its kernels are faster in turn, so that a fit takes about as long as it did.
 - `transform` places new rows with the new last step of the refinement as well, without its global term, which acts in `fit` only.
 - The first GPU fit of a process loads libraries in background threads.

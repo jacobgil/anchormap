@@ -4,7 +4,7 @@ import gc
 import numpy as np
 import pytest
 
-from anchormap import AnchorMap
+from anchormap import AnchorMap, _cuda
 from anchormap._api import _cuda_available
 
 pytestmark = pytest.mark.skipif(not _cuda_available(), reason='no GPU')
@@ -16,10 +16,21 @@ def _data(n, d, seed=0):
     return (rng.normal(scale=4, size=(10, d))[rng.integers(0, 10, n)] + rng.normal(size=(n, d))).astype(np.float32)
 
 
+@pytest.fixture(params=['library', 'pytorch'])
+def engine(request, monkeypatch):
+    """Both GPU engines: the CUDA library with memory of its own, and the one in PyTorch."""
+    if request.param == 'pytorch':
+        monkeypatch.setenv('ANCHORMAP_CUDA_LIBRARY', '0')
+    elif _cuda.problem() is not None:
+        pytest.skip(f'no CUDA library: {_cuda.problem()}')
+    return dict(library='cuda', pytorch='triton')[request.param]
+
+
 def _memory():
+    """MiB in use and reserved, PyTorch's and the library's together."""
     import torch
-    gc.collect()
-    return np.array([torch.cuda.memory_allocated(), torch.cuda.memory_reserved()]) / MIB
+    gc.collect(); L = _cuda._lib.lib() if _cuda.problem() is None else None
+    return np.array([torch.cuda.memory_allocated() + (L.am_mem(2) if L else 0), torch.cuda.memory_reserved() + (L.am_mem(0) if L else 0)]) / MIB
 
 
 def _levels_off(work, rounds, warm=3):
@@ -38,10 +49,10 @@ def _levels_off(work, rounds, warm=3):
 SETS = _data(1800, 60), _data(14000, 16)           # exact repulsion; repulsion on the grid
 
 
-def test_fits_of_alternating_sizes():
+def test_fits_of_alternating_sizes(engine):
     def work(i):
         for X in SETS:
-            assert np.isfinite(AnchorMap(device='cuda', random_state=i).fit_transform(X)).all()
+            m = AnchorMap(device='cuda', random_state=i).fit(X); assert m.info_['engine'] == engine and np.isfinite(m.embedding_).all()
     _levels_off(work, 12)
 
 
@@ -49,6 +60,7 @@ def test_fits_of_alternating_sizes():
 def test_fits_that_fail(inside, monkeypatch):
     """A fit that stops half way leaves nothing behind, and the next one works."""
     import torch
+    monkeypatch.setenv('ANCHORMAP_CUDA_LIBRARY', '0')
     from anchormap import _gpu_loop
     real = _gpu_loop.FusedLoop._iterate if inside else _gpu_loop.FusedLoop.__call__
     state = dict(calls=0, stop=None)
@@ -71,7 +83,27 @@ def test_fits_that_fail(inside, monkeypatch):
     _levels_off(work, 10)
 
 
-def test_transform_and_3d():
+@pytest.mark.skipif(_cuda.problem() is not None, reason='no CUDA library')
+@pytest.mark.parametrize('step', ['graph', 'loop', 'wpolish', 'rankstep'])
+def test_fits_that_fail_in_the_library(step, monkeypatch):
+    from anchormap._cuda import _fit
+    real = getattr(_fit, step)
+
+    def stops(*args, **kw):
+        real(*args, **kw)
+        raise ValueError('stopped')
+
+    def work(i):
+        with monkeypatch.context() as m:
+            m.setattr(_fit, step, stops)
+            for X in SETS:
+                with pytest.raises(ValueError, match='stopped'):
+                    AnchorMap(device='cuda', random_state=i).fit(X)
+        m = AnchorMap(device='cuda', random_state=i).fit(SETS[i % 2]); assert m.info_['engine'] == 'cuda' and np.isfinite(m.embedding_).all()
+    _levels_off(work, 10)
+
+
+def test_transform_and_3d(engine):
     X = SETS[1]; m = AnchorMap(device='cuda').fit(X)
 
     def work(i):

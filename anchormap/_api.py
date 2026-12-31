@@ -6,9 +6,12 @@ import warnings
 
 import numpy as np
 
-from anchormap import _coldstart
+from anchormap import _coldstart, _cuda
 from anchormap._params import PRESETS, PUBLIC_DEFAULTS, internal, fit_to_n, adapt_to_n
 
+# Settings the CUDA library (_cuda) has no part in; any other setting must be at its default for a fit to run there.
+_ANY_VALUE = ('preset', 'device', 'n_components', 'n_jobs', 'random_state', 'verbose')
+_BY_SIZE = ('perplexity', 'n_neighbors', 'local_mix')       # a given value is kept at every size, the default is not: only None is the default
 _GLOBAL_KEYS = ('global_weight', 'global_fade', 'global_target', 'cluster_weight', 'rigid', 'heads', 'snap_threshold')
 
 
@@ -48,7 +51,8 @@ class AnchorMap:
         global structure for some local detail (global weight 21). 'local': plain t-SNE objective from the
         centres-first start layout (global terms off).
     device : 'auto' | 'cuda' | 'cpu'
-        'auto' uses the GPU engine when CUDA (PyTorch + Triton) is available, else the CPU engine.
+        'auto' uses the GPU when there is one, else the CPU engine. On the GPU, 2-D fits at default settings run on the package's
+        own CUDA library (Linux on x86-64; it needs the NVIDIA driver only), everything else on the PyTorch + Triton engine.
     perplexity : float, default 30 to 60
         Wide neighbourhood scale (t-SNE perplexity over n_neighbors nearest neighbours). When neither it nor
         n_neighbors is given, 2-D maps with global terms use 30 up to 5,000 points, 60 from 20,000 and values in
@@ -102,7 +106,7 @@ class AnchorMap:
     --------------------
     embedding_ : (n, n_components) array
     device_ : 'cuda' or 'cpu'
-    info_ : dict (intrinsic dimension, chosen global target, timing)
+    info_ : dict (intrinsic dimension, chosen global target, timing; 'engine': 'cuda' library, 'triton' or 'cpu')
     n_features_in_ : int
 
     Methods
@@ -158,6 +162,16 @@ class AnchorMap:
         pub['random_state'] = 0 if self.random_state is None else int(self.random_state)
         return pub
 
+    def _library(self, X):
+        """Whether the CUDA library makes this fit: a 2-D map at default settings, on a machine it runs on, inside its limits."""
+        if self.device not in ('auto', 'cuda') or self.preset != 'default' or self.n_components != 2:
+            return False
+        default = dict(PUBLIC_DEFAULTS, **PRESETS['default'])
+        for k, v in self.get_params().items():
+            if k not in _ANY_VALUE and v is not None and (k in _BY_SIZE or isinstance(v, str) != isinstance(default[k], str) or v != default[k]):
+                return False
+        return _cuda.takes(np.shape(X)) and _cuda.problem() is None
+
     def _device(self):
         if self.device == 'auto':
             problem = _gpu_problem()
@@ -179,9 +193,24 @@ class AnchorMap:
     def fit_transform(self, X, y=None):
         if self.n_components not in (2, 3):
             raise ValueError(f'n_components must be 2 or 3, got {self.n_components!r}')
-        dev = self._device()
         pub = self.resolved_params()
         t0 = time.perf_counter()
+        log = (lambda s: print(s, file=sys.stderr, flush=True)) if self.verbose else None
+        if not hasattr(X, 'toarray') and not hasattr(X, 'shape'):
+            X = np.asarray(X)
+        if self._library(X):
+            try:
+                Y, info, ref = _cuda.fit(X if hasattr(X, 'toarray') else np.asarray(X), pub['random_state'] % 2**64, log)
+            except RuntimeError as exc:
+                if _out_of_memory(exc):
+                    raise
+                warnings.warn(f'the CUDA library failed ({exc}); this fit runs on another engine', RuntimeWarning, stacklevel=2)
+            else:
+                self._ref, self._cache = ref, {}
+                self.embedding_, self.device_, self.n_features_in_ = Y, 'cuda', ref['n_features']
+                self.info_ = dict(info, engine='cuda', seconds=time.perf_counter() - t0)
+                return Y
+        dev = self._device()
         if dev == 'cuda':
             _coldstart.start()
         X, centre, scale = _check_array(X, _to_gpu if dev == 'cuda' else lambda a: a)
@@ -205,7 +234,6 @@ class AnchorMap:
         p['dim'] = int(self.n_components)
         if p['dim'] == 2 and p['global_weight'] > 0:
             p = adapt_to_n(p, len(X), [k for k in ('perplexity', 'n_neighbors', 'local_mix') if getattr(self, k) is not None])
-        log = (lambda s: print(s, file=sys.stderr, flush=True)) if self.verbose else None
         if dev == 'cuda':
             from anchormap._gpu import fit_gpu
             Y, info = fit_gpu(X, p, threads=self.n_jobs, log=log)
@@ -223,7 +251,7 @@ class AnchorMap:
         if inv is not None:
             Y = Y[inv]
         info.update(prep)
-        info['seconds'] = time.perf_counter() - t0
+        info.update(engine='triton' if dev == 'cuda' else 'cpu', seconds=time.perf_counter() - t0)
         self.embedding_ = Y
         self.device_ = dev
         self.info_ = info
@@ -275,8 +303,21 @@ class AnchorMap:
         else:
             if getattr(self, '_cache', None) is None:
                 self._cache = {}
-            Y, nov = T.transform(X, ref, self._transform_device(), self._cache, threads=self.n_jobs)
+            Y, nov = self._place_library(X, ref) or T.transform(X, ref, self._transform_device(), self._cache, threads=self.n_jobs)
         return (Y, nov) if return_novelty else Y
+
+    def _place_library(self, X, ref):
+        """transform by the CUDA library; None where it does not serve this model or this machine."""
+        if self.device_ != 'cuda' or not _cuda.places(ref) or _cuda.problem() is not None:
+            return None
+        from anchormap import _transform as T
+        try:
+            return _cuda.place(T.project(X, ref), ref, self._cache)
+        except RuntimeError as exc:
+            if _out_of_memory(exc):
+                raise
+            warnings.warn(f'the CUDA library failed ({exc}); transform runs on another engine', RuntimeWarning, stacklevel=3)
+            return None
 
     def _transform_device(self):
         """The engine of the fit, or the CPU when the model was fitted on a GPU and none is available now."""
@@ -292,6 +333,10 @@ class AnchorMap:
         state = dict(self.__dict__)
         state.pop('_cache', None)          # search structure and repulsion grid: rebuilt on the first transform
         return state
+
+
+def _out_of_memory(exc):
+    return type(exc).__name__ == 'OutOfMemoryError'
 
 
 def _to_gpu(a):

@@ -12,6 +12,12 @@ pytestmark = pytest.mark.skipif(not _cuda_available(), reason='needs CUDA and Tr
 X = np.random.default_rng(0).normal(size=(400, 8)).astype(np.float32)
 
 
+@pytest.fixture(autouse=True)
+def pytorch_engine(monkeypatch):
+    """These tests are about the PyTorch / Triton engine; default fits would run on the CUDA library."""
+    monkeypatch.setenv('ANCHORMAP_CUDA_LIBRARY', '0')
+
+
 @pytest.fixture
 def fresh(monkeypatch):
     """The state of a new process."""

@@ -86,8 +86,10 @@ def test_neighbour_search_is_exact(shape):
 
 
 @GPU
-def test_maps_come_back_in_the_input_order():
+@pytest.mark.parametrize('library', ['0', '1'])
+def test_maps_come_back_in_the_input_order(library, monkeypatch):
     # the loop works on renumbered points
+    monkeypatch.setenv('ANCHORMAP_CUDA_LIBRARY', library)
     r = np.random.default_rng(0); lab = np.repeat(np.arange(5), 400); X = r.normal(scale=8, size=(5, 12))[lab] + r.normal(size=(2000, 12))
     Y = AnchorMap(device='cuda').fit_transform(X)
     c = np.stack([Y[lab == k].mean(0) for k in range(5)])

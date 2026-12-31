@@ -63,7 +63,7 @@ def exported():
 
 class BuildLib(build_ext):
     def get_export_symbols(self, ext):
-        return exported()          # not a Python module: no PyInit_<name>
+        return [] if ext.name.startswith('anchormap._cuda') else exported()          # not a Python module: no PyInit_<name>
 
     def build_extensions(self):
         if MSVC:
@@ -89,4 +89,16 @@ def lib(name, march):
                      include_dirs=[NAT], extra_compile_args=COMMON + march, extra_link_args=OMP_L, language='c++')
 
 
-setup(ext_modules=[lib(n, m) for n, m in LEVELS], cmdclass={'build_ext': BuildLib})
+def cuda_lib():
+    """The CUDA library (anchormap/_cuda): the host side is compiled here, the GPU code is cuda/kernels.fatbin (tools/build_cuda.sh), embedded by
+    the assembler. Linux on x86-64 only. It opens the NVIDIA driver at run time: no CUDA toolkit is needed to build or use it."""
+    if not (sys.platform == 'linux' and X86):
+        return []
+    src = os.path.join('cuda', 'src')
+    return [Extension('anchormap._cuda._library', sources=[os.path.join(src, f) for f in ('rt.cpp', 'engine.cpp')],
+                      depends=[os.path.join('cuda', 'kernels.fatbin'), os.path.join(src, 'rt.h'), os.path.join(src, 'fit.inc')],
+                      include_dirs=[os.path.join('cuda', 'include')], define_macros=[('FATBIN', '"cuda/kernels.fatbin"')],
+                      extra_compile_args=['-O3', '-std=c++17', '-march=x86-64-v2', '-g0'], extra_link_args=['-lstdc++', '-ldl', '-s'], language='c++')]
+
+
+setup(ext_modules=[lib(n, m) for n, m in LEVELS] + cuda_lib(), cmdclass={'build_ext': BuildLib})

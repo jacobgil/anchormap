@@ -92,7 +92,9 @@ def test_identical_rows(device):
 
 
 @GPU
-def test_gpu_second_fit_repeats_the_first():
+@pytest.mark.parametrize('library', ['0', '1'])
+def test_gpu_second_fit_repeats_the_first(library, monkeypatch):
+    monkeypatch.setenv('ANCHORMAP_CUDA_LIBRARY', library)
     # nothing of a fit may leak into the next one: same seed, same start of the run, another fit in between
     X, other = blobs(), np.random.default_rng(1).normal(size=(3000, 30))
     a = fit(X, 'cuda').embedding_; fit(other, 'cuda'); b = fit(X, 'cuda').embedding_
@@ -101,7 +103,8 @@ def test_gpu_second_fit_repeats_the_first():
 
 
 @GPU
-def test_gpu_memory_is_released_between_fits():
+def test_gpu_memory_is_released_between_fits(monkeypatch):
+    monkeypatch.setenv('ANCHORMAP_CUDA_LIBRARY', '0')           # PyTorch's counters; both engines: test_memory.py
     import torch
     r = np.random.default_rng(0); X = r.normal(size=(6000, 40)).astype(np.float32); X[:3000] += 3
     held, reserved = [], []

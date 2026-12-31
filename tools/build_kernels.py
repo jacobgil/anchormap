@@ -14,6 +14,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.environ.setdefault('TRITON_CACHE_DIR', tempfile.mkdtemp())
+os.environ['ANCHORMAP_CUDA_LIBRARY'] = '0'          # default fits of the PyTorch engine, whose kernels are recorded here
 
 import numpy as np                                                                                        # noqa: E402
 import torch                                                                                              # noqa: E402

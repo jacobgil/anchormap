@@ -94,8 +94,9 @@ AnchorMap is t-SNE at its core, plus anchors that hold the large-scale layout:
 
 Each part was tested by removing it on the 71 datasets of the earlier benchmark; the
 [project page](https://jacobgil.github.io/anchormap/) has the table. Some parts are trade-offs: without the anchors the
-map ranks higher on neighbour recall and much lower on global distances. The GPU engine is PyTorch with Triton
-kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
+map ranks higher on neighbour recall and much lower on global distances. 2-D fits at default settings run
+on a CUDA library of the package's own (Linux on x86-64, no PyTorch needed); other GPU fits run on PyTorch with Triton
+kernels and CUDA graphs. The CPU engine is C++ with OpenMP.
 
 ## Parameters
 
@@ -103,7 +104,7 @@ kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
 |---|---|---|
 | `preset` | `'default'` | `'default'`, `'global'` (strongest global structure), `'local'` (plain t-SNE objective) |
 | `n_components` | 2 | 2 or 3 |
-| `device` | `'auto'` | `'cuda'`, `'cpu'` or `'auto'` (GPU when PyTorch with CUDA and Triton is available) |
+| `device` | `'auto'` | `'cuda'`, `'cpu'` or `'auto'` (the GPU when an engine for it is available) |
 | `perplexity`, `n_neighbors` | 30, 90 | neighbourhood scale and neighbours per point (2-D maps: rising to 60, 180 between 5,000 and 20,000 points) |
 | `global_weight` | 12 | strength of the anchors (21 in the `'global'` preset, 0 = off) |
 | `global_fade` | 0 | optional fade of the anchors over the end of the run |
@@ -111,7 +112,7 @@ kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
 | `cluster_weight` | 0.5 | cluster-level anchors (0 = off) |
 | `rigid`, `heads` | 0, 0 | optional rigid cluster moves and MiCS heads (heads are GPU only) |
 | `n_iter`, `early_iters` | 350, 25 | main and early-exaggeration iterations |
-| `random_state` | 0 | the CPU engine is deterministic for a given seed and thread count |
+| `random_state` | 0 | the CPU engine is deterministic for a given seed and thread count; the GPU engines are not |
 
 ## New data
 
@@ -150,7 +151,9 @@ Two limits:
 ## Platforms
 
 Wheels for Linux (x86-64, ARM64), macOS (Apple silicon, Intel) and Windows (x86-64), Python 3.9 to 3.13. The CPU
-engine works everywhere. The GPU engine needs PyTorch with CUDA and Triton (tested on Linux).
+engine works everywhere. On Linux x86-64 the package brings its own CUDA library for 2-D fits at default settings
+(NVIDIA driver, first GPU, up to a million rows). All other GPU fits, and the GPU on other systems, need PyTorch with CUDA and
+Triton (tested on Linux).
 
 ## Synthesises ideas from earlier work
 

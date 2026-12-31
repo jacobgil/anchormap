@@ -1,0 +1,335 @@
+"""The CUDA library (anchormap/_cuda): what runs on it, what goes to the other engine, and that both behave alike to the caller."""
+import glob
+import hashlib
+import os
+import pickle
+import subprocess
+import sys
+import threading
+import warnings
+
+import numpy as np
+import pytest
+
+from anchormap import AnchorMap, _cuda, _params, _rank_sizes
+from anchormap._api import _cuda_available
+
+LIB = pytest.mark.skipif(_cuda.problem() is not None, reason=f'no CUDA library: {_cuda.problem()}')
+BOTH = pytest.mark.skipif(_cuda.problem() is not None or not _cuda_available(), reason='needs both GPU engines')
+
+# every setting that is not part of the library, away from its default
+OTHER = [dict(n_components=3), dict(preset='global'), dict(preset='local'), dict(perplexity=30.0), dict(n_neighbors=90), dict(local_mix=0.5),
+         dict(local_neighbors=10), dict(early_iters=30), dict(n_iter=300), dict(early_exaggeration=8.0), dict(late_exaggeration=1.3),
+         dict(late_exaggeration='auto'), dict(global_weight=6.0), dict(global_weight=0.0), dict(global_fade=0.2), dict(global_target='test'),
+         dict(global_target='auto'), dict(global_target='euclidean'), dict(global_target='geodesic'), dict(cluster_weight=0.2), dict(rigid=0.1),
+         dict(heads=0.1), dict(snap_threshold=6.0), dict(n_centers=200), dict(pca_dim=20), dict(denoise=True), dict(denoise='auto'), dict(polish=False)]
+SAME = [dict(), dict(device='cuda'), dict(random_state=5), dict(n_jobs=1), dict(verbose=True), dict(local_neighbors=15), dict(n_iter=350),
+        dict(global_target='sheet'), dict(polish=True), dict(denoise=False), dict(late_exaggeration=1.1)]
+
+
+def _data(n=300, d=12, seed=0, groups=6):
+    rng = np.random.default_rng(seed)
+    return (rng.normal(scale=5, size=(groups, d))[rng.integers(0, groups, n)] + rng.normal(size=(n, d))).astype(np.float32)
+
+
+def _other_engine(monkeypatch):
+    monkeypatch.setenv('ANCHORMAP_CUDA_LIBRARY', '0')
+
+
+# ---- which engine (no GPU needed)
+
+@pytest.mark.parametrize('setting', OTHER, ids=str)
+def test_settings_the_library_does_not_take(setting, monkeypatch):
+    monkeypatch.setattr(_cuda, 'problem', lambda: None)
+    assert not AnchorMap(**setting)._library(_data())
+
+
+@pytest.mark.parametrize('setting', SAME, ids=str)
+def test_settings_it_takes(setting, monkeypatch):
+    monkeypatch.setattr(_cuda, 'problem', lambda: None)
+    assert AnchorMap(**setting)._library(_data())
+
+
+def test_every_setting_is_covered():
+    names = {k for s in OTHER for k in s}
+    assert names | {'device', 'n_jobs', 'random_state', 'verbose'} == set(AnchorMap().get_params())
+
+
+def test_limits_and_the_cpu(monkeypatch):
+    monkeypatch.setattr(_cuda, 'problem', lambda: None)
+    assert _cuda.takes((1_000_000, 16384)) and not _cuda.takes((1_000_001, 5)) and not _cuda.takes((100, 16385))
+    assert not AnchorMap(device='cpu')._library(_data())
+
+
+def test_settings_are_those_of_the_package():
+    from anchormap._cuda import _fit
+    for n in (16, 300, 5000, 9000, 20000, 500_000):
+        p = _fit.settings(n, 3)
+        pub = AnchorMap(random_state=3).resolved_params()
+        q = _params.adapt_to_n(dict(_params.fit_to_n(_params.internal(pub, 'cuda'), n), dim=2), n)
+        assert p.pop('ex_anneal') == q.pop('anneal')
+        pull, long = q.pop('pull', None), p.pop('long_pull', None)
+        assert (pull is None) == (long is None) and set(p) == set(q)
+        assert all(np.array_equal(p[k], q[k]) if isinstance(p[k], np.ndarray) else p[k] == q[k] for k in p)
+        if pull:
+            assert (long['w'], long['dof'], long['from'], long['spare']) == (pull['w'], pull['dof'], pull['start'], pull['spare'])
+            assert long['intact'] == {k: pull[k] for k in ('lo', 'hi', 'every', 'frac')}
+
+
+def test_the_gpu_code_is_that_of_the_sources():
+    """Fails when a kernel was changed without running tools/build_cuda.sh afterwards."""
+    root = _cuda.SOURCES
+    if not os.path.isdir(root):
+        pytest.skip('installed package')
+    files = [os.path.join(root, 'src', 'kernels.cu')] + sorted(glob.glob(os.path.join(root, 'src', '*.cuh')))
+    code = b''.join(open(f, 'rb').read() for f in files)
+    assert hashlib.sha256(code).hexdigest() == open(os.path.join(root, 'kernels.sha256')).read().strip()
+
+
+def test_no_library_no_harm(monkeypatch):
+    """Where the library cannot load, a fit runs on another engine, without a warning."""
+    def none():
+        raise RuntimeError('none here')
+    monkeypatch.setattr(_cuda, '_state', {}); monkeypatch.setattr(_cuda, '_library', none)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RuntimeWarning)
+        m = AnchorMap().fit(_data())
+    assert 'none here' in _cuda.problem() and m.info_['engine'] in ('triton', 'cpu') and np.isfinite(m.embedding_).all()
+
+
+# ---- on the GPU
+
+@LIB
+@pytest.mark.parametrize('n', [16, 40, 100, 1500, 6000, 21000])
+def test_fit(n):
+    X = _data(n, 30); m = AnchorMap().fit(X)
+    assert m.device_ == 'cuda' and m.info_['engine'] == 'cuda' and m.embedding_.shape == (n, 2) and m.embedding_.dtype == np.float32
+    assert np.isfinite(m.embedding_).all() and m.n_features_in_ == 30 and m.info_['distinct'] == n
+    assert {'intrinsic_dim', 'seconds', 'late_exaggeration', 'sheet', 'geodesic_weight'} <= set(m.info_) and m.info_['intrinsic_dim'] > 1
+
+
+@BOTH
+@pytest.mark.parametrize('setting', OTHER, ids=str)
+def test_other_settings_run_on_the_other_engine(setting):
+    m = AnchorMap(device='cuda', **setting).fit(_data())
+    assert m.info_['engine'] == 'triton' and np.isfinite(m.embedding_).all()
+
+
+@BOTH
+def test_wide_input_runs_on_the_other_engine():
+    m = AnchorMap(device='cuda').fit(np.random.default_rng(0).normal(size=(80, 16385)).astype(np.float32))
+    assert m.info_['engine'] == 'triton' and np.isfinite(m.embedding_).all()
+
+
+@BOTH
+def test_a_failure_moves_the_fit_to_the_other_engine(monkeypatch):
+    from anchormap._cuda import _fit
+    X = _data()
+
+    def broken(*a, **k):
+        raise RuntimeError('CUDA driver error')
+    with monkeypatch.context() as m:
+        m.setattr(_fit, 'fit', broken)
+        with pytest.warns(RuntimeWarning, match='CUDA driver error'):
+            assert AnchorMap().fit(X).info_['engine'] == 'triton'
+    real = _fit.fit
+
+    def bad(*a, **k):
+        Y = real(*a, **k); Y[3] = np.nan
+        return Y
+    with monkeypatch.context() as m:
+        m.setattr(_fit, 'fit', bad)
+        with pytest.warns(RuntimeWarning, match='not finite'):
+            assert np.isfinite(AnchorMap().fit(X).embedding_).all()
+    model = AnchorMap().fit(X); want = model.transform(X[:5] + 0.1); model._cache = {}
+    from anchormap._cuda import _place
+    with monkeypatch.context() as m:
+        m.setattr(_place.Placer, '__call__', broken)
+        with pytest.warns(RuntimeWarning, match='CUDA driver error'):
+            assert np.allclose(model.transform(X[:5] + 0.1), want, atol=0.02 * model.embedding_.std())
+
+
+@BOTH
+def test_follows_pytorch_to_another_gpu(monkeypatch):
+    import torch
+    torch.zeros(1, device='cuda')
+    assert _cuda.problem() is None
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 1)
+    assert 'another GPU' in _cuda.problem()
+
+
+BAD = {'nan': lambda X: np.where(np.arange(len(X))[:, None] == 3, np.nan, X), 'inf': lambda X: np.where(np.arange(len(X))[:, None] == 3, np.inf, X),
+       'float64 inf': lambda X: np.where(np.arange(len(X))[:, None] == 3, np.inf, X.astype(np.float64)), 'few rows': lambda X: X[:10],
+       'one dimension': lambda X: X[:, 0], 'three dimensions': lambda X: X[None], 'no features': lambda X: X[:, :0], 'identical': lambda X: np.ones((50, 4)),
+       'identical float32': lambda X: np.ones((50, 4), np.float32), 'text': lambda X: [['a', 'b']] * 20, 'ragged': lambda X: [[1.0], [2.0, 3.0]] * 20,
+       'none': lambda X: None}
+
+
+@BOTH
+@pytest.mark.parametrize('case', list(BAD) + ['sparse'])
+def test_bad_input_raises_the_same_error(case, monkeypatch):
+    if case == 'sparse':
+        from scipy.sparse import csr_matrix
+        X = csr_matrix(_data())
+    else:
+        X = BAD[case](_data())
+
+    def error():
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            try:
+                AnchorMap(device='cuda').fit(X)
+            except Exception as exc:
+                return type(exc), str(exc)
+    mine = error(); _other_engine(monkeypatch)
+    assert mine is not None and mine == error()
+
+
+@LIB
+def test_awkward_input():
+    X = _data(200)
+    for Z in (X.tolist(), X.astype(np.float64) + 1e8, (X * 100).astype(np.int64), X[:, ::-1], np.asfortranarray(X), X * 1e-30, X.astype(np.float64) * 1e30,
+              np.repeat(X, 3, 0), np.concatenate([X, np.zeros((200, 3), np.float32)], 1), X[:, :1], X.astype(np.complex64)):
+        m = AnchorMap().fit(Z)
+        assert m.info_['engine'] == 'cuda' and np.isfinite(m.embedding_).all() and np.array_equal(m.transform(Z), m.embedding_)
+    assert np.isfinite(AnchorMap().fit(X > 0).embedding_).all()          # few distinct rows: equal rows stay apart, as on the other engines
+    ro = X.copy(); ro.setflags(write=False)
+    assert AnchorMap().fit(ro).info_['engine'] == 'cuda'
+    for seed in (None, -1, 2**32 + 1, 2**63):
+        assert np.isfinite(AnchorMap(random_state=seed).fit_transform(X)).all()
+
+
+@BOTH
+def test_a_full_gpu_raises_the_same_error(monkeypatch):
+    import torch
+    X = _data(20000, 60); torch.cuda.empty_cache()
+
+    def error():
+        hold = torch.empty(max(0, torch.cuda.mem_get_info()[0] - (100 << 20)), dtype=torch.uint8, device='cuda')
+        try:
+            AnchorMap(device='cuda').fit(X)
+        except Exception as exc:
+            return type(exc)
+        finally:
+            del hold; torch.cuda.empty_cache()
+    _cuda._fit.L().am_free_all()
+    mine = error(); assert mine is torch.cuda.OutOfMemoryError
+    m = AnchorMap(device='cuda').fit(X); assert m.info_['engine'] == 'cuda' and np.isfinite(m.embedding_).all()       # and works again
+    _other_engine(monkeypatch); _cuda._fit.L().am_free_all()
+    assert mine is error()
+
+
+@BOTH
+def test_takes_memory_pytorch_holds_but_does_not_use():
+    import torch
+    _cuda._fit.L().am_free_all(); torch.cuda.empty_cache()
+    a = torch.empty(max(1, torch.cuda.mem_get_info()[0] - (60 << 20)), dtype=torch.uint8, device='cuda'); del a
+    m = AnchorMap(device='cuda').fit(_data(20000, 60))
+    assert m.info_['engine'] == 'cuda'
+    torch.cuda.empty_cache()
+
+
+@LIB
+def test_gives_memory_back():
+    AnchorMap().fit(_data(30000, 100))
+    assert _cuda._lib.lib().am_mem(0) <= _cuda.KEEP + (64 << 20)
+
+
+@LIB
+def test_the_model_does_not_share_the_callers_array():
+    X = _data(); new = X[:7] + 0.1; m = AnchorMap().fit(X); before = m.transform(new)
+    m._cache = {}; X[:] = 0
+    assert np.array_equal(m.transform(new), before)
+
+
+# ---- transform
+
+def _apart(a, b, m):
+    return float(np.quantile(np.abs(a - b).max(1), 0.95) / m.embedding_.std())
+
+
+@BOTH
+@pytest.mark.parametrize('fitted_by', ['cuda', 'triton'])
+@pytest.mark.parametrize('n, d', [(16, 4), (40, 4), (100, 8), (1500, 20), (9000, 40), (3000, 400), (120, 500)])
+def test_both_engines_place_rows_alike(fitted_by, n, d, monkeypatch):
+    X = _data(n, d); new = _data(200, d, seed=0)[:60] + 0.05
+    with monkeypatch.context() as c:
+        if fitted_by == 'triton':
+            _other_engine(c)
+        m = AnchorMap(device='cuda').fit(X)
+    assert m.info_['engine'] == fitted_by
+    a, va = m.transform(new, return_novelty=True); assert 'cuda' in m._cache and np.array_equal(m.transform(X), m.embedding_)
+    m = pickle.loads(pickle.dumps(m)); m._cache = {}; _other_engine(monkeypatch)
+    b, vb = m.transform(new, return_novelty=True); assert 'cuda' not in m._cache and np.array_equal(m.transform(X), m.embedding_)
+    assert _apart(a, b, m) < 0.01 and np.allclose(va, vb, rtol=1e-3)
+    m.device_ = 'cpu'; m._cache = {}
+    c, vc = m.transform(new, return_novelty=True)
+    assert _apart(a, c, m) < 0.02 and np.allclose(va, vc, rtol=1e-3)
+
+
+@BOTH
+@pytest.mark.parametrize('setting', [dict(preset='local'), dict(polish=False), dict(n_neighbors=20, perplexity=7), dict(n_neighbors=7, perplexity=2.0, local_neighbors=5),
+                                     dict(late_exaggeration=2.0), dict(n_neighbors=260, perplexity=80), dict(n_components=3)], ids=str)
+def test_models_with_other_settings(setting, monkeypatch):
+    X = _data(1500, 20); new = X[:60] + 0.05
+    m = AnchorMap(device='cuda', **setting).fit(X); a = m.transform(new)
+    assert ('cuda' in m._cache) == (setting.get('n_components', 2) == 2 and setting.get('n_neighbors', 0) <= 240)
+    m._cache = {}; _other_engine(monkeypatch)
+    assert _apart(a, m.transform(new), m) < 0.01
+
+
+@LIB
+def test_models_of_0_4_0_place_rows():
+    """Their fitted state has no rank step, no centring and no rescaling."""
+    X = _data(800, 20); m = AnchorMap().fit(X); new = X[:40] + 0.05
+    for k in ('rank', 'early', 'centre', 'scale_in'):
+        m._ref.pop(k)
+    m = pickle.loads(pickle.dumps(m)); Y = m.transform(new)
+    assert np.isfinite(Y).all() and np.array_equal(m.transform(X), m.embedding_)
+
+
+# ---- processes and threads
+
+@LIB
+def test_two_fits_at_once():
+    out = {}
+
+    def work(i):
+        out[i] = AnchorMap(random_state=i).fit_transform(_data(3000, 20))
+    t = [threading.Thread(target=work, args=(i,)) for i in range(3)]
+    [a.start() for a in t]; [a.join() for a in t]
+    assert len(out) == 3 and all(np.isfinite(Y).all() and Y.std() > 1 for Y in out.values())
+
+
+def _python(code):
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in [os.path.dirname(os.path.dirname(_cuda.HERE)), os.environ.get('PYTHONPATH', '')] if p))
+    return subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env, timeout=300)
+
+
+@LIB
+def test_runs_without_pytorch():
+    r = _python("import sys\nfor k in ('torch', 'triton'): sys.modules[k] = None\n"
+                "import numpy as np\nfrom anchormap import AnchorMap\nX = np.random.default_rng(0).normal(size=(500, 9))\n"
+                "m = AnchorMap().fit(X); Y = m.transform(X[:5]); print(m.info_['engine'], m.device_, AnchorMap(n_components=3).fit(X).device_)")
+    assert r.stdout.split() == ['cuda', 'cuda', 'cpu'], r.stderr
+
+
+@LIB
+def test_does_not_import_pytorch():
+    r = _python("import sys, numpy as np\nfrom anchormap import AnchorMap\nX = np.random.default_rng(0).normal(size=(500, 9))\n"
+                "m = AnchorMap().fit(X); m.transform(X[:5]); print(m.info_['engine'], 'torch' in sys.modules)")
+    assert r.stdout.split() == ['cuda', 'False'], r.stderr
+
+
+@LIB
+def test_a_forked_process_does_not_use_it():
+    r = _python("import os, numpy as np\nfrom anchormap import AnchorMap, _cuda\nX = np.random.default_rng(0).normal(size=(200, 9))\nAnchorMap().fit(X)\n"
+                "pid = os.fork()\nif pid == 0:\n    os._exit(0 if 'forked' in str(_cuda.problem()) else 1)\nprint(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))")
+    assert r.stdout.split() == ['0'], r.stderr
+
+
+def test_rank_tables():
+    """The library holds at most 40 disc sizes and 192 candidates per point."""
+    for n in (64, 300, 100_000):
+        a, b = _rank_sizes.levels(min(120, n - 1), n)
+        assert len(a.discs) <= 40 and _rank_sizes.candidates(a, b, n) <= 192
