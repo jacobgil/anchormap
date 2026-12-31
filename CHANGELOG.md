@@ -20,8 +20,9 @@
   (`'cuda'`, `'triton'` or `'cpu'`). These go to the PyTorch / Triton engine as before, without any setting: 3-D maps, the presets
   `'global'` and `'local'`, any setting away from its default, more than 1,000,000 rows or 16,384 columns, `transform` with more than 240
   neighbours per row, a process in which PyTorch works on another GPU than the first or that was forked after a GPU fit, and
-  machines where the library cannot start. `ANCHORMAP_CUDA_LIBRARY=0` switches it off. The library has code for NVIDIA architectures
-  sm75, 80, 86, 89, 90 and 120; only sm120 has been run. It contains parts of NVIDIA's CUB (licence included in the package).
+  machines where the library cannot start. `ANCHORMAP_CUDA_LIBRARY=0` switches it off. It has machine code for these NVIDIA generations:
+  Turing (sm75), Ampere (sm80, sm86), Ada (sm89), Hopper (sm90) and Blackwell (sm120, the GeForce RTX 50 series); only sm120 has been run
+  on real hardware. Any other GPU goes to the PyTorch / Triton engine, or to the CPU where PyTorch is not installed. It contains parts of NVIDIA's CUB (licence included in the package).
   `tools/build_cuda.sh` makes the GPU code. Maps of the two GPU engines differ for the same seed, and neither repeats a map bit by bit.
 - The PyTorch / Triton engine's main loop, neighbour search and setup have new kernels and take less time. The CPU engine does more work
   than before; its kernels are faster in turn, so that a fit takes about as long as it did.

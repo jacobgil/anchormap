@@ -184,7 +184,9 @@ class AnchorMap:
         if self.device == 'cuda':
             problem = _gpu_problem()
             if problem == 'absent':
-                raise RuntimeError("device='cuda' needs PyTorch with CUDA and Triton")
+                own = _cuda.problem()
+                raise RuntimeError("device='cuda' needs PyTorch with CUDA and Triton"
+                                   + (f" (the package's own CUDA library cannot be used: {own})" if own else ' for these settings'))
             if problem:
                 raise RuntimeError(f"device='cuda': the GPU engine could not start ({problem}). Installing a C compiler "
                                    '(for example gcc) usually fixes this.')

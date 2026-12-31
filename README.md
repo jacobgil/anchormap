@@ -152,7 +152,8 @@ Two limits:
 
 Wheels for Linux (x86-64, ARM64), macOS (Apple silicon, Intel) and Windows (x86-64), Python 3.9 to 3.13. The CPU
 engine works everywhere. On Linux x86-64 the package brings its own CUDA library for 2-D fits at default settings
-(NVIDIA driver, first GPU, up to a million rows). All other GPU fits, and the GPU on other systems, need PyTorch with CUDA and
+(NVIDIA driver, first GPU, up to a million rows; GPUs of the Turing, Ampere, Ada, Hopper and RTX 50 generations, of which
+only the last has been run). All other GPU fits, and the GPU on other systems, need PyTorch with CUDA and
 Triton (tested on Linux).
 
 ## Synthesises ideas from earlier work

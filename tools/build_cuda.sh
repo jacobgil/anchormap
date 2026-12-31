@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Builds cuda/kernels.fatbin, the GPU code of the CUDA library (anchormap/_cuda), from cuda/src: machine code for the NVIDIA generations sm_75 to
-# sm_120, and PTX of the compute_80 level that the driver compiles for later ones. Needs nvcc of CUDA 12.8 (NVCC=path of nvcc). Run it after any
+# Builds cuda/kernels.fatbin, the GPU code of the CUDA library (anchormap/_cuda), from cuda/src: machine code for the NVIDIA generations sm_75, 80, 86,
+# 89, 90 and 120. There is no PTX on purpose: a GPU without machine code here is left to the PyTorch / Triton engine. Needs nvcc of CUDA 12.8 (NVCC=path of nvcc). Run it after any
 # change to a .cu or .cuh file. The host side (cuda/src/*.cpp) is compiled by setup.py and needs no CUDA toolkit.
 set -euo pipefail
 cd "$(dirname "$0")/../cuda/src"
-G="-gencode arch=compute_80,code=compute_80"
+G=""
 for a in ${ARCHS:-75 80 86 89 90 120}; do G="$G -gencode arch=compute_$a,code=sm_$a"; done
 "${NVCC:-nvcc}" -U_GNU_SOURCE -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -std=c++17 -O3 -fatbin -Xfatbin -compress-all -prec-div=false -prec-sqrt=false \
   -ftz=true -diag-suppress 177 $G kernels.cu -o ../kernels.fatbin

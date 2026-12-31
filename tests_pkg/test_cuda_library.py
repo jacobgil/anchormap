@@ -5,6 +5,7 @@ import hashlib
 import os
 import pickle
 import platform
+import struct
 import subprocess
 import sys
 import threading
@@ -137,6 +138,62 @@ def test_no_library_no_harm(monkeypatch):
         warnings.simplefilter('error', RuntimeWarning)
         m = AnchorMap().fit(_data())
     assert 'none here' in _cuda.problem() and m.info_['engine'] in ('triton', 'cpu') and np.isfinite(m.embedding_).all()
+
+
+NO_CODE = 'this build has no GPU code for'
+
+
+def _another_gpu(path):
+    """The library as a GPU of a generation it was not built for sees it: every piece of machine code is labelled for another one."""
+    code = bytearray(open(_cuda._library(), 'rb').read()); found = 0
+    at = code.find(b'\x50\xed\x55\xba')                                     # the container of the GPU code
+    while at >= 0:
+        head, = struct.unpack_from('<H', code, at + 6); size, = struct.unpack_from('<Q', code, at + 8); p, end = at + head, at + head + size
+        while p < end:
+            kind, _, skip, length = struct.unpack_from('<HHIQ', code, p)
+            assert kind == 2                                              # machine code; 1 would be PTX, which this package does not carry
+            assert struct.unpack_from('<I', code, p + 28)[0] in (75, 80, 86, 89, 90, 120)
+            struct.pack_into('<I', code, p + 28, 52); found += 1; p += skip + length
+        at = code.find(b'\x50\xed\x55\xba', end)
+    assert found == 6
+    open(path, 'wb').write(code)
+
+
+@pytest.mark.skipif(not (sys.platform == 'linux' and platform.machine() == 'x86_64'), reason='Linux on x86-64 only')
+def test_the_library_holds_machine_code_of_six_generations_and_no_ptx(tmp_path):
+    _another_gpu(str(tmp_path / 'library.so'))
+
+
+@LIB
+def test_a_gpu_without_code_in_the_library(tmp_path):
+    """In a new process, with the driver's own answer: the PyTorch engine where there is one, else the CPU, or a message for device='cuda'."""
+    path = str(tmp_path / 'library.so'); _another_gpu(path)
+    code = ("import sys, warnings\nif {alone}:\n    for k in ('torch', 'triton'): sys.modules[k] = None\nimport numpy as np\nfrom anchormap import AnchorMap, _cuda\n"
+            "_cuda._library = lambda: {path!r}\nwarnings.simplefilter('error', RuntimeWarning)\nX = np.random.default_rng(0).normal(size=(500, 9))\n"
+            "m = AnchorMap().fit(X); assert np.isfinite(m.embedding_).all() and np.isfinite(m.transform(X[:5] + 0.1)).all()\nprint(m.info_['engine'], '|', _cuda.problem())\n"
+            "try:\n    print(AnchorMap(device='cuda').fit(X).info_['engine'])\nexcept RuntimeError as exc:\n    print(exc)")
+    r = _python(code.format(alone=True, path=path)); engine, message = r.stdout.splitlines()
+    assert engine.startswith('cpu |') and NO_CODE in engine and 'needs PyTorch' in message and NO_CODE in message, r.stderr
+    if _cuda_available():
+        r = _python(code.format(alone=False, path=path)); engine, other = r.stdout.splitlines()
+        assert engine.startswith('triton |') and NO_CODE in engine and other == 'triton', r.stderr
+
+
+@pytest.mark.parametrize('pytorch', [True, False])
+def test_a_gpu_without_code_needs_no_gpu_to_test(pytorch, monkeypatch):
+    """The same routing with the library's answer given by hand, so that it is tested everywhere."""
+    from anchormap import _api
+    monkeypatch.setattr(_cuda, 'problem', lambda: f'RuntimeError: {NO_CODE} this GPU'); monkeypatch.setattr(_api, '_gpu_problem', lambda: None if pytorch else 'absent')
+    assert not AnchorMap()._library(_data())
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RuntimeWarning)
+        assert AnchorMap()._device() == ('cuda' if pytorch else 'cpu')
+    if pytorch:
+        assert AnchorMap(device='cuda')._device() == 'cuda'
+    else:
+        assert AnchorMap().fit(_data()).info_['engine'] == 'cpu'
+        with pytest.raises(RuntimeError, match=f'needs PyTorch.*{NO_CODE}'):
+            AnchorMap(device='cuda').fit(_data())
 
 
 # ---- on the GPU
