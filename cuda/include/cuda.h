@@ -46,6 +46,7 @@ CUresult cuLaunchKernel(CUfunction, unsigned int, unsigned int, unsigned int, un
 CUresult cuStreamCreate(CUstream*, unsigned int);
 CUresult cuStreamSynchronize(CUstream);
 CUresult cuEventCreate(CUevent*, unsigned int);
+CUresult cuEventDestroy(CUevent);
 CUresult cuEventRecord(CUevent, CUstream);
 CUresult cuEventSynchronize(CUevent);
 CUresult cuEventElapsedTime(float*, CUevent, CUevent);

@@ -160,10 +160,10 @@ K randint(i64* out, int m, int n, u32 seed, u32 stream, u32 draw) {        // un
 
 // _gpu_lmc._lmc_pairs_kernel: 32 sampled points x L (at most 64) landmarks per block; the columns pass through shared memory 16 at a time. Sums in float32 over the block, then float64, as in the reference
 template <bool GEO, bool RANK> DEV void pairs_(const float2* y, const float* x, const i64* pts, const i64* lm, const i64* assign, const float* G, float* Ao, float* Bo, double* sums, int m, int D, int kc, float gw,
-                                               const float* lut, float lo, float inv, int L) {
+                                               const float* lut, float lo, float inv, int L, const float* mu) {       // the data are x - mu
     __shared__ float XL[64][16], XR[32][16], sh[32]; const int T = 256, KB = 16, NL = 16385; int t = threadIdx.x, l = t & 63, g = (t >> 6) * 8, b0 = blockIdx.x * 32; float sA = 0, sB = 0, sAA = 0, sBB = 0, sAB = 0, acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (int k0 = 0; k0 < D; k0 += KB) {
-        for (int e = t; e < (64 + 32) * KB; e += T) { int r = e / KB, k = e % KB; float v = 0; if (k0 + k < D) { if (r < 64) { if (r < L) v = x[lm[r] * D + k0 + k]; } else if (b0 + r - 64 < m) v = x[pts[b0 + r - 64] * D + k0 + k]; } if (r < 64) XL[r][k] = v; else XR[r - 64][k] = v; }
+        for (int e = t; e < (64 + 32) * KB; e += T) { int r = e / KB, k = e % KB; float v = 0; if (k0 + k < D) { if (r < 64) { if (r < L) v = x[lm[r] * D + k0 + k] - mu[k0 + k]; } else if (b0 + r - 64 < m) v = x[pts[b0 + r - 64] * D + k0 + k] - mu[k0 + k]; } if (r < 64) XL[r][k] = v; else XR[r - 64][k] = v; }
         __syncthreads();
         for (int r = 0; r < 8; r++) { float a = acc[r]; for (int k = 0; k < KB; k++) { float d = XR[g + r][k] - XL[l][k]; a += d * d; } acc[r] = a; }
         __syncthreads();
@@ -177,8 +177,8 @@ template <bool GEO, bool RANK> DEV void pairs_(const float2* y, const float* x, 
     float v; v = bsumf(sA, sh); if (!t) atomicAdd(sums, (double)v); __syncthreads(); v = bsumf(sB, sh); if (!t) atomicAdd(sums + 1, (double)v); __syncthreads(); v = bsumf(sAA, sh); if (!t) atomicAdd(sums + 2, (double)v);
     __syncthreads(); v = bsumf(sBB, sh); if (!t) atomicAdd(sums + 3, (double)v); __syncthreads(); v = bsumf(sAB, sh); if (!t) atomicAdd(sums + 4, (double)v);
 }
-#define PK(nm, G_, R_) K nm(const float2* y, const float* x, const i64* pts, const i64* lm, const i64* as, const float* G, float* A, float* B, double* s, int m, int D, int kc, float gw, const float* lut, float lo, float inv, int L) \
-  { pairs_<G_, R_>(y, x, pts, lm, as, G, A, B, s, m, D, kc, gw, lut, lo, inv, L); }
+#define PK(nm, G_, R_) K nm(const float2* y, const float* x, const i64* pts, const i64* lm, const i64* as, const float* G, float* A, float* B, double* s, int m, int D, int kc, float gw, const float* lut, float lo, float inv, int L, const float* mu) \
+  { pairs_<G_, R_>(y, x, pts, lm, as, G, A, B, s, m, D, kc, gw, lut, lo, inv, L, mu); }
 PK(pairs00, false, false) PK(pairs01, false, true) PK(pairs10, true, false) PK(pairs11, true, true)
 
 // _sp3loop._greuse: 32 points per block, a warp takes 8 of them, a lane L / 32 landmarks
@@ -251,9 +251,9 @@ template <bool EX, bool LMC> DEV void post_(float2* y, float* y4, float2* yp, co
 #define OK(nm, E_, L_) K nm(float2* y, float* y4, float2* yp, const double* ys, const float* T, i64* it, float* row, float2* gl, float2* gc, double* s, float* Zp, int n, float nf, int kc) { post_<E_, L_>(y, y4, yp, ys, T, it, row, gl, gc, s, Zp, n, nf, kc); }
 OK(post00, 0, 0) OK(post01, 0, 1) OK(post10, 1, 0) OK(post11, 1, 1)
 // _gpu_kernels._intact_kernel followed by h = clip((c - lo) / (hi - lo), 0, 1) -> y4[:, 3]; the edge weights are read from the packed words
-K intact(const i64* rowptr, const float* p, const int* col, const float2* y, float* y4, float inv_r2, float lo, float hi) {
+K intact(const i64* rowptr, const float* p, const u32* ep, u32 mc, const float2* y, float* y4, float inv_r2, float lo, float hi) {       // the neighbour is in the low bits of the packed edge (mask mc)
     int i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), ln = threadIdx.x & 31; i64 e = rowptr[i + 1]; float2 yi = y[i]; float a = 0, b = 0;
-    for (i64 s = rowptr[i] + ln; s < e; s += 32) { float2 yj = y[col[s]]; float pj = p[s], d0 = yi.x - yj.x, d1 = yi.y - yj.y; a += fdiv(pj, 1.0f + (d0 * d0 + d1 * d1) * inv_r2); b += pj; }
+    for (i64 s = rowptr[i] + ln; s < e; s += 32) { float2 yj = y[ep[s] & mc]; float pj = p[s], d0 = yi.x - yj.x, d1 = yi.y - yj.y; a += fdiv(pj, 1.0f + (d0 * d0 + d1 * d1) * inv_r2); b += pj; }
     for (int o = 16; o; o >>= 1) { a += __shfl_xor_sync(~0u, a, o); b += __shfl_xor_sync(~0u, b, o); }
     if (!ln) y4[4 * i + 3] = fminf(fmaxf((a / fmaxf(b, 1e-30f) - lo) / (hi - lo), 0.0f), 1.0f);
 }
@@ -273,7 +273,8 @@ K summax(const float* p, double* out, i64 n) {      // out [warps, 2]: sum, max
 K sumxy(const float2* y, double* out, int n) { double a = 0, b = 0; STRIDED(i, n) { a += y[i].x; b += y[i].y; } wsum(a, out + 2 * WARP_ID); wsum(b, out + 2 * WARP_ID + 1); }
 K rad2(const float2* y, float* out, float mx, float my, int n) { STRIDED(i, n) { float a = y[i].x - mx, b = y[i].y - my; out[i] = a * a + b * b; } }
 // _sp3k.pack_edges, in float64 as there; P = ew / sum
-K pack(const float* ew, const int* col, float* P, u32* ep, i64 ne, float norm, float sc, int CB) {
+K pack(const float* ew, const int* col, float* P, u32* ep, i64 ne, float norm, float sc, int CB) {      // P may be ew and ep col: every edge on its own
+
     const i64 Q = 1ll << (32 - CB); STRIDED(i, ne) { float p = ew[i] / norm; P[i] = p; i64 q = (i64)rint(-log2((double)p / (double)sc) * ((double)Q / 24.0)); q = q < 0 ? 0 : q > Q - 1 ? Q - 1 : q; ep[i] = (u32)(q << CB) | (u32)col[i]; }
 }
 K inity4(float* y4, const float* g, int n) { STRIDED(i, n) { y4[4 * i + 2] = g ? g[i] : 1.0f; y4[4 * i + 3] = 1.0f; } }
@@ -289,7 +290,7 @@ K lutapply(const float* A, float* B, i64 nb, const float* lut, int NL, float lo,
     for (int c = 0; c < 5; c++) wsum(s[c], out + 5 * WARP_ID + c);
 }
 // _gpu._teleport: group sums, squared radii, shifts
-K gsum(const i64* a, const float* x, int D, const float2* y, int n, float* cx, float* cy, float* cnt) { STRIDED(i, n) { i64 g = a[i]; atomicAdd(cnt + g, 1.0f); atomicAdd(cy + 2 * g, y[i].x); atomicAdd(cy + 2 * g + 1, y[i].y); for (int d = 0; d < D; d++) atomicAdd(cx + g * D + d, x[i * D + d]); } }
+K gsum(const i64* a, const float* x, const float* mu, int D, const float2* y, int n, float* cx, float* cy, float* cnt) { STRIDED(i, n) { i64 g = a[i]; atomicAdd(cnt + g, 1.0f); atomicAdd(cy + 2 * g, y[i].x); atomicAdd(cy + 2 * g + 1, y[i].y); for (int d = 0; d < D; d++) atomicAdd(cx + g * D + d, x[i * D + d] - mu[d]); } }
 K grad2(const i64* a, const float2* y, int n, const float2* cy, float* r) { STRIDED(i, n) { i64 g = a[i]; float u = y[i].x - cy[g].x, v = y[i].y - cy[g].y; atomicAdd(r + g, u * u + v * v); } }
 K gshift(const i64* a, float2* y, float2* upd, int n, const float* sh) { STRIDED(i, n) { const float* s = sh + 3 * a[i]; y[i].x += s[0]; y[i].y += s[1]; upd[i].x *= s[2]; upd[i].y *= s[2]; } }
 
@@ -382,17 +383,18 @@ DEV void bsort(float* d, int* id, int P) {       // bitonic; ties by index
         __syncthreads(); }
 }
 DEV float xdist(const float* a, const float* b, int DP) { float s = 0; for (int d = 0; d < DP; d += 4) { float4 u = *(const float4*)(a + d), v = *(const float4*)(b + d); float e = u.x - v.x, f = u.y - v.y, g = u.z - v.z, h = u.w - v.w; s += e * e + f * f + g * g + h * h; } return s; }
-K krank(const float* xp, const int* L, const int* cnt, int* idx, float* dist, int DP, int row0, int m, int CAP, int k, const u32* ord) {
+K krank(const float* xp, const int* L, const int* cnt, int* idx, float* dist, int DP, int row0, int m, int CAP, int k, const u32* ord, int kd, int ki) {      // kept: the first kd distances, the first ki indices
+
     const int MX = 2048; __shared__ float d[MX]; __shared__ int id[MX]; int i = blockIdx.x; if (i >= m) return; int c = cnt[i]; if (c > CAP || c < k) return;
     int P = 1; while (P < c) P <<= 1; const i64 me = ord ? ord[row0 + i] : row0 + i; const float* q = xp + me * DP;
     for (int t = threadIdx.x; t < P; t += blockDim.x) { if (t < c) { int j = L[(i64)i * CAP + t]; id[t] = j; d[t] = xdist(q, xp + (i64)j * DP, DP); } else { id[t] = 0x7FFFFFFF; d[t] = INFINITY; } }
-    __syncthreads(); bsort(d, id, P); for (int t = threadIdx.x; t < k; t += blockDim.x) { idx[me * k + t] = id[t]; dist[me * k + t] = sqrtf(d[t]); }
+    __syncthreads(); bsort(d, id, P); for (int t = threadIdx.x; t < k; t += blockDim.x) { if (t < ki) idx[me * ki + t] = id[t]; if (t < kd) dist[me * kd + t] = sqrtf(d[t]); }
 }
-K kbrute(const float* xp, const int* rows, int nr, int* idx, float* dist, int n, int DP, int k) {     // rows whose list overflowed (many points at one distance): exact float32 distances to all points
+K kbrute(const float* xp, const int* rows, int nr, int* idx, float* dist, int n, int DP, int k, int kd, int ki) {     // rows whose list overflowed (many points at one distance): exact float32 distances to all points
     const int MX = 2048; __shared__ float d[MX]; __shared__ int id[MX]; if (blockIdx.x >= nr) return; int i = rows[blockIdx.x]; const float* q = xp + (i64)i * DP; int have = 0;
     for (int j0 = 0; j0 < n; j0 += MX - k) { for (int t = threadIdx.x; t < MX; t += blockDim.x) if (t >= have) { int j = j0 + t - k; if (have == 0 && t < k) j = -1; bool ok = j >= 0 && j < n && j != i; id[t] = ok ? j : 0x7FFFFFFF; d[t] = ok ? xdist(q, xp + (i64)j * DP, DP) : INFINITY; }
         have = k; __syncthreads(); bsort(d, id, MX); }
-    for (int t = threadIdx.x; t < k; t += blockDim.x) { idx[(i64)i * k + t] = id[t]; dist[(i64)i * k + t] = sqrtf(d[t]); }
+    for (int t = threadIdx.x; t < k; t += blockDim.x) { if (t < ki) idx[(i64)i * ki + t] = id[t]; if (t < kd) dist[(i64)i * kd + t] = sqrtf(d[t]); }
 }
 #include "prims.cuh"
 #include "setup.cuh"
@@ -400,3 +402,5 @@ K kbrute(const float* xp, const int* rows, int nr, int* idx, float* dist, int n,
 #include "polish.cuh"
 #include "eig.cuh"
 #include "tf.cuh"
+#include "loop3.cuh"
+#include "tf3.cuh"

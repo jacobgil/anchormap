@@ -12,9 +12,9 @@ _S = {}
 def L():
     l = am.lib()
     if not _S:
-        for k, a in dict(am_sort=[U, U, it, it, it], am_hash=[U, it, it, U, P], am_knnd=[U, I64, it, it, U, U, P], am_items=[C.c_char_p, I64, P], am_rows=[C.c_char_p, I64, P], am_means=[U, I64, it, P], am_idim=[U, it, it, it, P], am_morton=[U, it, U],
-                         am_emeans=[U, it, it, it, C.c_uint, C.c_uint, U, U, U], am_geodesic=[U, it, it, U, P], am_graph=[U, U, U, it, it, P, P, P, P], am_gemm=[U, U, U, I64, it, U, I64, it, it, U, I64], am_covar=[U, U, it, it, P], am_smacof=[U, P, it, P, it, Db], am_fit2=[U, P, P, it, P],
-                         am_mds=[U, it, U, U, U, P], am_offsets=[U, it, it, U, P, U, it, it, U, U], am_pool=[U, P, U, it, it, it, it, it, P, P, it, U, U, U, P, P, P, P], am_wpolish=[U, U, U, U, P], am_kd=[U, it, it, Db, U], am_rank=[U, U, P, U], am_glranks=[U, it, it, P, it, U], am_blocks=[C.c_char_p, I64, P], am_pull=[P], am_sync=[], am_eigtop=[U, it, it, P, P], am_covard=[U, U, it, it, U], am_absmax=[U, I64, P], am_zero=[U, I64], am_copy=[U, U, I64]).items(): getattr(l, k).argtypes = a
+        for k, a in dict(am_sort=[U, U, it, it, it], am_hash=[U, it, it, U, P], am_knnd=[U, I64, it, it, U, U, P, it, it], am_items=[C.c_char_p, I64, P], am_rows=[C.c_char_p, I64, P], am_means=[U, I64, it, P], am_idim=[U, it, it, it, P], am_morton=[U, it, U],
+                         am_emeans=[U, it, it, it, C.c_uint, C.c_uint, U, U, U], am_geodesic=[U, it, it, U, P], am_graph=[U, U, U, it, it, it, it, it, P, P, P, P], am_gemm=[U, U, U, I64, it, U, I64, it, it, U, I64], am_covar=[U, U, it, it, P], am_smacof=[U, P, it, P, it, Db], am_fit2=[U, P, P, it, P],
+                         am_mds=[U, it, U, U, U, P], am_offsets=[U, it, it, U, P, U, it, it, U, U], am_pool=[U, P, U, it, it, it, it, it, P, P, it, U, U, U, P, P, P, P], am_wpolish=[U, U, U, U, P, U], am_kd=[U, it, it, Db, U], am_rank=[U, U, P, U], am_glranks=[U, U, it, it, P, it, U], am_blocks=[C.c_char_p, I64, P], am_pull=[P], am_sync=[], am_eigtop=[U, it, it, P, P], am_covard=[U, U, it, it, U], am_absmax=[U, I64, P], am_zero=[U, I64], am_copy=[U, U, I64]).items(): getattr(l, k).argtypes = a
         _S['ok'] = 1
     return l
 ck = am.ck
@@ -43,17 +43,23 @@ def settings(n, seed=0):
     return p
 
 # ---------------------------------------------------------------- stages
-def knn(x, k, info=None):
-    n, D = x.shape; i, d = G((n, k), np.int32), G((n, k)); ck(L().am_knnd(x.p, n, D, k, i.p, d.p, info.ctypes.data if info is not None else None)); return i, d
-def affinities(d, k_nb, ms, perp, mix):
-    n = d.shape[0]; w = G((n, k_nb)); rows('affin', n, d, w, n, k_nb, ms, float(perp), float(mix)); return w
+def knn(x, k, info=None, kd=None, ki=None):
+    """Kept: the distances of the first kd neighbours, the indices of the first ki."""
+    n, D = x.shape; kd, ki = min(kd or k, k), min(ki or k, k); i, d = G((n, ki), np.int32), G((n, kd)); ck(L().am_knnd(x.p, n, D, k, i.p, d.p, info.ctypes.data if info is not None else None, kd, ki)); return i, d
+def affinities(d, k_nb, ms, perp, mix, inplace=False):
+    n = d.shape[0]; w = d if inplace else G((n, k_nb)); rows('affin', n, d, w, n, k_nb, ms, float(perp), float(mix)); return w
 def cut(a, m):
     if m == a.shape[1]: return a
     b = G((a.shape[0], m), a.dt); items('cut4', a.shape[0] * m, a, b, a.shape[0], a.shape[1], m); return b
+def pack(a, m):
+    """The first m columns of an index list in as many bits as the number of rows needs; lossless."""
+    n, k = a.shape; b = max(1, int(n - 1).bit_length()); W = (m * b + 31) // 32; p = G((n, W), np.uint32); items('nbpack', n * W, a, p, n, k, m, b, W); p.m = m, b; return p
+def unpack(p): n, W = p.shape; m, b = p.m; a = G((n, m), np.int32); items('nbunpack', n * m, p, a, n, m, b, W); return a
 def idim(d, ms): v = np.zeros(1); ck(L().am_idim(d.p, d.shape[0], d.shape[1], ms, v.ctypes.data)); return float(v[0])
 def morton(y): o = G(y.shape[0], np.uint32); ck(L().am_morton(y.p, y.shape[0], o.p)); return o
-def graph(idx, w, order):
-    n, k = idx.shape; r, c, e = U(), U(), U(); ne = I64(); ck(L().am_graph(idx.p, w.p, order.p, n, k, C.byref(r), C.byref(c), C.byref(e), C.byref(ne))); return G(n + 9, np.int64, r.value), G(ne.value, np.int32, c.value), G(ne.value, np.float32, e.value)
+def graph(idx, w, order, k=None, own=False):
+    """The first k columns of both lists (default: those of w). Uses w up, and idx with own."""
+    n, kw = w.shape; k = k or kw; r, c, e = U(), U(), U(); ne = I64(); wp, w.p = w.p, 0; ip = idx.p; idx.p = 0 if own else ip; ck(L().am_graph(ip, wp, order.p, n, k, idx.shape[1], kw, int(own), C.byref(r), C.byref(c), C.byref(e), C.byref(ne))); return G(n + 9, np.int64, r.value), G(ne.value, np.int32, c.value), G(ne.value, np.float32, e.value)
 def emeans(x, k, seed, stream): n, D = x.shape; c, a, m = G((k, D)), G(n, np.int64), G(k); ck(L().am_emeans(x.p, n, D, k, seed & 0xFFFFFFFF, stream, c.p, a.p, m.p)); return c, a, m
 def cdist(c): k, D = c.shape; d = G((k, k), np.float64); rows('cdist2', k, c, k, D, d); f = G((k, k)); items('d2f', k * k, d, f, I64(k * k)); return d, f
 def _eig2(B): w, V = np.linalg.eigh(B); return V[:, ::-1][:, :2] * np.sqrt(np.maximum(w[::-1][:2], 0))
@@ -86,36 +92,37 @@ def clusterings(c, cnt, assign, p, seed):
     else: init = g.choice(k, (J, K), p=cnt.astype(np.float64) / cnt.sum(dtype=np.float64))
     init = np.ascontiguousarray(init, np.int32); lab, perm, T = G((J, n), np.int32), G((J, n), np.int32), G((J, K, K)); st, pc = np.empty((J, K), np.int32), np.empty((J, K), np.int32); npv, nbv = np.empty(J, np.float32), np.empty(J, np.float32); cnt = np.ascontiguousarray(cnt, np.float32)
     ck(L().am_pool(c.p, cnt.ctypes.data, assign.p, n, k, D, J, K, kls.ctypes.data, init.ctypes.data, p['pool_iters'], lab.p, perm.p, T.p, st.ctypes.data, pc.ctypes.data, npv.ctypes.data, nbv.ctypes.data)); return dict(kls=kls, lab=lab, perm=perm, starts=st, cnt=pc, bcm=T, npv=npv, nbv=nbv)
-def loop(x, rowptr, col, ew, y0, groups, kc, cnt, Gg, ga, gk, geo_w, pool, late, spare, p, seed, info=None):
+def loop(x, rowptr, col, ew, y0, groups, kc, cnt, Gg, ga, gk, geo_w, pool, late, spare, p, seed, info=None, mu=None):
     """The main loop on buffers of the GPU. groups [ng, n] int64, cnt [ng, kc]."""
     n, D = x.shape; ng = groups.shape[0]; J = len(pool['kls']); T, F = am.schedule(n, p, late, J, ng); lp = p.get('long_pull') or {}; ia = lp.get('intact') or {}; cs = p['cell_sched']; out = G((n, 2)); h = lambda a: a.ctypes.data; g = lambda b: b.p if b is not None else None
     V = am.LoopIn(n=n, D=D, ne=col.shape[0], m=min(n, max(p['lmc_points'], n // 2)), L=p['lmc_landmarks'], total=len(T) - 1, early=p['early_iters'], reuse=p['lmc_reuse'], kc=kc, ngroup=ng, J=J, Kp=pool['cnt'].shape[1], geo_k=gk if geo_w > 0 else 0, exact=int(n <= p['exact_n']), seed=seed & 0xFFFFFFFF,
                   every=int(ia.get('every', 25)), tele_at=int(p['teleport_at'][0]), tele_k=int(p['teleport']), tele_win=int(p['teleport_win']), tele_group=int(p['teleport_group']) % ng, restart=1, max_n=2048, dev=1,
                   geo_w=geo_w, lp_w=float(lp.get('w', 0.)), lp_dof=float(lp.get('dof', 400.)), lp_frac=float(ia.get('frac', .01)), lp_lo=float(ia.get('lo', .5)), lp_hi=float(ia.get('hi', .8)), tele_frac=float(p['teleport_frac']), margin=.15, cell0=cs[0][1], cell1=cs[1][1], cell_at=cs[1][0],
-                  rowptr=g(rowptr), col=g(col), ew=g(ew), y0=g(y0), x=g(x), lp_g=g(spare), G=g(Gg), geo_assign=g(ga), asg=g(groups), cnt=h(cnt), T=h(T), lab=g(pool['lab']), perm=g(pool['perm']), starts=h(pool['starts']), pcnt=h(pool['cnt']), kls=h(pool['kls']), bcm=g(pool['bcm']), npv=h(pool['npv']), nbv=h(pool['nbv']), flags=h(F), out=g(out))
+                  rowptr=g(rowptr), col=g(col), ew=g(ew), y0=g(y0), x=g(x), lp_g=g(spare), G=g(Gg), geo_assign=g(ga), asg=g(groups), cnt=h(cnt), T=h(T), lab=g(pool['lab']), perm=g(pool['perm']), starts=h(pool['starts']), pcnt=h(pool['cnt']), kls=h(pool['kls']), bcm=g(pool['bcm']), npv=h(pool['npv']), nbv=h(pool['nbv']), flags=h(F), out=g(out), mu=g(mu))
     q = np.zeros(8); ck(L().am_loop(C.addressof(V), q.ctypes.data))
     if info is not None: info.update(teleported=int(q[0]))
     return out
 class PolishIn(C.Structure): _fields_ = [(k, I64) for k in 'n D k steps size passes cal'.split()] + [(k, Db) for k in 'tether lr repw far'.split()] + [('angles', P)]
-class RankIn(C.Structure): _fields_ = [(k, I64) for k in 'n k C ns mb r0 r1 nw mbw stride steps rerank every pull_k gl_L gl_every'.split()] + [(k, Db) for k in 'hold entropy push strange rate cap pull_w pull_c pull_edge pull_until gl_w'.split()] + [(k, P) for k in 'sizes wsizes coef wcoef gl_lm'.split()] + [('gl_A', U)]
-def wpolish(x, y, p):
-    """Both stages of the window polish, in place."""
-    n, D = x.shape; m = np.empty(D, np.float32); ck(L().am_means(x.p, n, D, m.ctypes.data)); mu = up(m); s2 = G(n); rows('nrm2', n, x, mu, n, D, s2)
+class RankIn(C.Structure): _fields_ = [(k, I64) for k in 'n k C ns mb r0 r1 nw mbw stride steps rerank every pull_k gl_L gl_every'.split()] + [(k, Db) for k in 'hold entropy push strange rate cap pull_w pull_c pull_edge pull_until gl_w'.split()] + [(k, P) for k in 'sizes wsizes coef wcoef gl_lm'.split()] + [('gl_A', U), ('own', I64)]
+def wpolish(x, y, p, mu=None, at=None):
+    """Both stages of the window polish, in place. at: point i is in row at[i] of x."""
+    n, D = x.shape; mu = mu or means(x); s2 = G(n); rows('nrm2', n, x, mu, n, D, s2)
     for q in (p['polish'], p.get('polish_fine')):
         if not q or not q.get('passes'): continue
-        N = q['passes']; r = ANGLE[q.get('seed', 0)]; a = np.array([math.pi * i / (2 * N) + r[i] * .2 for i in range(N)]); V = PolishIn(n, D, q['k'], q['steps'], q.get('size', 512), N, q['cal_it'], q['tether'], q['lr'], q['rep_w'], q['far'], a.ctypes.data); ck(L().am_wpolish(x.p, mu.p, s2.p, y.p, C.addressof(V)))
+        N = q['passes']; r = ANGLE[q.get('seed', 0)]; a = np.array([math.pi * i / (2 * N) + r[i] * .2 for i in range(N)]); V = PolishIn(n, D, q['k'], q['steps'], q.get('size', 512), N, q['cal_it'], q['tether'], q['lr'], q['rep_w'], q['far'], a.ctypes.data); ck(L().am_wpolish(x.p, mu.p, s2.p, y.p, C.addressof(V), at.p if at is not None else 0))
     return y
-def glranks(x, seed, lm=None):
-    """(fixed points, ranks of the data distances to them) for the global term of the rank step, points in the order of x; None below its smallest size."""
+def glranks(x, seed, lm=None, at=None):
+    """(fixed points, ranks of the data distances to them) for the global term of the rank step, point i in row at[i] of x (default: i); None below its smallest size. The rank step reorders the ranks in place."""
     n, D = x.shape; m = RS.LANDMARKS
     if n < 2 * m: return None
-    lm = np.ascontiguousarray(np.random.default_rng([seed, 92]).choice(n, m, replace=False) if lm is None else lm, np.int32); A = G((m, n)); ck(L().am_glranks(x.p, n, D, lm.ctypes.data, m, A.p)); return lm, A
-def rankstep(y, nb, hold, cand=None, gl=None):
+    lm = np.ascontiguousarray(np.random.default_rng([seed, 92]).choice(n, m, replace=False) if lm is None else lm, np.int32); A = G((m, n)); ck(L().am_glranks(x.p, at.p if at is not None else 0, n, D, lm.ctypes.data, m, A.p)); return lm, A
+def rankstep(y, nb, hold, cand=None, gl=None, own=False):
+    """own: uses nb up."""
     n, k = nb.shape
     if n < 64: return y
     a, b = RS.levels(k, n); Cn = RS.candidates(a, b, n); f = lambda d, t, j: np.array([q[j] for q in d.discs], t); s, co, ws, wc = f(a, np.int32, 0), f(a, np.float32, 3), f(b, np.int32, 0), f(b, np.float32, 3)
     if cand is not None: cand.append(G((n, Cn), np.int32))
-    V = RankIn(n, k, Cn, len(s), a.ranks, a.room[0], a.room[1], len(ws), b.ranks, RS.STRIDE, RS.STEPS, RS.RERANK, RS.WIDE_EVERY, RS.EARLY_K, len(gl[0]) if gl else 0, RS.GLOBAL_EVERY, float(hold), RS.ENTROPY, RS.PUSH, RS.STRANGE, RS.RATE, RS.CAP, RS.EARLY_WEIGHT, RS.EARLY_FAR, RS.EARLY_RANK, RS.EARLY_SHARE, RS.global_weight(n), s.ctypes.data, ws.ctypes.data, co.ctypes.data, wc.ctypes.data, gl[0].ctypes.data if gl else None, gl[1].p if gl else 0); ck(L().am_rank(y.p, nb.p, C.addressof(V), cand[-1].p if cand is not None else 0)); return y
+    V = RankIn(n, k, Cn, len(s), a.ranks, a.room[0], a.room[1], len(ws), b.ranks, RS.STRIDE, RS.STEPS, RS.RERANK, RS.WIDE_EVERY, RS.EARLY_K, len(gl[0]) if gl else 0, RS.GLOBAL_EVERY, float(hold), RS.ENTROPY, RS.PUSH, RS.STRANGE, RS.RATE, RS.CAP, RS.EARLY_WEIGHT, RS.EARLY_FAR, RS.EARLY_RANK, RS.EARLY_SHARE, RS.global_weight(n), s.ctypes.data, ws.ctypes.data, co.ctypes.data, wc.ctypes.data, gl[0].ctypes.data if gl else None, gl[1].p if gl else 0, int(own)); bp = nb.p; nb.p = 0 if own else bp; ck(L().am_rank(y.p, bp, C.addressof(V), cand[-1].p if cand is not None else 0)); return y
 # ---------------------------------------------------------------- input
 RANGE = 1e9; MAX_N = 1_000_000
 def _means64(X, rows=65536):
@@ -199,7 +206,7 @@ def fit(X, seed=0, info=None, log=None, keep=None):
     """X [n, D] -> map [n, 2] float32, both NumPy. keep: a dict that gets what transform.py needs of the fit."""
     t0 = time.perf_counter(); T = [t0]; nf = X.shape[1] if getattr(X, 'ndim', 0) == 2 else 0; info = {} if info is None else info
     def lap(k):
-        if log is not None: ck(L().am_sync()); t = time.perf_counter(); log[k] = log.get(k, 0) + t - T[0]; T[0] = t
+        if log is not None: ck(L().am_sync()); t = time.perf_counter(); log[k] = log.get(k, 0) + t - T[0]; T[0] = t; q = np.zeros(4, np.int64); L().am_stage(P(q.ctypes.data)); log.setdefault('mem', {})[k] = q.tolist()
     xr = None
     if isinstance(X, np.ndarray) and X.dtype == np.float32 and X.ndim == 2 and X.flags.c_contiguous and X.flags.aligned and 16 <= len(X) <= MAX_N and X.shape[1]:       # plain float32: the scan for NaN and range on the GPU
         L(); xr = up(X); b = np.zeros(1, np.uint32); ck(L().am_absmax(xr.p, X.size, b.ctypes.data)); top = float(b.view(np.float32)[0])
@@ -207,16 +214,18 @@ def fit(X, seed=0, info=None, log=None, keep=None):
     if xr is None: X = check(X, keep); L(); xr = up(X)
     lap('check'); X, xr, inv = dedupe(X, xr); lap('input'); n, D = X.shape; p = settings(n, seed)
     x = pca(xr, p['pca_dim'], seed, keep) if D > p['pca_dim'] else None; lap('pca')
-    k_nb = min(p['n_neighbors'], n - 1); k_all = min(max(k_nb, RS.NEIGHBOURS), n - 1); idx, dist = knn(xr if x is None else x, k_all); lap('knn')
+    k_nb = min(p['n_neighbors'], n - 1); k_all = min(max(k_nb, RS.NEIGHBOURS), n - 1); top = int(p.get('aff_top') or 0); top = top if top < k_nb else 0; k_id = max(RS.NEIGHBOURS, top) if top else k_all        # above 400,000 points the graph takes the nearest `top` only
+    idx, dist = knn(xr if x is None else x, k_all, kd=k_nb, ki=k_id); lap('knn')
     if keep is not None:
         m_, V_ = keep.pop('mean', None), keep.pop('V', None); c_ = min(p['local_neighbors'], k_nb); V_ = None if V_ is None else V_.astype(np.float64); keep.setdefault('centre', None); keep.setdefault('scale_in', 1.)
         keep.update(X=(X if x is None else x.np()), scale=cut(dist, c_).np().mean(1), W=None if V_ is None else np.ascontiguousarray(V_, np.float32), b=None if V_ is None else (m_.astype(np.float64) @ V_).astype(np.float32), k=k_nb, close=c_, perplexity=float(p['perplexity']), local_mix=float(p['local_mix']), top=int(p.get('aff_top') or 0), exaggeration=float(p['late_exaggeration']), polish=dict(p['polish']) if p.get('polish') else None, rank=True, n_features=nf)
-    gl = glranks(xr if x is None else x, seed); lap('global ranks')
-    if x is None: mu = means(xr); x = G((n, D)); items('submean', n * D, xr, mu, x, n, D)
-    nb = cut(idx, min(RS.NEIGHBOURS, k_all)); idx = cut(idx, k_nb); dist = cut(dist, k_nb); ms = min(p['local_neighbors'], k_nb); w = affinities(dist, k_nb, ms, p['perplexity'], p['local_mix']); spare = None; top = int(p.get('aff_top') or 0); top = top if top < k_nb else 0        # the nearest 45 above 400,000 points
-    if top: rows('tftop', n, w, n, k_nb, top)
-    if p.get('long_pull'): spare = G(n); items('spare', n, dist, idx, k_nb, float(p['long_pull']['spare']), spare, n)
-    info['intrinsic_dim'] = idim(dist, ms) if log is not None else None; del dist; lap('affinities')
+    red = x is not None
+    if not red: mu = means(xr); x = G((n, D)); items('submean', n * D, xr, mu, x, n, D)
+    ms = min(p['local_neighbors'], k_nb); spare = None
+    if p.get('long_pull'): spare = G(n); items('spare', n, dist, idx, k_nb, idx.shape[1], float(p['long_pull']['spare']), spare, n)
+    info['intrinsic_dim'] = idim(dist, ms) if log is not None else None; w = affinities(dist, k_nb, ms, p['perplexity'], p['local_mix'], inplace=True); del dist       # the weights take the place of the distances
+    if top: rows('tftop', n, w, n, k_nb, top); w = cut(w, top)
+    lap('affinities')
     # start layout
     k = kf = max(2, min(p['n_centers'], n // 4)); kc_ = max(2, min(k, int(round(p['nc_sqrt'] * n ** .5)))); c, asg, m = emeans(x, k, seed, 16); cf, af = c, asg; cnt = m.np(); dd, dc = cdist(c); lap('centres'); Gg = geodesic_(dd, p['geo_k']); ga = asg; lap('paths'); flat = None
     if k > 256: s = np.linspace(0, k - 1, 256, dtype=np.float32).astype(np.int32); s = np.minimum(s, k - 1); si = up(s); g = G((256, 256)); items('submat', 256 * 256, Gg, I64(k), si, 256, g); fg = fit_2d(g, np.maximum(cnt[s], 1))[0]
@@ -232,9 +241,12 @@ def fit(X, seed=0, info=None, log=None, keep=None):
         if kc_ < k: k = kc_; c, asg, m = emeans(x, k, seed, 17); cnt = m.np(); dd, dc = cdist(c); flat = None
         dci = dc
     cy = flat if flat is not None else smacof(dci, mds(dci), cnt, dmean(dci)); cy = np.ascontiguousarray(cy / _hstd(cy) * (p['init_scale'] / 3), np.float32); y0 = G((n, 2)); ck(L().am_offsets(x.p, n, x.shape[1], c.p, cy.ctypes.data, dd.p, k, min(p['init_neighbours'], k), asg.p, y0.p)); lap('start layout')
-    o = morton(y0); x = take(x, o, x.shape[1]); same = ga is asg; asg = take(asg, o, k=8); ga = asg if same else take(ga, o, k=8); af = ga; y0 = take(y0, o, 2)
+    o = morton(y0); at = G(n, np.uint32); items('invert', n, o, at, n)       # point i is in row at[i] of the reordered data
+    if red: x = take(x, o, x.shape[1]); mu = None
+    else: x = None; x = take(xr, o, D); xr = None
+    same = ga is asg; asg = take(asg, o, k=8); ga = asg if same else take(ga, o, k=8); af = ga; y0 = take(y0, o, 2)
     if spare is not None: spare = take(spare, o)
-    rp, col, ew = graph(cut(idx, top) if top else idx, cut(w, top) if top else w, o); del idx, w; lap('graph')
+    m_ = min(RS.NEIGHBOURS, k_all); wrap = n >= 50000; nb = pack(idx, m_) if wrap else cut(idx, m_); own = nb is not idx; rp, col, ew = graph(idx, w, o, top or k_nb, own=own); del w, idx; lap('graph')
     pool = clusterings(c, cnt, asg, p, seed); lap('clusterings'); gr = [asg]
     if p.get('rot_sizes') and not sheet > 0:
         for j, q in enumerate(p['rot_sizes']):
@@ -246,8 +258,10 @@ def fit(X, seed=0, info=None, log=None, keep=None):
     C_ = np.stack(C_); kc = int(np.nonzero(C_.any(0))[0][-1]) + 1; C_ = np.ascontiguousarray(np.maximum(C_[:, :kc], 1), np.float32); A = G((ng, n), np.int64)
     for j, a in enumerate(gr): ck(L().am_copy(A.p + 8 * n * j, a.p, 8 * n))
     del gr, af; lap('groupings')
-    y = loop(x, rp, col, ew, y0, A, kc, C_, Gg, ga, Gg.shape[0], gs, pool, p['late_exaggeration'], spare, p, seed, info); del rp, col, ew, A, pool, x, ga, asg; lap('main loop')
-    z = G((n, 2)); items('put4', 2 * n, y, o, z, 2, n); wpolish(xr, z, p); lap('polish'); rankstep(z, nb, RS.HOLD, gl=gl); lap('rank step'); Y = z.np()
+    y = loop(x, rp, col, ew, y0, A, kc, C_, Gg, ga, Gg.shape[0], gs, pool, p['late_exaggeration'], spare, p, seed, info, mu); del rp, col, ew, A, pool, ga, asg, Gg, y0, spare
+    lap('main loop')
+    z = G((n, 2)); items('put4', 2 * n, y, o, z, 2, n); wpolish(*((xr, z, p) if red else (x, z, p, mu, at))); xr = None; lap('polish')
+    gl = glranks(x, seed, at=at); del x, at, y, o, mu; lap('global ranks'); nb = unpack(nb) if wrap else nb; rankstep(z, nb, RS.HOLD, gl=gl, own=True); del gl; lap('rank step'); Y = z.np()
     if keep is not None: q = np.zeros(1); L().am_pull(q.ctypes.data); keep.update(Y=Y.copy(), early=float(q[0]))
     Y = Y if inv is None else Y[inv]; info['seconds'] = time.perf_counter() - t0; return Y
 def geodesic_(dd, kg):

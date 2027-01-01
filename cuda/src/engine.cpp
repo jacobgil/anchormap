@@ -1,6 +1,7 @@
 // The neighbour search and the main loop on the runtime of rt.h. "The reference" in these files: the PyTorch / Triton engine of the package (_gpu*.py), whose results they reproduce.
 #include "rt.h"
 #include <algorithm>
+#include <memory>
 #include <cmath>
 #include <mutex>
 static std::string g_err; static std::mutex g_mu; static std::map<std::string, Fn> g_tri;      // g_tri: kernels compiled by Triton that replace the library's own (measurement only)
@@ -23,7 +24,8 @@ static Buf<u32> near_order(Buf<float>& xp, const float* nr, int n, int DP) {
     run(F("take4", 128, 0), cdiv((i64)Kc * DP, 128), 1, xp.p, sb.p, C.p, DP, Kc); gemm(C, 0, 0, DP, Kc, C, DP, Kc, DP, G, Kc); G.get(g.data(), g.size()); std::vector<char> u(Kc, 0); int at = 0; for (int q = 0; q < Kc; q++) { rk[at] = q; u[at] = 1; int b = -1; float bv = INFINITY; for (int j = 0; j < Kc; j++) if (!u[j]) { float v = c2[j] - 2 * g[(size_t)at * Kc + j]; if (v < bv || b < 0) { bv = v; b = j; } } if (b < 0) break; at = b; } rb.put(rk.data(), Kc);
     Buf<u32> key(n), val(n); for (int s = 0; s < n; s += AB) { int m = std::min(AB, n - s); gemm(xp.at((i64)s * DP), 0, 0, DP, m, C, DP, Kc, DP, G, Kc); run(F("kkey", 128, 0), cdiv(m, 4), 1, G.p, cb.p, rb.p, key.p, val.p, m, Kc, s); } sort32(key, val, n, 0, 16); return val;
 }
-static void knn(Ptr X, i64 n, int D, int k, int extra, Ptr I, Ptr Q, double* info) {
+static void knn(Ptr X, i64 n, int D, int k, int extra, Ptr I, Ptr Q, double* info, int kd = 0, int ki = 0) {       // Q: the first kd distances, I: the first ki indices (0: all k)
+    if (ki <= 0 || ki > k) ki = k;    if (kd <= 0 || kd > k) kd = k;
     if (k > n - 1 || k > 1000) fail(4, "k = %d is out of range", k);
     int DP = (int)cdiv(D, 16) * 16, kc = (int)std::min<i64>(n - 1, k + extra); Buf<float> mu(D), xp(n * DP), nr(n), hs(n);
     { std::vector<float> m(D); col_means(X, n, D, m.data()); mu.put(m.data(), D); }
@@ -35,10 +37,10 @@ static void knn(Ptr X, i64 n, int D, int k, int extra, Ptr I, Ptr Q, double* inf
     bool tall = fl32 || (b == 8 && KTALL); Fn &fm = F(fl32 ? (b == 2 ? "kmaxf2" : "kmaxf8") : b == 2 ? "kmax2" : tall ? "kmax8t" : "kmax8", 256, 0), &ft = F("kthr", 128, 0), &fl = F(fl32 ? "klistf" : tall ? "klistt" : "klist", 256, 0), &fr = F("krank", 256, 0); i64 gx = cdiv(n, tall ? 64 : 64 * 8);
     std::vector<Buf<int>> cs;
     for (i64 s = 0; s < n; s += m0) { int m = (int)std::min<i64>(m0, n - s), gy = (int)cdiv(m, tall ? 128 : 16), s_ = (int)s; Buf<int> cn(m0);
-        run(fm, gx, gy, xh.p, hs.p, M.p, (int)n, DP, s_, m, NB); run(ft, m, 1, M.p, T.p, cn.p, m, NB, kc); run(fl, gx, gy, xh.p, hs.p, T.p, cn.p, L.p, (int)n, DP, s_, m, CAP, M.p, NB, ord.p); run(fr, m, 1, xp.p, L.p, cn.p, I, Q, DP, s_, m, CAP, k, ord.p); cs.push_back(std::move(cn)); }
+        run(fm, gx, gy, xh.p, hs.p, M.p, (int)n, DP, s_, m, NB); run(ft, m, 1, M.p, T.p, cn.p, m, NB, kc); run(fl, gx, gy, xh.p, hs.p, T.p, cn.p, L.p, (int)n, DP, s_, m, CAP, M.p, NB, ord.p); run(fr, m, 1, xp.p, L.p, cn.p, I, Q, DP, s_, m, CAP, k, ord.p, kd, ki); cs.push_back(std::move(cn)); }
     for (size_t q = 0; q < cs.size(); q++) { int m = (int)std::min<i64>(m0, n - q * m0); cs[q].get(c0.data(), m); for (int i = 0; i < m; i++) { tot += c0[i]; if (c0[i] > CAP || c0[i] < k) over.push_back((int)(q * m0) + i); } }
     if (!over.empty() && ord.p) { std::vector<u32> h(n); ord.get(h.data(), n); for (int& v : over) v = (int)h[v]; }       // rows of the stored order -> points
-    if (!over.empty()) { Buf<int> o(over.size()); o.put(over.data(), over.size()); run(F("kbrute", 256, 0), over.size(), 1, xp.p, o.p, (int)over.size(), I, Q, (int)n, DP, k); }
+    if (!over.empty()) { Buf<int> o(over.size()); o.put(over.data(), over.size()); run(F("kbrute", 256, 0), over.size(), 1, xp.p, o.p, (int)over.size(), I, Q, (int)n, DP, k, kd, ki); }
     if (info) { info[0] = (double)tot / n; info[1] = over.size(); }
 }
 
@@ -46,24 +48,25 @@ static void knn(Ptr X, i64 n, int D, int k, int extra, Ptr I, Ptr Q, double* inf
 struct LoopIn {        // same layout in slice.py
     i64 n, D, ne, m, L, total, early, reuse, kc, ngroup, J, Kp, geo_k, exact, seed, every, tele_at, tele_k, tele_win, tele_group, restart, max_n, dev;
     double geo_w, lp_w, lp_dof, lp_frac, lp_lo, lp_hi, tele_frac, margin, cell0, cell1, cell_at;
-    const i64* rowptr; const int* col; const float* ew; const float* y0; const float* x; const float* lp_g; const float* G; const i64* geo_assign; const i64* asg; const float* cnt; const float* T; const int *lab, *perm, *starts, *pcnt, *kls; const float *bcm, *npv, *nbv; const unsigned char* flags; float* out;
+    const i64* rowptr; const int* col; const float* ew; const float* y0; const float* x; const float* lp_g; const float* G; const i64* geo_assign; const i64* asg; const float* cnt; const float* T; const int *lab, *perm, *starts, *pcnt, *kls; const float *bcm, *npv, *nbv; const unsigned char* flags; float* out; const float* mu;        // mu: the data are x - mu (0: x)
 };
 static const int LADDER[] = {64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048};
 struct Grid { int N; Buf<float> prm, K, g; Buf<float> F_, tw; double h = -1; Fn *rf, *co, *ri, *ck; int C, BT; };
 struct Loop {
-    const LoopIn& P; int n; Buf<i64> rowptr, asg, ga, it, pts, lm; Buf<u32> ep; Buf<int> col, lab, perm, starts, pcnt, kls; Buf<float> PP, y4, y, upd, gains, a, Z, row, T, gl, gc, A, B, cnt, G, x, bcm, npv, nbv, g2, csum, tab, yp, rout, rad; Buf<double> ysum, sums; Buf<float> lut; float lut_lo = 0, lut_inv = 0; bool has_lut = false;
+    const LoopIn& P; int n; Buf<i64> rowptr, asg, ga, it, pts, lm; Buf<u32> ep; Buf<int> lab, perm, starts, pcnt, kls; Buf<float> PP, y4, y, upd, gains, a, Z, row, T, gl, gc, A, B, cnt, G, x, mu, bcm, npv, nbv, g2, csum, tab, yp, rout, rad; Buf<double> ysum, sums; Buf<float> lut; float lut_lo = 0, lut_inv = 0; bool has_lut = false;
     float sc; int CB, np = 0, age; std::map<int, Grid> gr; int N = 0, n_grow = 0; bool planned = false; double plan[3], cell = -1; i64 lp_last = -(1ll << 40); u32 draw = 0; CUevent ev[2]; bool pend = false; int kbuf = 0; double t_wait = 0;
     template <class T> Buf<T> in(const T* p, i64 m) { if (P.dev) { Buf<T> b; b.p = (Ptr)p; b.n = m; b.own = false; return b; } Buf<T> b(m); b.put(p, m); return b; }       // P.dev: the pointer is one of the GPU
     explicit Loop(const LoopIn& p) : P(p), n((int)p.n) {
         if (P.L > 64) fail(4, "more than 64 landmarks");
         i64 ne = P.ne; if (P.dev) rowptr = in(P.rowptr, n + 9); else { std::vector<i64> r(P.rowptr, P.rowptr + n + 1); r.resize(n + 9, ne); rowptr = Buf<i64>(n + 9); rowptr.put(r.data(), n + 9); R.sync(); }
-        Buf<float> ew = in(P.ew, ne); col = in(P.col, ne); PP = Buf<float>(ne); ep = Buf<u32>(ne + 4); run(F("summax", RT, 0), RG, 1, ew.p, R.pinD, (i64)ne); R.sync(); double s = 0, mx = 0; const double* h = (const double*)R.pin; for (int w = 0; w < RW_; w++) { s += h[2 * w]; mx = std::max(mx, h[2 * w + 1]); }
-        float norm = (float)s; sc = (float)mx / norm; CB = 12; while ((1ll << CB) < n) CB++; run(F("pack", 128, 0), std::min<i64>(cdiv(ne, 128), 65535), 1, ew.p, col.p, PP.p, ep.p, ne, norm, sc, CB);
+        PP = in(P.ew, ne); if (P.dev) ep = in((const u32*)P.col, ne); else { ep = Buf<u32>(ne + 4); ep.put((const u32*)P.col, ne); }        // P.dev: col has room for ne + 4 (whole quadruples are read); both lists are overwritten by their packed forms
+         run(F("summax", RT, 0), RG, 1, PP.p, R.pinD, (i64)ne); R.sync(); double s = 0, mx = 0; const double* h = (const double*)R.pin; for (int w = 0; w < RW_; w++) { s += h[2 * w]; mx = std::max(mx, h[2 * w + 1]); }
+        float norm = (float)s; sc = (float)mx / norm; CB = 12; while ((1ll << CB) < n) CB++; run(F("pack", 128, 0), std::min<i64>(cdiv(ne, 128), 65535), 1, PP.p, ep.p, PP.p, ep.p, ne, norm, sc, CB);
         y4 = Buf<float>(4 * (n + 8)); y4.zero(); Buf<float> g; if (P.lp_g) g = in(P.lp_g, n); run(F("inity4", 128, 0), std::min<i64>(cdiv(n, 128), 256), 1, y4.p, P.lp_g ? g.p : (Ptr)0, n);
         std::vector<float> yh; const float* Y0 = P.y0; if (P.dev) { yh.resize(2 * (size_t)n); in(P.y0, 2 * (i64)n).get(yh.data(), yh.size()); Y0 = yh.data(); } double m0 = 0, v0 = 0; for (int i = 0; i < n; i++) m0 += Y0[2 * i]; m0 /= n; for (int i = 0; i < n; i++) { double d = Y0[2 * i] - m0; v0 += d * d; } float sd = (float)std::sqrt(v0 / (n - 1)); std::vector<float> ys(2 * n); for (int i = 0; i < 2 * n; i++) ys[i] = Y0[i] / sd * 1e-2f;
         y = Buf<float>(2 * n); y.put(ys.data(), 2 * n); upd = Buf<float>(2 * n); upd.zero(); gains = Buf<float>(2 * n); one(gains); a = Buf<float>(2 * (n + 8)); Z = Buf<float>(1); row = Buf<float>(16); it = Buf<i64>(1); ysum = Buf<double>(4); sums = Buf<double>(5); sums.zero();
         T = Buf<float>((P.total + 1) * 16); T.put(P.T, (P.total + 1) * 16); gl = Buf<float>(2 * n); gc = Buf<float>(2 * P.kc); pts = Buf<i64>(P.m); lm = Buf<i64>(P.L); A = Buf<float>(P.m * P.L); B = Buf<float>(P.m * P.L);
-        asg = in(P.asg, P.ngroup * n); cnt = Buf<float>(P.ngroup * P.kc); cnt.put(P.cnt, P.ngroup * P.kc); x = in(P.x, (i64)n * P.D);
+        asg = in(P.asg, P.ngroup * n); cnt = Buf<float>(P.ngroup * P.kc); cnt.put(P.cnt, P.ngroup * P.kc); x = in(P.x, (i64)n * P.D); if (P.mu) mu = in(P.mu, P.D); else { mu = Buf<float>(P.D); mu.zero(); }
         if (P.geo_w > 0) { G = in(P.G, P.geo_k * P.geo_k); ga = in(P.geo_assign, n); }
         if (P.J) { i64 J = P.J, K_ = P.Kp; lab = in(P.lab, J * n); perm = in(P.perm, J * n); starts = Buf<int>(J * K_); starts.put(P.starts, J * K_); pcnt = Buf<int>(J * K_); pcnt.put(P.pcnt, J * K_); bcm = in(P.bcm, J * K_ * K_);
             kls = Buf<int>(J); kls.put(P.kls, J); npv = Buf<float>(J); npv.put(P.npv, J); nbv = Buf<float>(J); nbv.put(P.nbv, J); g2 = Buf<float>(2 * K_); csum = Buf<float>(4); tab = Buf<float>(2 * K_); }
@@ -78,7 +81,7 @@ struct Loop {
     }
     void set_plan(double l0, double l1, double ext) {     // RepulsionDev.plan
         plan[0] = l0; plan[1] = l1; plan[2] = ext; planned = true; int need = 2 * (std::min<int>((int)P.max_n / 2 - 3, std::max(30, (int)(ext / cell) + 2)) + 3), N_ = LADDER[10]; for (int v : LADDER) if (v >= need) { N_ = v; break; }
-        N_ = std::max(std::min<int>(N_, (int)P.max_n), n_grow); n_grow = N_; int Gc = N_ / 2 - 2; double hn = ext / (Gc - 3); int rung = (int)std::ceil(std::log(hn / 1e-4) / std::log(1.05)); double h = 1e-4 * std::pow(1.05, rung); auto kk = [&](double d) { return (float)(1.0 / (1.0 + d * h * h)); };
+        N_ = std::max(std::min<int>(N_, (int)P.max_n), n_grow); if (N_ > n_grow) gr.erase(gr.begin(), gr.lower_bound(N_)); n_grow = N_; int Gc = N_ / 2 - 2; double hn = ext / (Gc - 3); int rung = (int)std::ceil(std::log(hn / 1e-4) / std::log(1.05)); double h = 1e-4 * std::pow(1.05, rung); auto kk = [&](double d) { return (float)(1.0 / (1.0 + d * h * h)); };
         Grid& g = grid(N_); float v[9] = {(float)(l0 - h), (float)(l1 - h), (float)(1.0 / h), kk(0), kk(1), kk(4), kk(2), kk(5), kk(8)}; g.prm.put(v, 9);
         if (g.h != h) { g.h = h; i64 FC = N_ / 2 + 1; run(F("kimg", 256, 0), cdiv((i64)N_ * N_, 256), 1, g.g.p, N_, h); run(*g.rf, cdiv(N_, g.C), 1, g.g.p, g.F_.p, g.tw.p, N_); run(*g.ck, cdiv(FC, g.C), 2, g.F_.p, g.K.p, g.tw.p); } N = N_;
     }
@@ -100,12 +103,12 @@ struct Loop {
     }
     void lp_tick(i64 t) {
         if (t - lp_last < P.every) return; lp_last = t; double s[2]; run(F("sumxy", RT, 0), RG, 1, y.p, R.pinD, n); rsum(F("sumxy", RT, 0), n, 2, s); run(F("rad2", 128, 0), std::min<i64>(cdiv(n, 128), 256), 1, y.p, radb().p, (float)(s[0] / n), (float)(s[1] / n), n);
-        double r2 = P.lp_frac * 2.0 * kth(rad.p, n, (n - 1) / 2); run(F("intact", 128, 0), cdiv(n, 4), 1, rowptr.p, PP.p, col.p, y4p().p, y4.p, (float)(1.0 / r2), (float)P.lp_lo, (float)P.lp_hi);
+        double r2 = P.lp_frac * 2.0 * kth(rad.p, n, (n - 1) / 2); run(F("intact", 128, 0), cdiv(n, 4), 1, rowptr.p, PP.p, ep.p, (u32)((1ll << CB) - 1), y4p().p, y4.p, (float)(1.0 / r2), (float)P.lp_lo, (float)P.lp_hi);
     }
     Buf<float>& y4p() { return ypad; } Buf<float> ypad;
     void draw_sample() { u32 s = (u32)P.seed; run(F("randint", 128, 0), cdiv(cdiv(P.m, 2), 128), 1, pts.p, (int)P.m, n, s, 0u, draw); run(F("randint", 128, 0), 1, 1, lm.p, (int)P.L, n, s, 1u, draw); draw++; }
     void pairs(bool rank) { bool g = P.geo_w > 0; const char* nm = g ? (rank ? "pairs11" : "pairs10") : rank ? "pairs01" : "pairs00"; Fn& f = F(nm, 256, 32); int m = (int)P.m, D = (int)P.D, kc = (int)(g ? P.geo_k : P.kc), L = (int)P.L;
-        run(f, cdiv(m, f.items), 1, y.p, x.p, pts.p, lm.p, g ? ga.p : pts.p, g ? G.p : y.p, A.p, B.p, sums.p, m, D, kc, (float)P.geo_w, rank ? lut.p : y.p, rank ? lut_lo : 0.0f, rank ? lut_inv : 0.0f, L); }
+        run(f, cdiv(m, f.items), 1, y.p, x.p, pts.p, lm.p, g ? ga.p : pts.p, g ? G.p : y.p, A.p, B.p, sums.p, m, D, kc, (float)P.geo_w, rank ? lut.p : y.p, rank ? lut_lo : 0.0f, rank ? lut_inv : 0.0f, L, mu.p); }
     void ggrad() { Fn& f = F("ggrad", 128, 32); int m = (int)P.m, L = (int)P.L; run(f, cdiv(m, f.items), 1, y.p, pts.p, lm.p, asg.p, row.p, A.p, B.p, sums.p, gl.p, gc.p, m, (float)(P.m * P.L), n, L); }
     void build_lut() {     // rank_lut, _apply_lut and the first gradient of the global term
         const int NL = 16385; draw_sample(); sums.zero(); pairs(false); i64 nb = P.m * P.L; float lo = kth(B.p, nb, 0), hi = kth(B.p, nb, (i64)(0.9999 * (nb - 1))); double inv = hi > lo ? (NL - 1) / ((double)hi - (double)lo) : 0.0; std::vector<float> g(NL), l(NL); float w = (float)((double)hi - (double)lo);
@@ -114,7 +117,7 @@ struct Loop {
     }
     int teleport() {       // _gpu._teleport
         int k = (int)P.tele_k, win = (int)P.tele_win, D = (int)P.D; std::vector<i64> ah; const i64* a = P.asg + P.tele_group * n; if (P.dev) { ah.resize(n); asg.get(ah.data(), n, P.tele_group * n); a = ah.data(); } i64 g_ = 0; for (int i = 0; i < n; i++) g_ = std::max(g_, a[i]); int g = (int)g_ + 1; if (g < 2 * k + 2 || g < win * k + 2) return 0;
-        Buf<float> cx((size_t)g * D), cy(2 * g), c(g), r(g); cx.zero(); cy.zero(); c.zero(); r.zero(); Ptr as = asg.at(P.tele_group * n); i64 gg = std::min<i64>(cdiv(n, 128), 256); run(F("gsum", 128, 0), gg, 1, as, x.p, D, y.p, n, cx.p, cy.p, c.p);
+        Buf<float> cx((size_t)g * D), cy(2 * g), c(g), r(g); cx.zero(); cy.zero(); c.zero(); r.zero(); Ptr as = asg.at(P.tele_group * n); i64 gg = std::min<i64>(cdiv(n, 128), 256); run(F("gsum", 128, 0), gg, 1, as, x.p, mu.p, D, y.p, n, cx.p, cy.p, c.p);
         std::vector<float> X((size_t)g * D), Y(2 * g), C(g), Q(g), S(3 * g); cx.get(X.data(), X.size()); cy.get(Y.data(), 2 * g); c.get(C.data(), g); for (int i = 0; i < g; i++) { float q = std::max(C[i], 1.0f); C[i] = q; for (int d = 0; d < D; d++) X[(size_t)i * D + d] /= q; Y[2 * i] /= q; Y[2 * i + 1] /= q; }
         cy.put(Y.data(), 2 * g); run(F("grad2", 128, 0), gg, 1, as, y.p, n, cy.p, r.p); r.get(Q.data(), g); int moved = 0; std::vector<std::pair<float, int>> dx(g), dy(g); double mx = 0, my = 0; for (int i = 0; i < g; i++) { mx += Y[2 * i]; my += Y[2 * i + 1]; } mx /= g; my /= g;
         for (int i = 0; i < g; i++) {
@@ -148,12 +151,16 @@ struct Loop {
     }
 };
 #include "fit.inc"
+struct float4_ { float x, y, z, w; };
+#include "loop3.inc"
 extern "C" {
 const char* am_error() { return g_err.c_str(); }
 int am_start(double* t) { return guard([&] { if (t) { t[0] = R.t_init; t[1] = R.t_ctx; t[2] = R.t_mod; t[3] = R.cc; } }); }
 int am_knn(const float* x, i64 n, int D, int k, int* idx, float* dist, double* info) { return guard([&] { Buf<float> X(n * D), Q(n * k); Buf<int> I(n * k); X.put(x, n * D); knn(X, n, D, k, 16, I, Q, info); I.get(idx, n * k); Q.get(dist, n * k); }); }
 int am_loop(const LoopIn* p, double* info) { return guard([&] { i64 l0 = R.launches; double t = now(); { Loop l(*p); if (info) info[5] = now() - t; l.go(info); } if (info) { info[4] = (double)(R.launches - l0); } }); }
 i64 am_mem(int what) { return what == 0 ? R.held : what == 1 ? R.peak : R.inuse; }
+void am_stage(i64* o) { o[0] = R.speak; o[1] = R.sheld; o[2] = R.inuse; o[3] = R.held; R.speak = R.inuse; R.sheld = R.held; }        // since the last call: peak in use, peak held; now: in use, held
+void am_cap(i64 bytes) { R.cap = bytes; }        // the pool holds at most this much (0: as much as the card has); beyond it a request fails as on a full card
 void am_trim() { guard([&] { R.trim(); }); }
 // measurement and checks: any kernel of the library, or one compiled by Triton, on buffers of the caller
 int am_triton(const char* as, const char* fn, const void* cubin, int threads, int shared, int items) { return guard([&] { CUmodule m; CU(cuModuleLoadData(&m, cubin)); Fn f; CU(cuModuleGetFunction(&f.f, m, fn)); f.threads = threads; f.shared = shared; f.items = items; g_tri[as] = f; }); }

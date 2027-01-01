@@ -8,7 +8,7 @@ P = C.c_void_p; I = C.c_int64; Db = C.c_double
 class LoopIn(C.Structure):
     _fields_ = [(k, I) for k in 'n D ne m L total early reuse kc ngroup J Kp geo_k exact seed every tele_at tele_k tele_win tele_group restart max_n dev'.split()] + \
                [(k, Db) for k in 'geo_w lp_w lp_dof lp_frac lp_lo lp_hi tele_frac margin cell0 cell1 cell_at'.split()] + \
-               [(k, P) for k in 'rowptr col ew y0 x lp_g G geo_assign asg cnt T lab perm starts pcnt kls bcm npv nbv flags out'.split()]
+               [(k, P) for k in 'rowptr col ew y0 x lp_g G geo_assign asg cnt T lab perm starts pcnt kls bcm npv nbv flags out mu'.split()]
 def lib(path=None):
     global _L
     if _L is None:

@@ -1,4 +1,4 @@
-"""The CUDA library: 2-D fits at default settings and `transform` on 2-D maps, on the GPU without PyTorch or Triton.
+"""The CUDA library: 2-D and 3-D fits at default settings and `transform`, on the GPU without PyTorch or Triton.
 
 A shared library with its own kernels (sources in cuda/ of the repository). It looks up the functions of the installed NVIDIA driver at run
 time and is called with NumPy arrays through ctypes. `_api.py` asks here first; whatever the library does not do, or a machine it cannot run
@@ -38,7 +38,7 @@ def _library():
     built = sorted(glob.glob(os.path.join(HERE, '_library*.so')))
     if built:
         return built[0]
-    code = os.path.join(SOURCES, 'kernels.fatbin'); src = [os.path.join(SOURCES, 'src', f) for f in ('rt.h', 'engine.cpp', 'fit.inc', 'rt.cpp')]
+    code = os.path.join(SOURCES, 'kernels.fatbin'); src = [os.path.join(SOURCES, 'src', f) for f in ('rt.h', 'engine.cpp', 'fit.inc', 'rt.cpp', 'loop3.inc')]
     if os.environ.get('ANCHORMAP_NO_BUILD') == '1' or not all(map(os.path.isfile, [code] + src)):
         raise RuntimeError('the package was installed without it')
     tag = hashlib.sha1(b''.join(open(f, 'rb').read() for f in [code] + src) + ' '.join(FLAGS).encode()).hexdigest()[:12]
@@ -83,7 +83,7 @@ def takes(shape):
 
 
 def places(ref):
-    return ref['Y'].shape[1] == 2 and ref['k'] <= MAX_NEIGHBOURS
+    return ref['k'] <= MAX_NEIGHBOURS
 
 
 def _full(exc):
@@ -122,13 +122,16 @@ def _tidy():
         _fit.L().am_free_all()
 
 
-def fit(X, seed=0, log=None):
-    """(map [n, 2], info, what transform needs of the fit) of a default 2-D fit."""
-    from anchormap._cuda import _fit
+def fit(X, seed=0, log=None, dim=2):
+    """(map [n, dim], info, what transform needs of the fit) of a fit at default settings, dim 2 or 3."""
+    if dim == 2:
+        from anchormap._cuda import _fit as engine
+    else:
+        from anchormap._cuda import _fit3 as engine
 
     def work():
         info, laps, ref = {}, {}, {}
-        Y = _fit.fit(X, seed, info, log=laps, keep=ref)
+        Y = engine.fit(X, seed, info, log=laps, keep=ref)
         return Y, info, laps, ref
     with _lock:
         try:
@@ -137,22 +140,28 @@ def fit(X, seed=0, log=None):
             _tidy()
     if not np.isfinite(Y).all():
         raise RuntimeError('the map has values that are not finite')
+    laps.pop('mem', None)                        # bytes per stage, for checks of the engine
     if log:
         for name, seconds in laps.items():
             log(f'[{seconds:7.3f}s] {name}')
     if np.may_share_memory(ref['X'], X):
         ref['X'] = ref['X'].copy()               # not the caller's own array, which may change later
     n = len(ref['X'])
-    info.update(distinct=n, late_exaggeration=ref['exaggeration'], geodesic_weight=max(info['sheet'], _fit.settings(n)['geo_base']))
+    for k in ('grid', 'cell', 'split', 'snap'):  # of the 3-D repulsion, for checks of the engine
+        info.pop(k, None)
+    info.update(distinct=n, late_exaggeration=ref['exaggeration'], geodesic_weight=max(info['sheet'], engine.settings(n)['geo_base']))
     return Y, info, ref
 
 
 def place(Z, ref, cache):
     """(positions, novelty) of new rows, given in the neighbour space of the fit."""
     def work():
-        from anchormap._cuda import _place
         if 'cuda' not in cache:
-            cache['cuda'] = _place.Placer(ref)
+            if ref['Y'].shape[1] == 2:
+                from anchormap._cuda._place import Placer
+            else:
+                from anchormap._cuda._place3 import Placer3 as Placer
+            cache['cuda'] = Placer(ref)
         return cache['cuda'](Z)
     with _lock:
         try:

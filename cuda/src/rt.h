@@ -19,7 +19,7 @@ struct Err : std::runtime_error { int code; Err(int c, const std::string& s) : s
   X(cuMemGetInfo, "cuMemGetInfo_v2") X(cuMemAlloc, "cuMemAlloc_v2") X(cuMemFree, "cuMemFree_v2") X(cuMemAllocHost, "cuMemAllocHost_v2") X(cuMemFreeHost, "cuMemFreeHost") X(cuMemHostGetDevicePointer, "cuMemHostGetDevicePointer_v2") \
   X(cuMemcpyHtoD, "cuMemcpyHtoD_v2") X(cuMemcpyDtoH, "cuMemcpyDtoH_v2") X(cuMemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2") X(cuMemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2") X(cuMemsetD8Async, "cuMemsetD8Async") X(cuMemsetD32Async, "cuMemsetD32Async") \
   X(cuModuleLoadData, "cuModuleLoadData") X(cuModuleUnload, "cuModuleUnload") X(cuModuleGetFunction, "cuModuleGetFunction") X(cuLaunchKernel, "cuLaunchKernel") X(cuStreamCreate, "cuStreamCreate") X(cuStreamSynchronize, "cuStreamSynchronize") \
-  X(cuEventCreate, "cuEventCreate") X(cuEventRecord, "cuEventRecord") X(cuEventSynchronize, "cuEventSynchronize") X(cuEventElapsedTime, "cuEventElapsedTime") X(cuGetErrorName, "cuGetErrorName")
+  X(cuEventCreate, "cuEventCreate") X(cuEventDestroy, "cuEventDestroy_v2") X(cuEventRecord, "cuEventRecord") X(cuEventSynchronize, "cuEventSynchronize") X(cuEventElapsedTime, "cuEventElapsedTime") X(cuGetErrorName, "cuGetErrorName")
 struct Drv {
 #define X(f, s) decltype(&::f) f = nullptr;
     DRV(X)
@@ -33,10 +33,11 @@ struct Fn { CUfunction f = nullptr; int threads = 128, shared = 0, items = 0; co
 struct Prof { const char* nm; CUevent a, b; };       // items: work items per block (0: the caller's)
 struct Rt {
     bool up = false; CUdevice dev; CUcontext ctx; CUstream st; CUmodule mod; char name[128]; int cc = 0; std::map<std::string, Fn> fns; i64 launches = 0; double t_init = 0, t_ctx = 0, t_mod = 0;
-    struct Blk { Ptr base; size_t size; std::map<size_t, size_t> fr; }; std::vector<Blk> blk; std::map<Ptr, size_t> used; size_t held = 0, inuse = 0, peak = 0;       // pool: large blocks, first fit, merged on free
+    struct Blk { Ptr base; size_t size; std::map<size_t, size_t> fr; }; std::vector<Blk> blk; std::map<Ptr, size_t> used; size_t held = 0, inuse = 0, peak = 0, speak = 0, sheld = 0, cap = 0;       // pool: large blocks, first fit, merged on free
     bool prof = false; std::vector<Prof> pv; char* pin = nullptr; Ptr pinD = 0; static constexpr size_t PIN = 8 << 20;
     void start(); Fn& fn(const char* nm);
-    Ptr alloc(size_t b); void free(Ptr p); void trim(); void sync() { CU(cuStreamSynchronize(st)); }
+    Ptr alloc(size_t b); void free(Ptr p); void trim(size_t over = 0);        // gives back the free blocks of more than `over` bytes
+    void sync() { CU(cuStreamSynchronize(st)); }
     void launch(Fn& f, unsigned gx, unsigned gy, void** a) { if (!gx || !gy) return; launches++; if (prof) { Prof q{f.nm}; D_.cuEventCreate(&q.a, 0); D_.cuEventCreate(&q.b, 0); D_.cuEventRecord(q.a, st); D_.cuLaunchKernel(f.f, gx, gy, 1, f.threads, 1, 1, f.shared, st, a, nullptr); D_.cuEventRecord(q.b, st); pv.push_back(q); return; } CUresult r = D_.cuLaunchKernel(f.f, gx, gy, 1, f.threads, 1, 1, f.shared, st, a, nullptr); if (r) ck_(r, "cuLaunchKernel"); }
 };
 extern Rt R;

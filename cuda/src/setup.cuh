@@ -24,8 +24,9 @@ K affin(const float* d, float* w, int n, int Kk, int ms, float perp, float mix) 
     for (int c = 0; c < C; c++) sb += p[c]; sb = wsf(sb);
     for (int c = 0; c < C; c++) { int k = ln + 32 * c; if (k < Kk) w[(i64)i * Kk + k] = (c == 0 ? mix * ws / ss : 0.0f) + (1.0f - mix) * p[c] / sb; }
 }
-K spare(const float* d, const int* idx, int Kk, float pw, float* g, int n) {        // (distance to the 15th neighbour over the median of the same at the 15 nearest) ^ -pw, at most 1
-    const int m = min(15, Kk); STRIDED(i, n) { float v[15]; for (int j = 0; j < m; j++) { float q = fmaxf(d[(i64)idx[i * Kk + j] * Kk + m - 1], 1e-30f); int s = j; while (s > 0 && v[s - 1] > q) { v[s] = v[s - 1]; s--; } v[s] = q; }
+K spare(const float* d, const int* idx, int Kk, int Ki, float pw, float* g, int n) {        // Ki: columns of idx
+        // (distance to the 15th neighbour over the median of the same at the 15 nearest) ^ -pw, at most 1
+    const int m = min(15, Kk); STRIDED(i, n) { float v[15]; for (int j = 0; j < m; j++) { float q = fmaxf(d[(i64)idx[i * Ki + j] * Kk + m - 1], 1e-30f); int s = j; while (s > 0 && v[s - 1] > q) { v[s] = v[s - 1]; s--; } v[s] = q; }
         g[i] = powf(fmaxf(fmaxf(d[i * Kk + m - 1], 1e-30f) / v[(m - 1) / 2], 1.0f), -pw); }
 }
 // ------------------------------------------------------------------------------------------------------------------ edges (_gpu_setup.symmetric_blend with b = 0)
@@ -33,9 +34,10 @@ template <class V> DEV void wbsort(int* k, V* v, int P) {       // bitonic sort 
     int ln = threadIdx.x & 31; for (int q = 2; q <= P; q <<= 1) for (int s = q >> 1; s; s >>= 1) { __syncwarp(); for (int t = ln; t < P / 2; t += 32) { int a = (t & ~(s - 1)) * 2 + (t & (s - 1)), b = (s == q >> 1) ? (a ^ (q - 1)) : a + s; int x = k[a], y = k[b]; if (y < x) { k[a] = y; k[b] = x; V u = v[a]; v[a] = v[b]; v[b] = u; } } } __syncwarp();
 }
 // row i of the renumbered lists, sorted by neighbour
-K grow(const u32* order, const u32* inv, const int* idx, const float* w, int n, int Kk, int* sc, float* sw) {
-    __shared__ int k_[4][256]; __shared__ float v_[4][256]; int q = threadIdx.x >> 5, ln = threadIdx.x & 31, i = WARP_ID; if (i >= n) return; int *k = k_[q]; float* v = v_[q]; i64 o = (i64)order[i] * Kk; int P = 1; while (P < Kk) P <<= 1;
-    for (int c = ln; c < P; c += 32) { k[c] = c < Kk ? (int)inv[idx[o + c]] : 0x7FFFFFFF; v[c] = c < Kk ? w[o + c] : 0.0f; } wbsort(k, v, P); for (int c = ln; c < Kk; c += 32) { sc[(i64)i * Kk + c] = k[c]; sw[(i64)i * Kk + c] = v[c]; }
+K grow(const u32* order, const u32* inv, const int* idx, const float* w, int n, int Kk, int Ki, int Kw, int* sc, float* sw) {       // the first Kk of Ki columns of idx and of Kw of w
+
+    __shared__ int k_[4][256]; __shared__ float v_[4][256]; int q = threadIdx.x >> 5, ln = threadIdx.x & 31, i = WARP_ID; if (i >= n) return; int *k = k_[q]; float* v = v_[q]; i64 o = (i64)order[i] * Ki, ow = (i64)order[i] * Kw; int P = 1; while (P < Kk) P <<= 1;
+    for (int c = ln; c < P; c += 32) { k[c] = c < Kk ? (int)inv[idx[o + c]] : 0x7FFFFFFF; v[c] = c < Kk ? w[ow + c] : 0.0f; } wbsort(k, v, P); for (int c = ln; c < Kk; c += 32) { sc[(i64)i * Kk + c] = k[c]; sw[(i64)i * Kk + c] = v[c]; }
 }
 // (w_ij + w_ji) / 2 of every listed edge, negative when j does not list i; acc: number of those, sum of w
 K gmatch(const int* sc, const float* sw, int n, int Kk, float* sv, double* acc) {
@@ -153,6 +155,9 @@ K plab(const int* a, const i64* as, const u32* p0, const u32* s0, const u32* dst
 }
 K labof(const i64* a, const i64* m, i64* out, int n) { STRIDED(i, n) out[i] = a[m[i]]; }
 K bincnt(const i64* a, float* c, int n) { STRIDED(i, n) atomicAdd(c + a[i], 1.0f); }
+// index lists in b bits per entry (b: bits of n - 1), the first m of Kk columns; a row takes W = ceil(m b / 32) words
+K nbpack(const u32* a, u32* p, int n, int Kk, int m, int b, int W) { STRIDED(e, (i64)n * W) { i64 i = e / W; int w = (int)(e - i * W), lo = w * 32; u32 z = 0; for (int k = lo / b; k < m && k * b < lo + 32; k++) { u32 v = a[i * Kk + k]; int s = k * b - lo; z |= s >= 0 ? v << s : v >> -s; } p[e] = z; } }
+K nbunpack(const u32* p, u32* a, int n, int m, int b, int W) { STRIDED(e, (i64)n * m) { i64 i = e / m; int k = (int)(e - i * m), at = k * b, w = at >> 5, s = at & 31; const u32* r = p + i * W; u32 v = r[w] >> s; if (s + b > 32) v |= r[w + 1] << (32 - s); a[e] = v & (b == 32 ? ~0u : (1u << b) - 1); } }
 K cut4(const u32* a, u32* b, int n, int Kk, int m) { STRIDED(e, (i64)n * m) { i64 i = e / m; b[e] = a[i * Kk + (e - i * m)]; } }        // the first m columns
 K emseed(const float* x, const float* mu, float* C, const int* ks, const int* rows, int m, int D) { STRIDED(e, (i64)m * D) { int q = (int)(e / D), d = (int)(e % D); C[(i64)ks[q] * (D + 1) + d] = x[(i64)rows[q] * D + d] - mu[d]; } }
 K cnorm(float* C, int Kc, int D) { int k = WARP_ID, ln = threadIdx.x & 31; if (k >= Kc) return; float q = 0; for (int d = ln; d < D; d += 32) { float c = C[(i64)k * (D + 1) + d]; q += c * c; } q = wsf(q); if (!ln) C[(i64)k * (D + 1) + D] = -0.5f * q; }

@@ -96,7 +96,7 @@ def cuda_lib():
         return []
     src = os.path.join('cuda', 'src')
     return [Extension('anchormap._cuda._library', sources=[os.path.join(src, f) for f in ('rt.cpp', 'engine.cpp')],
-                      depends=[os.path.join('cuda', 'kernels.fatbin'), os.path.join(src, 'rt.h'), os.path.join(src, 'fit.inc')],
+                      depends=[os.path.join('cuda', 'kernels.fatbin'), os.path.join(src, 'rt.h'), os.path.join(src, 'fit.inc'), os.path.join(src, 'loop3.inc')],
                       include_dirs=[os.path.join('cuda', 'include')], define_macros=[('FATBIN', '"cuda/kernels.fatbin"')],
                       extra_compile_args=['-O3', '-std=c++17', '-march=x86-64-v2', '-g0'], extra_link_args=['-lstdc++', '-ldl', '-s'], language='c++')]
 

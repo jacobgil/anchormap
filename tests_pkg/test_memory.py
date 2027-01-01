@@ -49,10 +49,11 @@ def _levels_off(work, rounds, warm=3):
 SETS = _data(1800, 60), _data(14000, 16)           # exact repulsion; repulsion on the grid
 
 
-def test_fits_of_alternating_sizes(engine):
+@pytest.mark.parametrize('dim', [2, 3])
+def test_fits_of_alternating_sizes(dim, engine):
     def work(i):
         for X in SETS:
-            m = AnchorMap(device='cuda', random_state=i).fit(X); assert m.info_['engine'] == engine and np.isfinite(m.embedding_).all()
+            m = AnchorMap(device='cuda', n_components=dim, random_state=i, n_iter=None if dim == 2 or engine == 'cuda' else 60).fit(X); assert m.info_['engine'] == engine and np.isfinite(m.embedding_).all()
     _levels_off(work, 12)
 
 
@@ -84,9 +85,12 @@ def test_fits_that_fail(inside, monkeypatch):
 
 
 @pytest.mark.skipif(_cuda.problem() is not None, reason='no CUDA library')
-@pytest.mark.parametrize('step', ['graph', 'loop', 'wpolish', 'rankstep'])
-def test_fits_that_fail_in_the_library(step, monkeypatch):
-    from anchormap._cuda import _fit
+@pytest.mark.parametrize('dim, step', [(2, 'graph'), (2, 'loop'), (2, 'wpolish'), (2, 'rankstep'), (3, 'smacof'), (3, 'pack'), (3, 'loop')])
+def test_fits_that_fail_in_the_library(dim, step, monkeypatch):
+    if dim == 2:
+        from anchormap._cuda import _fit
+    else:
+        from anchormap._cuda import _fit3 as _fit
     real = getattr(_fit, step)
 
     def stops(*args, **kw):
@@ -98,16 +102,16 @@ def test_fits_that_fail_in_the_library(step, monkeypatch):
             m.setattr(_fit, step, stops)
             for X in SETS:
                 with pytest.raises(ValueError, match='stopped'):
-                    AnchorMap(device='cuda', random_state=i).fit(X)
-        m = AnchorMap(device='cuda', random_state=i).fit(SETS[i % 2]); assert m.info_['engine'] == 'cuda' and np.isfinite(m.embedding_).all()
+                    AnchorMap(device='cuda', n_components=dim, random_state=i).fit(X)
+        m = AnchorMap(device='cuda', n_components=dim, random_state=i).fit(SETS[i % 2]); assert m.info_['engine'] == 'cuda' and np.isfinite(m.embedding_).all()
     _levels_off(work, 10)
 
 
 def test_transform_and_3d(engine):
-    X = SETS[1]; m = AnchorMap(device='cuda').fit(X)
+    X = SETS[1]; m = AnchorMap(device='cuda').fit(X); m3 = AnchorMap(device='cuda', n_components=3).fit(SETS[0]); assert m3.info_['engine'] == engine
 
     def work(i):
-        m._cache = {}; m.transform(X[:500 + 10 * i] + 0.01)
+        m._cache = {}; m.transform(X[:500 + 10 * i] + 0.01); m3._cache = {}; m3.transform(SETS[0][:100 + 10 * i] + 0.01)
         AnchorMap(device='cuda', n_components=3, n_iter=60).fit(SETS[0]).transform(SETS[0][:100] + 0.01)
         with pytest.raises(ValueError):
             AnchorMap(device='cuda').fit(np.full((100, 4), np.nan))

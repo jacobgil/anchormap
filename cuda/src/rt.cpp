@@ -20,15 +20,16 @@ void Rt::start() {
 }
 Fn& Rt::fn(const char* nm) { auto it = fns.find(nm); if (it != fns.end()) return it->second; Fn f; CUresult r = D_.cuModuleGetFunction(&f.f, mod, nm); if (r) fail(4, "kernel %s is missing from the library", nm); return fns[nm] = f; }
 Ptr Rt::alloc(size_t b) {
-    b = (b + 511) & ~size_t(511); if (!b) b = 512; auto take = [&](Blk& k, size_t off, size_t sz) { k.fr.erase(off); if (sz > b) k.fr[off + b] = sz - b; Ptr p = k.base + off; used[p] = b; inuse += b; if (inuse > peak) peak = inuse; return p; };
-    for (auto& k : blk) for (auto& f : k.fr) if (f.second >= b) return take(k, f.first, f.second);
-    size_t s = b > (32u << 20) ? ((b + (2u << 20) - 1) & ~size_t((2u << 20) - 1)) : (64u << 20); Ptr p; CUresult r = D_.cuMemAlloc(&p, s); if (r == CUDA_ERROR_OUT_OF_MEMORY) { trim(); r = D_.cuMemAlloc(&p, s); }
+    b = (b + 511) & ~size_t(511); if (!b) b = 512; auto take = [&](Blk& k, size_t off, size_t sz) { k.fr.erase(off); if (sz > b) k.fr[off + b] = sz - b; Ptr p = k.base + off; used[p] = b; inuse += b; if (inuse > peak) peak = inuse; if (inuse > speak) speak = inuse; return p; };
+    Blk* bk; size_t bo, bs; auto find = [&](bool any) { bk = nullptr; bs = ~size_t(0); for (auto& k : blk) if (any || b >= (8u << 20) || k.size <= (64u << 20)) for (auto& f : k.fr) if (f.second >= b && f.second < bs) { bk = &k; bo = f.first; bs = f.second; } return bk != nullptr; }; if (find(false)) return take(*bk, bo, bs);        // the smallest piece that fits; buffers under 8 MiB stay out of the large blocks, which they would keep from being given back
+    size_t s = b > (32u << 20) ? ((b + (2u << 20) - 1) & ~size_t((2u << 20) - 1)) : (64u << 20); Ptr p; if (b > (32u << 20) && held + s > (512u << 20)) trim(64u << 20); auto get = [&] { return cap && held + s > cap ? CUDA_ERROR_OUT_OF_MEMORY : D_.cuMemAlloc(&p, s); }; CUresult r = get();        // free large blocks go back before a new one is taken: the sum of the blocks stays near what is in use (not worth the driver's time below 512 MiB)
+    if (r == CUDA_ERROR_OUT_OF_MEMORY) { if (find(true)) return take(*bk, bo, bs); trim(); r = get(); }
     if (r == CUDA_ERROR_OUT_OF_MEMORY) { size_t fr = 0, tot = 0; D_.cuMemGetInfo(&fr, &tot); fail(3, "the GPU is out of memory: %.0f MiB more needed, %.0f of %.0f MiB free, %.0f MiB held by this library", s / 1048576., fr / 1048576., tot / 1048576., held / 1048576.); }
-    ck_(r, "cuMemAlloc"); held += s; blk.push_back({p, s, {{0, s}}}); return take(blk.back(), 0, s);
+    ck_(r, "cuMemAlloc"); held += s; if (held > sheld) sheld = held; blk.push_back({p, s, {{0, s}}}); return take(blk.back(), 0, s);
 }
 void Rt::free(Ptr p) {
     auto u = used.find(p); if (u == used.end()) return; size_t b = u->second; used.erase(u); inuse -= b;
     for (auto& k : blk) if (p >= k.base && p < k.base + k.size) { size_t o = p - k.base; auto it = k.fr.emplace(o, b).first; auto nx = std::next(it); if (nx != k.fr.end() && it->first + it->second == nx->first) { it->second += nx->second; k.fr.erase(nx); }
         if (it != k.fr.begin()) { auto pv = std::prev(it); if (pv->first + pv->second == it->first) { pv->second += it->second; k.fr.erase(it); } } return; }
 }
-void Rt::trim() { sync(); for (size_t i = 0; i < blk.size();) if (blk[i].fr.size() == 1 && blk[i].fr.begin()->second == blk[i].size) { D_.cuMemFree(blk[i].base); held -= blk[i].size; blk.erase(blk.begin() + i); } else i++; }
+void Rt::trim(size_t over) { bool any = false; for (auto& k : blk) any |= k.size > over && k.fr.size() == 1 && k.fr.begin()->second == k.size; if (!any) return; sync(); for (size_t i = 0; i < blk.size();) if (blk[i].size > over && blk[i].fr.size() == 1 && blk[i].fr.begin()->second == blk[i].size) { D_.cuMemFree(blk[i].base); held -= blk[i].size; blk.erase(blk.begin() + i); } else i++; }

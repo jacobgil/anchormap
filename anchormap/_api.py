@@ -11,7 +11,7 @@ from anchormap._params import PRESETS, PUBLIC_DEFAULTS, internal, fit_to_n, adap
 
 # Settings the CUDA library (_cuda) has no part in; any other setting must be at its default for a fit to run there.
 _ANY_VALUE = ('preset', 'device', 'n_components', 'n_jobs', 'random_state', 'verbose')
-_BY_SIZE = ('perplexity', 'n_neighbors', 'local_mix')       # a given value is kept at every size, the default is not: only None is the default
+_BY_SIZE = ('perplexity', 'n_neighbors', 'local_mix')       # 2-D: a given value is kept at every size, the default is not: only None is the default
 _GLOBAL_KEYS = ('global_weight', 'global_fade', 'global_target', 'cluster_weight', 'rigid', 'heads', 'snap_threshold')
 
 
@@ -51,7 +51,7 @@ class AnchorMap:
         global structure for some local detail (global weight 21). 'local': plain t-SNE objective from the
         centres-first start layout (global terms off).
     device : 'auto' | 'cuda' | 'cpu'
-        'auto' uses the GPU when there is one, else the CPU engine. On the GPU, 2-D fits at default settings run on the package's
+        'auto' uses the GPU when there is one, else the CPU engine. On the GPU, fits at default settings run on the package's
         own CUDA library (Linux on x86-64; it needs the NVIDIA driver only), everything else on the PyTorch + Triton engine.
     perplexity : float, default 30 to 60
         Wide neighbourhood scale (t-SNE perplexity over n_neighbors nearest neighbours). When neither it nor
@@ -165,12 +165,12 @@ class AnchorMap:
         return pub
 
     def _library(self, X):
-        """Whether the CUDA library makes this fit: a 2-D map at default settings, on a machine it runs on, inside its limits."""
-        if self.device not in ('auto', 'cuda') or self.preset != 'default' or self.n_components != 2:
+        """Whether the CUDA library makes this fit: a map at default settings, on a machine it runs on, inside its limits."""
+        if self.device not in ('auto', 'cuda') or self.preset != 'default' or self.n_components not in (2, 3):
             return False
         default = dict(PUBLIC_DEFAULTS, **PRESETS['default'])
         for k, v in self.get_params().items():
-            if k not in _ANY_VALUE and v is not None and (k in _BY_SIZE or isinstance(v, str) != isinstance(default[k], str) or v != default[k]):
+            if k not in _ANY_VALUE and v is not None and ((k in _BY_SIZE and self.n_components == 2) or isinstance(v, str) != isinstance(default[k], str) or v != default[k]):
                 return False
         return _cuda.takes(np.shape(X)) and _cuda.problem() is None
 
@@ -204,7 +204,7 @@ class AnchorMap:
             X = np.asarray(X)
         if self._library(X):
             try:
-                Y, info, ref = _cuda.fit(X if hasattr(X, 'toarray') else np.asarray(X), pub['random_state'] % 2**64, log)
+                Y, info, ref = _cuda.fit(X if hasattr(X, 'toarray') else np.asarray(X), pub['random_state'] % 2**64, log, int(self.n_components))
             except RuntimeError as exc:
                 if _out_of_memory(exc):
                     raise

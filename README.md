@@ -94,7 +94,7 @@ AnchorMap is t-SNE at its core, plus anchors that hold the large-scale layout:
 
 Each part was tested by removing it on the 71 datasets of the earlier benchmark; the
 [project page](https://jacobgil.github.io/anchormap/) has the table. Some parts are trade-offs: without the anchors the
-map ranks higher on neighbour recall and much lower on global distances. 2-D fits at default settings run
+map ranks higher on neighbour recall and much lower on global distances. Fits at default settings, 2-D and 3-D, run
 on a CUDA library of the package's own (Linux on x86-64, no PyTorch needed); other GPU fits run on PyTorch with Triton
 kernels and CUDA graphs. The CPU engine is C++ with OpenMP.
 
@@ -151,7 +151,7 @@ Two limits:
 ## Platforms
 
 Wheels for Linux (x86-64, ARM64), macOS (Apple silicon, Intel) and Windows (x86-64), Python 3.9 to 3.13. The CPU
-engine works everywhere. On Linux x86-64 the package brings its own CUDA library for 2-D fits at default settings
+engine works everywhere. On Linux x86-64 the package brings its own CUDA library for 2-D and 3-D fits at default settings
 (NVIDIA driver, first GPU, up to a million rows; GPUs of the Turing, Ampere, Ada, Hopper and RTX 50 generations, of which
 only the last has been run). All other GPU fits, and the GPU on other systems, need PyTorch with CUDA and
 Triton (tested on Linux).
