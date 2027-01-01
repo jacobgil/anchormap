@@ -12,7 +12,8 @@
   moves points far, a weak extra pull draws in close neighbours the layout left far apart. A weak global term, on the distances to 64
   landmark points, keeps the step from moving single points against the layout of the whole; it is strongest up to 5,000 points. Both
   engines do this.
-  3-D maps and the `'local'` preset keep their settings. GPU memory for very large inputs rises with the longer neighbour lists.
+  3-D maps and the `'local'` preset keep their settings. GPU memory rises with the longer neighbour lists: a
+  2-D fit of 1,000,000 x 50 holds 8.0 GB (whole process), where 0.4.0 held 5.7 GB.
 - **New CUDA library for default 2-D fits.** On Linux x86-64 with an NVIDIA GPU, 2-D fits at default settings and `transform` on 2-D maps
   run on a library of the package's own. It needs the NVIDIA driver, not PyTorch or Triton; a GPU machine without PyTorch now uses the
   GPU for these fits, where it used the CPU before. API and defaults are the same, and `info_['engine']` says which engine ran

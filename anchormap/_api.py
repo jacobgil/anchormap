@@ -100,6 +100,8 @@ class AnchorMap:
         CPU threads (None = all available).
     n_components : 2 or 3, default 2
     random_state : int, default 0
+        The CPU engine repeats a map exactly for a given seed and thread count. On the GPU the same seed can give a slightly
+        different map, which may also come out mirrored or rotated.
     verbose : bool
 
     Attributes after fit
