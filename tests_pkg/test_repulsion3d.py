@@ -113,6 +113,7 @@ def test_cpu_split_matches_exact_sums_on_a_wide_map():
 @pytest.mark.parametrize('device', ['cpu', 'cuda'])
 def test_three_components_grid_keeps_neighbours(device, monkeypatch):
     """The grid path of a 3-D fit (forced here on a small input) keeps neighbours as the exact path does."""
+    monkeypatch.setenv('ANCHORMAP_CUDA_LIBRARY', '0')           # the grid of the PyTorch engine
     if device == 'cuda' and not _cuda_available():
         pytest.skip('no CUDA')
     X = manifold_clusters(4000)
@@ -124,10 +125,11 @@ def test_three_components_grid_keeps_neighbours(device, monkeypatch):
 
 
 @pytest.mark.skipif(not _cuda_available(), reason='no CUDA')
-def test_gpu_three_components_above_the_exact_limit():
-    """31,000 rows: the first size at which the GPU engine leaves the exact 3-D repulsion (default parameters)."""
-    X = manifold_clusters(31000)
+@pytest.mark.parametrize('library, n', [('0', 31000), ('1', 31000), ('1', 51000)])
+def test_gpu_three_components_above_the_exact_limit(library, n, monkeypatch):
+    """The first sizes at which the engines leave the exact 3-D repulsion (default parameters): 30,000 rows, the CUDA library 50,000."""
+    monkeypatch.setenv('ANCHORMAP_CUDA_LIBRARY', library); X = manifold_clusters(n)
     m = AnchorMap(device='cuda', n_components=3)
     Y = m.fit_transform(X)
-    assert Y.shape == (31000, 3) and np.isfinite(Y).all()
+    assert Y.shape == (n, 3) and np.isfinite(Y).all()
     assert recall10(X, Y) > 0.3

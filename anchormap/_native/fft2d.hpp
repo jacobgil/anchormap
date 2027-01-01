@@ -9,8 +9,52 @@
 #include <memory>
 #include <vector>
 #include <omp.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+static inline void flip8(__m256* r) {           // 8 x 8 transpose
+    __m256 t[8], u[8];
+    for (int j = 0; j < 4; ++j) { t[2 * j] = _mm256_unpacklo_ps(r[2 * j], r[2 * j + 1]); t[2 * j + 1] = _mm256_unpackhi_ps(r[2 * j], r[2 * j + 1]); }
+    for (int j = 0; j < 8; j += 4) for (int q = 0; q < 2; ++q) { u[j + 2 * q] = _mm256_shuffle_ps(t[j + q], t[j + 2 + q], 0x44); u[j + 2 * q + 1] = _mm256_shuffle_ps(t[j + q], t[j + 2 + q], 0xee); }
+    for (int j = 0; j < 4; ++j) { r[j] = _mm256_permute2f128_ps(u[j], u[j + 4], 0x20); r[j + 4] = _mm256_permute2f128_ps(u[j], u[j + 4], 0x31); }
+}
+#endif
 #define POCKETFFT_NO_MULTITHREADING
 #include "pocketfft_hdronly.h"
+
+// Between rows of numbers and vectors across V rows (V complex numbers): v[k] = {in[k], in[stride + k], ...} for k < N, and back.
+template <int V, class VT> static inline void across(const float* in, int64_t stride, int m, int N, VT* v) {        // rows from m on: 0
+    int k = 0;
+#if defined(__AVX2__)
+    if constexpr (V == 8) if (m == 8) for (; k + 8 <= N; k += 8) {
+        __m256 r[8]; for (int j = 0; j < 8; ++j) r[j] = _mm256_loadu_ps(in + j * stride + k);
+        flip8(r); for (int j = 0; j < 8; ++j) v[k + j] = (VT)r[j];
+    }
+#endif
+    for (; k < N; ++k) { VT u = {}; for (int j = 0; j < m; ++j) u[j] = in[j * stride + k]; v[k] = u; }
+}
+template <int V, class VT> static inline void along(const VT* v, float* out, int64_t stride, int m, int N) {
+    int k = 0;
+#if defined(__AVX2__)
+    if constexpr (V == 8) if (m == 8) for (; k + 8 <= N; k += 8) {
+        __m256 r[8]; for (int j = 0; j < 8; ++j) r[j] = (__m256)v[k + j];
+        flip8(r); for (int j = 0; j < 8; ++j) _mm256_storeu_ps(out + j * stride + k, r[j]);
+    }
+#endif
+    for (; k < N; ++k) for (int j = 0; j < m; ++j) out[j * stride + k] = v[k][j];
+}
+// V complex numbers in a row to their real and imaginary parts, and back (the AVX2 version leaves the lanes in another order, the same both ways)
+template <int V, class VT> static inline void parts(const float* c, VT& re, VT& im) {
+#if defined(__AVX2__)
+    if constexpr (V == 8) { const __m256 a = _mm256_loadu_ps(c), b = _mm256_loadu_ps(c + 8); re = (VT)_mm256_shuffle_ps(a, b, 0x88); im = (VT)_mm256_shuffle_ps(a, b, 0xdd); return; }
+#endif
+    for (int j = 0; j < V; ++j) { re[j] = c[2 * j]; im[j] = c[2 * j + 1]; }
+}
+template <int V, class VT> static inline void whole(const VT& re, const VT& im, float* c) {
+#if defined(__AVX2__)
+    if constexpr (V == 8) { _mm256_storeu_ps(c, _mm256_unpacklo_ps((__m256)re, (__m256)im)); _mm256_storeu_ps(c + 8, _mm256_unpackhi_ps((__m256)re, (__m256)im)); return; }
+#endif
+    for (int j = 0; j < V; ++j) { c[2 * j] = re[j]; c[2 * j + 1] = im[j]; }
+}
 
 struct FFT2 {
     int N = 0, NC = 0;
@@ -36,14 +80,12 @@ struct FFT2 {
                 for (int b = 0; b < B; ++b)
                     for (int t = 0; t < nt; ++t) {
                         const int r0 = t * V, rw = std::min(V, R - r0);
-                        for (int k = 0; k < N; ++k) { VT v = {}; for (int j = 0; j < rw; ++j) v[j] = in[b * NN + (int64_t)(r0 + j) * N + k]; vb[k] = v; }
+                        across<V>(in + b * NN + (int64_t)r0 * N, N, rw, N, vb.data());
                         rp->exec(vb.data(), 1.f, true);
-                        for (int j = 0; j < rw; ++j) {
-                            std::complex<float>* o = out + b * NNC + (int64_t)(r0 + j) * NC;
-                            o[0] = {vb[0][j], 0.f};
-                            for (int k = 1; k < NC - 1; ++k) o[k] = {vb[2 * k - 1][j], vb[2 * k][j]};
-                            o[NC - 1] = (N % 2 == 0) ? std::complex<float>(vb[N - 1][j], 0.f) : std::complex<float>(vb[2 * (NC - 1) - 1][j], vb[2 * (NC - 1)][j]);
-                        }
+                        // r0 r1 i1 r2 i2 ... is r0 0 r1 i1 ... without the first (and for even N the last) imaginary part
+                        float* o = (float*)(out + b * NNC + (int64_t)r0 * NC);
+                        along<V>(vb.data() + 1, o + 2, 2 * NC, rw, N - 1);
+                        for (int j = 0; j < rw; ++j) { o[2 * (int64_t)NC * j] = vb[0][j]; o[2 * (int64_t)NC * j + 1] = 0.f; if (N % 2 == 0) o[2 * (int64_t)NC * j + 2 * NC - 1] = 0.f; }
                     }
 #pragma omp for schedule(static) collapse(2)
                 for (int b = 0; b < B; ++b)
@@ -89,19 +131,11 @@ struct FFT2 {
                 for (int b = 0; b < B; ++b)
                     for (int t = 0; t < nt; ++t) {
                         const int r0 = t * V, rw = std::min(V, R - r0);
-                        for (int k = 0; k < N; ++k) vb[k] = VT{};
-                        for (int j = 0; j < rw; ++j) {
-                            const std::complex<float>* c = in + b * NNC + (int64_t)(r0 + j) * NC;
-                            vb[0][j] = c[0].real();
-                            for (int k = 1; k < NC - 1; ++k) { vb[2 * k - 1][j] = c[k].real(); vb[2 * k][j] = c[k].imag(); }
-                            if (N % 2 == 0) vb[N - 1][j] = c[NC - 1].real();
-                            else { vb[2 * (NC - 1) - 1][j] = c[NC - 1].real(); vb[2 * (NC - 1)][j] = c[NC - 1].imag(); }
-                        }
+                        const float* c = (const float*)(in + b * NNC + (int64_t)r0 * NC);
+                        vb[0] = VT{}; for (int j = 0; j < rw; ++j) vb[0][j] = c[2 * (int64_t)NC * j];
+                        across<V>(c + 2, 2 * NC, rw, N - 1, vb.data() + 1);
                         rp->exec(vb.data(), 1.f, false);
-                        for (int j = 0; j < rw; ++j) {
-                            float* o = out + b * NN + (int64_t)(r0 + j) * N;
-                            for (int k = 0; k < N; ++k) o[k] = vb[k][j];
-                        }
+                        along<V>(vb.data(), out + b * NN + (int64_t)r0 * N, N, rw, N);
                     }
             }
             return;
@@ -145,6 +179,7 @@ private:
                         std::complex<float>* base = a + b * NNC + k0;
                         for (int r = 0; r < N; ++r) {
                             const std::complex<float>* row = base + (int64_t)r * NC;
+                            if (kw == V) { parts<V>((const float*)row, tmp[r].r, tmp[r].i); continue; }
                             VT vr = {}, vi = {};
                             for (int j = 0; j < kw; ++j) { vr[j] = row[j].real(); vi[j] = row[j].imag(); }
                             tmp[r].r = vr; tmp[r].i = vi;
@@ -152,6 +187,7 @@ private:
                         cp->exec(tmp.data(), 1.f, fwd);
                         for (int r = 0; r < N; ++r) {
                             std::complex<float>* row = base + (int64_t)r * NC;
+                            if (kw == V) { whole<V>(tmp[r].r, tmp[r].i, (float*)row); continue; }
                             for (int j = 0; j < kw; ++j) row[j] = {tmp[r].r[j], tmp[r].i[j]};
                         }
                     }

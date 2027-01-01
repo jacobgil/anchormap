@@ -10,24 +10,9 @@ import math
 
 import torch
 
+from anchormap import _wpolk
+
 FUSED = True      # False: the plain PyTorch expressions (tests compare both)
-
-
-def _kd_order(y, levels):
-    """Order of all points of y [n, 2] along a balanced k-d split (median cuts, alternating axes, `levels` deep):
-    consecutive runs of the order are contiguous regions of the map."""
-    n = y.shape[0]
-    frac = torch.arange(n, device=y.device, dtype=torch.float32) / n
-    grp = torch.zeros(n, dtype=torch.long, device=y.device)
-    for lev in range(levels):
-        r = torch.empty(n, device=y.device); r[y[:, lev % 2].argsort()] = frac
-        o = (grp.double() + r.double()).argsort()                   # by group, then by coordinate
-        cnt = torch.bincount(grp, minlength=2 ** lev)
-        start = torch.cumsum(cnt, 0) - cnt
-        pos = torch.empty(n, dtype=torch.long, device=y.device); pos[o] = torch.arange(n, device=y.device)
-        grp = 2 * grp + (2 * (pos - start[grp]) >= cnt[grp]).long()
-    r = torch.empty(n, device=y.device); r[y[:, levels % 2].argsort()] = frac
-    return (grp.double() + r.double()).argsort()
 
 
 def _fuzzy(d, k):
@@ -55,7 +40,9 @@ def _window_step(xw, yw, k, steps, tether, lr, rep_w, cal_it, far=0.0):
         rw = (1.0 + (far * (D - mu) / sd).clamp_min(0.0)).clamp_max(4.0).contiguous(); del D
     d2.diagonal(dim1=1, dim2=2).fill_(float('inf'))
     dk, li = d2.topk(k, dim=2, largest=False); del d2
-    dk = dk.sqrt(); w = _fuzzy(dk, k)
+    dk = dk.sqrt()
+    kern = FUSED and yw.is_cuda and _wpolk.usable(s)         # Triton kernels: windows of 2^m points on the GPU
+    w = _wpolk.fuzzy(dk, k) if kern else _fuzzy(dk, k)
     # Kernel 1 / (1 + r^nu), r the squared distance: nu = 1 (Cauchy) in high dimension, up to 2 where the data are a 2-D
     # sheet (the flat top spaces points evenly). Local dimension: Levina-Bickel on the in-window distances.
     lg = torch.log(dk[..., -1:].clamp_min(1e-12) / dk[..., :-1].clamp_min(1e-12)).clamp_min(0)
@@ -64,47 +51,39 @@ def _window_step(xw, yw, k, steps, tether, lr, rep_w, cal_it, far=0.0):
     nu = 1.0 + (2.0 / dim.clamp_min(2.0)).square().clamp(0, 1).mean(1)[:, None, None]
     ids = li + (torch.arange(B, device=yw.device) * s)[:, None, None]
     c = yw.mean(1, keepdim=True)
-    fused = None            # the pairwise sums in one Triton kernel each (GPU, window sizes that are powers of two)
-    if FUSED and yw.is_cuda:
-        from anchormap._gpu_kernels import HAVE_TRITON
-        if HAVE_TRITON:
-            from anchormap import _wpolk
-            fused = _wpolk if _wpolk.usable(s) else None
-    eye = None if fused is not None else torch.eye(s, device=yw.device, dtype=torch.bool)[None]
+    eye = None if kern else torch.eye(s, device=yw.device, dtype=torch.bool)[None]
     # Window scale h: the mean Cauchy mass per point is k (bisection on log h, started from the area per k points).
     h = ((yw - c).square().sum(-1).mean(1) * (k / s)).clamp_min(1e-12).sqrt()[:, None, None]
-    if fused is None:
+    if not kern:
         r2 = (yw[:, :, None] - yw[:, None]).square().sum(-1)
     else:
         px = (yw - c)[..., 0].contiguous(); py = (yw - c)[..., 1].contiguous()
     lo = torch.log(h) - 3; hi = torch.log(h) + 3
     for _ in range(cal_it):
         mid = (lo + hi) / 2
-        if fused is None:
+        if not kern:
             mass = (1.0 / (1.0 + r2 * torch.exp(-2 * mid))).masked_fill(eye, 0.0).sum(2).mean(1)[:, None, None]
         else:
-            mass = fused.mass(px, py, torch.exp(-2 * mid).reshape(-1).contiguous())[:, None, None]
+            mass = _wpolk.mass(px, py, torch.exp(-2 * mid).reshape(-1).contiguous())[:, None, None]
         big = mass > k
         hi = torch.where(big, mid, hi); lo = torch.where(big, lo, mid)
     h = torch.exp((lo + hi) / 2)
     z0 = (yw - c) / h
+    if kern:
+        return _wpolk.steps(z0, ids, w, nu.reshape(-1).contiguous(), rw, steps, tether, lr, rep_w) * h + c
     z = z0.clone()
     m = torch.zeros_like(z); v = torch.zeros(B, s, 1, device=z.device)
-    nuw = nu.reshape(-1).to(z.dtype).contiguous()
     for t in range(steps):
         dn = z[:, :, None] - z.reshape(-1, 2)[ids]                  # [B, s, k, 2]
         rn = dn.square().sum(-1)
         qn = nu * rn.clamp_min(1e-12) ** (nu - 1.0) / (1.0 + rn ** nu)
         fe = (w * qn)[..., None] * dn
         att = fe.sum(2).reshape(-1, 2).index_add(0, ids.reshape(-1), -fe.reshape(-1, 2)).view(B, s, 2)     # both ends move
-        if fused is not None:
-            rs, qs = fused.repulsion(z, nuw, rw)
-        else:
-            dd = z[:, :, None] - z[:, None]                         # [B, s, s, 2]
-            r = dd.square().sum(-1)
-            q = (1.0 / (1.0 + r ** nu)).masked_fill(eye, 0.0)
-            g = nu * r.clamp_min(1e-12) ** (nu - 1.0) * q * q
-            rs = ((g if rw is None else g * rw)[..., None] * dd).sum(2); qs = q.sum(2, keepdim=True)
+        dd = z[:, :, None] - z[:, None]                             # [B, s, s, 2]
+        r = dd.square().sum(-1)
+        q = (1.0 / (1.0 + r ** nu)).masked_fill(eye, 0.0)
+        g = nu * r.clamp_min(1e-12) ** (nu - 1.0) * q * q
+        rs = ((g if rw is None else g * rw)[..., None] * dd).sum(2); qs = q.sum(2, keepdim=True)
         f = att - rep_w * rs / qs.mean(1, keepdim=True).clamp_min(1e-6) + tether * (z - z0)
         m = 0.8 * m + 0.2 * f
         v = 0.95 * v + 0.05 * f.square().sum(-1, keepdim=True)
@@ -128,10 +107,11 @@ def wpolish(x, y, k=15, steps=8, size=512, passes=4, tether=0.7, lr=0.08, rep_w=
     levels = max(1, int(math.ceil(math.log2(n / size))))
     full = (n // size) * size
     g = torch.Generator(device='cpu').manual_seed(seed)
+    tables = _wpolk.kd_tables(n, levels, y.device)
     for p in range(passes):
         a = math.pi * p / (2 * passes) + (0.0 if p == 0 else float(torch.rand(1, generator=g)) * 0.2)
         R = torch.tensor([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]], device=y.device, dtype=y.dtype)
-        order = _kd_order(out @ R, levels)
+        order = _wpolk.kd_order(out @ R, tables)
         o = order[:full].view(-1, size)
         if full < n:                                                # the tail: one window of the last `size` points
             o = torch.cat([o, order[-size:].view(1, size)])

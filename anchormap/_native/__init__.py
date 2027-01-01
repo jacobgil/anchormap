@@ -63,7 +63,7 @@ def _build():
     if os.environ.get('ANCHORMAP_NO_BUILD') == '1':       # wheel tests: the prebuilt library must be found
         raise RuntimeError('anchormap: no prebuilt CPU library found (ANCHORMAP_NO_BUILD=1)')
     flags = COMMON + (['-march=x86-64-v3', '-mrecip=all'] if _has_avx2_fma() else ['-march=x86-64-v2'] if _x86() else [])
-    src = b''.join(open(os.path.join(HERE, f), 'rb').read() for f in ('anchor_native.cpp', 'fft2d.hpp', 'setup_kernels.inc', 'native3d.inc', 'polish.inc', 'transform.inc'))
+    src = b''.join(open(os.path.join(HERE, f), 'rb').read() for f in ('anchor_native.cpp', 'fft2d.hpp', 'simd.hpp', 'setup_kernels.inc', 'native3d.inc', 'polish.inc', 'rank.inc', 'transform.inc'))
     tag = hashlib.sha1(src + ' '.join(flags + LIBS).encode()).hexdigest()[:12]
     out_dir = os.environ.get('ANCHORMAP_NATIVE_BUILD', os.path.join(HERE, '_build'))
     os.makedirs(out_dir, exist_ok=True)
@@ -104,6 +104,8 @@ def lib():
         L.an_repulsion.restype = f64; L.an_repulsion.argtypes = [P, P, P]
         L.an_add_grouping.argtypes = [P, P, i32, P, i32]
         L.an_moms.argtypes = [P, P, i32]
+        L.an_pull.argtypes = [P, P, P, f32, f32, i32]
+        L.an_edge_share.argtypes = [i64, P, P, P, P, f32, P, i32]
         L.an_geo.argtypes = [P, P, P, i32]
         L.an_sched.argtypes = [P, P, i32]
         L.an_state.argtypes = [P, i32, P]
@@ -118,7 +120,12 @@ def lib():
         L.an_group_sums.argtypes = [P, i64, i32, P, P, i32, P, P]
         L.an_cross_edges.restype = i64; L.an_cross_edges.argtypes = [i64, P, P, P, P, i32, P, P, P, P, i32]
         L.an_knn_rerank.argtypes = [P, i64, i32, P, i32, i32, P, P, i32]
+        for f in (L.an_knn_flat, L.an_knn_tree): f.restype = i64; f.argtypes = [P, i64, i32, i32, P, P, i32]
+        L.an_hnsw_search.restype = i64; L.an_hnsw_search.argtypes = [P, i64, i32, P, P, P, i32, i32, i32, i32, P, P, i32]
         L.an_wpolish.argtypes = [P, i64, i32, P, i32, i32, i32, i32, P, f32, f32, f32, i32, i32, f32]
+        L.an_rankpolish.restype = f32; L.an_rankpolish.argtypes = [P, i64, P, i32, P, P, P, P] + [i32] * 11 + [f32] * 6 + [i32] * 2 + [f32] * 4 + [P, P, i32, f32, i32, i32]
+        L.an_landmark_ranks.argtypes = [P, i64, i32, P, i32, P, i32]
+        L.an_tf_rank.argtypes = [P, i64, P, P, i32, P, i32, P, P, P, P] + [i32] * 5 + [f32] * 4 + [i32] * 2 + [f32] * 3 + [i32]
         L.an_snap.restype = i64; L.an_snap.argtypes = [P, P, P, P, P, f32]
         L.an_tf_near.argtypes = [i32, i64, P, P, i64, P, P, P, f64, f32, f32, P, i32]
         L.an_tf_refine.argtypes = [i64, P, P, P, i32, P, P, P, P, P, i32, i32, f32, f32, f32, i32]
@@ -149,6 +156,10 @@ class NativeLoop:
     def grouping(self, assign, kc, every):
         a = np.ascontiguousarray(assign, np.int32); cn = np.maximum(np.bincount(a, minlength=kc), 1).astype(np.float64)
         self._keep += [a, cn]; self.L.an_add_grouping(self.h, ptr(a), len(cn), ptr(cn), int(every))
+
+    def pull(self, g, h, w, dof, start):
+        """The long-range pull (_gpu_loop.py) from iteration `start` on; g, h float32 [n], read in place: the caller keeps h up to date."""
+        self._keep += [g, h]; self.L.an_pull(self.h, ptr(g), ptr(h), float(w), float(dof), int(start))
 
     def momentum(self, w):
         w = np.ascontiguousarray(w, np.float32); self.L.an_moms(self.h, ptr(w), len(w))

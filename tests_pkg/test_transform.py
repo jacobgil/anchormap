@@ -138,8 +138,9 @@ def test_three_components(device):
     before = m.embedding_.copy()
     assert np.array_equal(m.transform(Xn), Y) and np.array_equal(m.embedding_, before)
     np.testing.assert_allclose(m.transform(np.concatenate([Xn[100:], X[:5], 30.0 + Xn[:9], Xn[:7]]))[-7:], Y[:7], atol=1e-4)
-    assert m._cache['field'].split is not None and m._ref['polish'] is None
-    assert len(m._cache['windows'].R) == 1               # no window polish in 3-D: one cut of the map, for its scale
+    assert m._ref['polish'] is None
+    if 'cuda' not in m._cache:                           # the CUDA library keeps its own structures
+        assert m._cache['field'].split is not None and len(m._cache['windows'].R) == 1     # no window polish in 3-D: one cut of the map, for its scale
 
 
 def test_three_components_dense_clusters():

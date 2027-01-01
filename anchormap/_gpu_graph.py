@@ -7,10 +7,13 @@ import time
 
 import torch
 
+from anchormap import _coldstart
+
 
 class GraphRunner:
     def __init__(self):
         self.g = {}
+        self.made = []                   # every graph, also one whose recording failed
         self.seen = set()
         self.pool = torch.cuda.graph_pool_handle()
         self.n_capt = 0
@@ -27,7 +30,8 @@ class GraphRunner:
             fn()
             return
         t0 = time.perf_counter()
-        g = torch.cuda.CUDAGraph()
+        _coldstart.wait()                # nothing else may use the GPU from this process during a capture
+        g = torch.cuda.CUDAGraph(); self.made.append(g)
         # capture_begin / capture_end on a side stream (what torch.cuda.graph does, without its per-capture
         # gc.collect() and empty_cache(), which cost ~25 ms each here)
         if self.stream is None:
@@ -47,9 +51,11 @@ class GraphRunner:
         self.t_capt += time.perf_counter() - t0
 
     def close(self):
-        """Free the graphs and their memory pool (the closures that captured them form reference cycles)."""
+        """Free the graphs and give their memory back. PyTorch keeps the pool of a freed graph reserved until empty_cache(), later graphs
+        have pools of their own, and while a graph is recorded nothing can be given back: without this call the pools of all fits of a
+        process add up."""
         torch.cuda.synchronize()
-        for g in self.g.values():
+        for g in self.made:
             g.reset()
-        self.g.clear()
-        self.pool = None
+        self.g.clear(); self.made.clear(); self.pool = None
+        torch.cuda.empty_cache()

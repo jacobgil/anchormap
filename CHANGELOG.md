@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.5.0
+
+### Changed
+
+- **2-D maps change.** A fit gives a different map than 0.4.0 does with the same `random_state`; keep the fitted model, or 0.4.0,
+  where a map has to stay as it is. Perplexity and neighbours per point (30 and 90) rise to 60 and 180 between 5,000 and 20,000 points, unless
+  they are given. Learning rate and local refinement follow the number of points in the same range, exaggeration ends over
+  50 iterations instead of at once, and larger inputs get a weak long-range pull along the neighbour graph. The local refinement
+  has a finer second stage on larger inputs and a last step that raises neighbour recall at sizes from 1 to 120. While that step still
+  moves points far, a weak extra pull draws in close neighbours the layout left far apart. A weak global term, on the distances to 64
+  landmark points, keeps the step from moving single points against the layout of the whole; it is strongest up to 5,000 points. Both
+  engines do this.
+  3-D maps and the `'local'` preset keep their settings.
+- **New CUDA library for 2-D and 3-D fits at default settings.** On Linux x86-64 with an NVIDIA GPU, these fits and `transform` on 2-D and 3-D
+  maps run on a library of the package's own. It needs the NVIDIA driver, not PyTorch or Triton; a GPU machine without PyTorch now uses the
+  GPU for these fits, where it used the CPU before. API and defaults are the same, and `info_['engine']` says which engine ran
+  (`'cuda'`, `'triton'` or `'cpu'`). These go to the PyTorch / Triton engine as before, without any setting: the presets
+  `'global'` and `'local'`, any setting away from its default, more than 1,000,000 rows or 16,384 columns, `transform` with more than 240
+  neighbours per row, a process in which PyTorch works on another GPU than the first or that was forked after a GPU fit, and
+  machines where the library cannot start. `ANCHORMAP_CUDA_LIBRARY=0` switches it off. It has machine code for these NVIDIA generations:
+  Turing (sm75), Ampere (sm80, sm86), Ada (sm89), Hopper (sm90) and Blackwell (sm120, the GeForce RTX 50 series); only sm120 has been run
+  on real hardware. Any other GPU goes to the PyTorch / Triton engine, or to the CPU where PyTorch is not installed.
+  The library contains parts of NVIDIA's CUB (licence included in the package). `tools/build_cuda.sh` makes the GPU code. Maps of the two
+  GPU engines differ for the same seed, and neither repeats a map bit by bit.
+- **GPU memory.** With the CUDA library, a default fit of 1,000,000 x 50 (made-up data) holds 3.0 GB in 2-D and 2.0 GB in 3-D, where 0.4.0
+  holds about 7.6 and 6.9 GB on the same input (whole process, 10^9 bytes). Fits on the PyTorch / Triton engine need more in 2-D than in 0.4.0,
+  because of the longer neighbour lists.
+- The PyTorch / Triton engine's main loop, neighbour search and setup have new kernels and take less time. The CPU engine does more work
+  than before; its kernels are faster in turn, so that a fit takes about as long as it did.
+- `transform` places new rows with the new last step of the refinement as well, without its global term, which acts in `fit` only.
+- The first GPU fit of a process loads libraries in background threads.
+- The package carries compiled GPU kernels for Triton 3.3.0 with PyTorch 2.7 (NVIDIA architectures sm75, 80, 86, 89, 90 and 120; only sm120
+  has been run). With these versions the very first fit on a machine no longer waits for Triton to compile them; only two small
+  kernels of the neighbour weights are still compiled then (under half a second). With any other version,
+  or if a kernel is missing, Triton compiles as before. `tools/build_kernels.py` makes the files.
+
+### Fixed
+
+- `float64` and wide integer input is centred before it is converted to `float32`. Values far from zero (for example 1e8 plus small
+  differences) lost their differences before.
+- Very small or very large values (beyond 1e-9 or 1e9) are rescaled; they crashed the CPU engine or gave errors.
+- Input whose rows are all identical raises a `ValueError`; it crashed the CPU engine.
+- GPU engine, 2-D maps: partway through a fit, groups placed away from their data neighbours move to them. The grid of the repulsion
+  could keep its old box for a few iterations after that, and points outside it distorted the repulsion of all others, so that now and
+  then a map came out at about twice its scale with damaged neighbourhoods. The box now follows at once, and a point outside it counts
+  as one on its border. 0.4.0 is not affected with its default number of iterations; it can be with other values of `n_iter` or
+  `early_iters`.
+- GPU engine: a fit that ends with an error frees the memory of its CUDA graphs; before, PyTorch kept it reserved.
+
 ## 0.4.0
 
 ### New

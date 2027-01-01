@@ -1,9 +1,11 @@
-"""GPU engine setup pieces (PyTorch): PCA, kNN, affinities, e-means, centres-first start layout."""
+"""GPU engine setup pieces (PyTorch): PCA, kNN, affinities, centres-first start layout."""
 import math
 import os
 
 import numpy as np
 import torch
+
+from anchormap._gpu_kernels import smacof_2d
 
 
 def _pca(x, dim, basis=False):
@@ -59,14 +61,15 @@ def knn(x, k, chunk=4096, fast=True, extra=16):
 
 def _knn_fp16(x, k, chunk=4096, extra=16):
     """Candidates from one fp16 tensor-core GEMM per chunk (same 10-bit mantissa as TF32) on centred data scaled to
-    unit max norm, ranked by x_i.x_j - |x_j|^2 / 2 (the row term does not change the order); the k + extra best are
-    re-ranked with exact fp32 squared differences in a Triton kernel (no gathered [m, kc, D] temporaries).
+    unit max norm, ranked by x_i.x_j - |x_j|^2 / 2 (the row term does not change the order), written as the product
+    (x_i, 1).(x_j, -|x_j|^2 / 2) with widths padded to a multiple of 16; the k + extra best are re-ranked with exact fp32
+    squared differences in a Triton kernel (no gathered [m, kc, D] temporaries).
     MNIST 70k x 784: 0.68 -> 0.21 s, CIFAR-10 3.5x, identical neighbour sets up to ties.
     None when fp16 would lose precision (one point's norm >> the typical norm) or Triton is missing."""
     from anchormap._gpu_kernels import HAVE_TRITON
     if not HAVE_TRITON:
         return None
-    from anchormap._gpu_kernels import rerank
+    from anchormap._gpu_kernels import rerank, topk_rows
     n = x.shape[0]
     x = (x - x.mean(0)).contiguous().float()
     nrm = (x * x).sum(1).sqrt()
@@ -76,13 +79,15 @@ def _knn_fp16(x, k, chunk=4096, extra=16):
     xh = (x / scale).half()
     hsq = (xh.float() ** 2).sum(1).mul_(0.5).half()
     kc = min(n - 1, k + extra)
+    pad = lambda t: torch.nn.functional.pad(t, (0, -t.shape[1] % 16)).contiguous()
+    xj = pad(torch.cat([xh, -hsq[:, None]], 1)); xi = pad(torch.cat([xh, torch.ones_like(hsq)[:, None]], 1)); x = pad(x)
     idx = torch.empty(n, k, dtype=torch.long, device=x.device)
     dist = torch.empty(n, k, device=x.device)
     for s in range(0, n, chunk):
         e = min(n, s + chunk)
-        g = torch.addmm(-hsq[None, :], xh[s:e], xh.T)
+        g = xi[s:e] @ xj.T
         g[torch.arange(e - s), torch.arange(s, e)] = float('-inf')
-        i = g.topk(kc).indices
+        i = topk_rows(g, kc)
         del g
         dd = rerank(x, i, s)
         dd[i == torch.arange(s, e, device=x.device)[:, None]] = float('inf')
@@ -95,6 +100,7 @@ def knn_ivf(x, k, nlist=None, nprobe=8, seed=0, block=8192):
     """Approximate kNN with an inverted file on the GPU: points are bucketed by k-means cells; each
     cell's points are compared only with the members of the cell's ``nprobe`` nearest cells."""
     n = x.shape[0]
+    from anchormap._gpu_emeans import emeans
     nlist = nlist or int(4 * math.sqrt(n))
     sample = x[torch.randperm(n, device=x.device, generator=torch.Generator(device=x.device).manual_seed(seed))[:min(n, 64 * nlist)]]
     cen, _, _ = emeans(sample, nlist, epochs=4, seed=seed)
@@ -103,7 +109,7 @@ def knn_ivf(x, k, nlist=None, nprobe=8, seed=0, block=8192):
     sizes = torch.bincount(assign, minlength=nlist)
     starts = torch.cumsum(sizes, 0) - sizes
     probe = torch.cdist(cen, cen).topk(min(nprobe, nlist), largest=False).indices      # [nlist, nprobe]
-    idx = torch.empty(n, k, dtype=torch.long, device=x.device)
+    idx = torch.empty(n, k, dtype=torch.int32, device=x.device)            # int32: these lists are the largest arrays of a fit
     dist = torch.empty(n, k, device=x.device)
     starts_l, sizes_l, probe_l = starts.tolist(), sizes.tolist(), probe.tolist()
     for cell in range(nlist):
@@ -119,7 +125,7 @@ def knn_ivf(x, k, nlist=None, nprobe=8, seed=0, block=8192):
             v, j = d.topk(kk, largest=False)
             if kk < k:  # tiny candidate set: pad with the last neighbour
                 v = torch.cat([v, v[:, -1:].expand(-1, k - kk)], 1); j = torch.cat([j, j[:, -1:].expand(-1, k - kk)], 1)
-            idx[qa] = cand[j]; dist[qa] = v
+            idx[qa] = cand[j].int(); dist[qa] = v
     return idx, dist
 
 
@@ -219,7 +225,7 @@ SYM_BUCKET = 1 << 23      # edges per sort in symmetric_blend (larger inputs are
 
 def symmetric_blend(idx, w, n, b):
     """p_ij = (1 - b) (w_ij + w_ji) / 2 + b sqrt(w_ij w_ji) over the union of kNN edges, edges below 1e-3 x the
-    mean dropped: the two _symmetric_edges_sort calls ('mean', 'geo') with one sort. Returns (ei, ej, ew).
+    mean dropped: the two _symmetric_edges_sort calls ('mean', 'geo') with one sort. Returns (ei, ej, ew), int32 and float32.
 
     The keys i * n + j of both directions are sorted and reduced in ranges of rows i (about SYM_BUCKET edges each):
     the ranges hold disjoint keys, so the result is that of one global sort at a fraction of its memory."""
@@ -230,16 +236,16 @@ def symmetric_blend(idx, w, n, b):
     v = w.reshape(-1).float()
     P = max(1, -(-2 * E // SYM_BUCKET))
     rows_per = -(-n // P)
-    UK, SS, SQ = [], [], []
+    keys, vals = [], []
     for a in range(0, n, rows_per):
         z = min(n, a + rows_per)
         # edges out of rows [a, z) (a slice) and edges into them (their positions in the flat list)
-        fwd = torch.arange(a, z, device=dev).repeat_interleave(k) * n + flat[a * k:z * k]
+        fwd = torch.arange(a, z, device=dev).repeat_interleave(k) * n + flat[a * k:z * k].long()
         if P == 1:
             pos = torch.arange(E, device=dev)
         else:
             pos = ((flat >= a) & (flat < z)).nonzero().squeeze(1)
-        key = torch.cat([fwd, flat[pos] * n + torch.div(pos, k, rounding_mode='floor')])
+        key = torch.cat([fwd, flat[pos].long() * n + torch.div(pos, k, rounding_mode='floor')])
         src = torch.cat([torch.arange(a * k, z * k, device=dev), pos])
         del fwd, pos
         key, order = key.sort()
@@ -250,98 +256,25 @@ def symmetric_blend(idx, w, n, b):
         seg = (flag.cumsum(0, dtype=torch.int32) - 1)
         uk = key[flag]
         del key, flag
-        SS.append(torch.zeros(uk.numel(), device=dev).index_add_(0, seg, vv))
-        SQ.append(torch.zeros(uk.numel(), device=dev).index_add_(0, seg, vv * vv))
-        UK.append(uk)
-        del seg, vv, uk
-    uk = torch.cat(UK); del UK
-    ssum = torch.cat(SS); del SS
-    sq = torch.cat(SQ); del SQ
-    val = (1 - b) * (ssum * 0.5) + b * ((ssum * ssum - sq) / 2).clamp_min(0).sqrt()
-    del ssum, sq
-    keep = val > 1e-3 * float(val.mean())
-    uk = uk[keep]
-    return uk // n, uk % n, val[keep]
-
-
-def emeans(x, k, epochs=3, batch=4096, seed=0):
-    """Mini-batch k-means with EMA statistics (e-means style). No mass-based revival: a small,
-    distant cluster keeps its centre (see 'Two counterexamples for e-means'). Empty centres
-    (never assigned) are reseeded at the worst-fit points instead."""
-    g = torch.Generator(device=x.device).manual_seed(seed)
-    n = x.shape[0]
-    c = x[torch.randperm(n, device=x.device, generator=g)[:k]].clone()
-    N = torch.full((k,), 1e-10, device=x.device); S = c * N[:, None]
-    steps = epochs * max(1, n // batch); t = 0
-    for _ in range(epochs):
-        perm = torch.randperm(n, device=x.device, generator=g)
-        for s in range(0, n - batch + 1 if n >= batch else 1, batch):
-            b = x[perm[s:s + batch]]
-            a = torch.cdist(b, c).argmin(1)
-            cnt = torch.bincount(a, minlength=k).float()
-            sm = torch.zeros_like(c).index_add_(0, a, b)
-            alpha = 0.5 * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * t / steps))); t += 1
-            N = (1 - alpha) * N + alpha * cnt; S = (1 - alpha) * S + alpha * sm
-            c = S / N[:, None].clamp_min(1e-10)
-    # Final exact assignment and mean (Lloyd step), reseeding empty centres at the worst points.
-    a = torch.cat([torch.cdist(x[s:s + 8192], c).argmin(1) for s in range(0, n, 8192)])
-    cnt = torch.bincount(a, minlength=k)
-    if (cnt == 0).any():
-        err = torch.cat([((x[s:s + 8192] - c[a[s:s + 8192]]) ** 2).sum(1) for s in range(0, n, 8192)])
-        empty = torch.nonzero(cnt == 0).squeeze(1)
-        c[empty] = x[err.topk(len(empty)).indices]
-        a = torch.cat([torch.cdist(x[s:s + 8192], c).argmin(1) for s in range(0, n, 8192)])
-        cnt = torch.bincount(a, minlength=k)
-    c = torch.zeros_like(c).index_add_(0, a, x) / cnt.clamp_min(1)[:, None].float()
-    return c, a, cnt
-
-
-def emeans_multi(x, ks, seeds, epochs=3, batch=4096):
-    """Several independent emeans(x, k_j, seed=s_j) runs in lockstep (one batched cdist / scatter per step instead of
-    one small step per run): each run keeps its own generator, init and permutations, consumed in the same order, so
-    the result equals the sequential calls up to float ties. Returns [(c, a, cnt)] as emeans."""
-    J = len(ks); n, D = x.shape; dev = x.device; K = max(ks)
-    gens = [torch.Generator(device=dev).manual_seed(int(sd)) for sd in seeds]
-    C = torch.zeros(J, K, D, device=dev)
-    for j, (k, g) in enumerate(zip(ks, gens)):
-        C[j, :k] = x[torch.randperm(n, device=dev, generator=g)[:k]]
-    valid = torch.arange(K, device=dev)[None, :] < torch.as_tensor(ks, device=dev)[:, None]          # [J, K]
-    pad = torch.where(valid, 0.0, float('inf'))[:, None, :]
-    N = torch.full((J, K), 1e-10, device=dev); S = C * N[..., None]
-    steps = epochs * max(1, n // batch); t = 0
-    off = (torch.arange(J, device=dev) * K)[:, None]
-    for _ in range(epochs):
-        perms = torch.stack([torch.randperm(n, device=dev, generator=g) for g in gens])               # [J, n]
-        for s in range(0, n - batch + 1 if n >= batch else 1, batch):
-            pb = perms[:, s:s + batch]
-            B = x[pb]                                                                                # [J, b, D]
-            a = (torch.cdist(B, C) + pad).argmin(2)                                                  # [J, b]
-            fa = (a + off).reshape(-1)
-            cnt = torch.bincount(fa, minlength=J * K).float().view(J, K)
-            sm = torch.zeros(J * K, D, device=dev).index_add_(0, fa, B.reshape(-1, D)).view(J, K, D)
-            alpha = 0.5 * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * t / steps))); t += 1
-            N = (1 - alpha) * N + alpha * cnt; S = (1 - alpha) * S + alpha * sm
-            C = S / N[..., None].clamp_min(1e-10)
-    out = []
-    for j, k in enumerate(ks):
-        c = C[j, :k].contiguous()
-        a = torch.cat([torch.cdist(x[s:s + 8192], c).argmin(1) for s in range(0, n, 8192)])
-        cnt = torch.bincount(a, minlength=k)
-        if (cnt == 0).any():
-            err = torch.cat([((x[s:s + 8192] - c[a[s:s + 8192]]) ** 2).sum(1) for s in range(0, n, 8192)])
-            empty = torch.nonzero(cnt == 0).squeeze(1)
-            c[empty] = x[err.topk(len(empty)).indices]
-            a = torch.cat([torch.cdist(x[s:s + 8192], c).argmin(1) for s in range(0, n, 8192)])
-            cnt = torch.bincount(a, minlength=k)
-        c = torch.zeros_like(c).index_add_(0, a, x) / cnt.clamp_min(1)[:, None].float()
-        out.append((c, a, cnt))
-    return out
+        ssum = torch.zeros(uk.numel(), device=dev).index_add_(0, seg, vv)
+        sq = torch.zeros(uk.numel(), device=dev).index_add_(0, seg, vv * vv)
+        del seg, vv
+        keys.append(uk); vals.append((1 - b) * (ssum * 0.5) + b * ((ssum * ssum - sq) / 2).clamp_min(0).sqrt())
+        del uk, ssum, sq
+    least = 1e-3 * float(torch.cat(vals).mean())
+    keep = [v > least for v in vals]
+    ew = torch.cat([v[t] for v, t in zip(vals, keep)]); del vals
+    ei, ej = [], []
+    for t in keep:
+        uk = keys.pop(0)[t]; ei.append((uk // n).int()); ej.append((uk % n).int()); del uk
+    ei = torch.cat(ei)
+    return ei, torch.cat(ej), ew
 
 
 def _centre_geodesic(c, geo_k=10):
     """Geodesic distances between micro-centres (Isomap-style: shortest paths in their kNN graph). Disconnected
     components (e.g. COIL-20's separate rings): Euclidean distance times the median geodesic/Euclidean ratio.
-    All-pairs shortest paths by Floyd-Warshall on the GPU in float64 (same values as scipy's Dijkstra)."""
+    All-pairs shortest paths by Floyd-Warshall on the GPU (the values of scipy's Dijkstra, in float32)."""
     k_ = c.shape[0]
     dcc = torch.cdist(c.double(), c.double())
     kg = min(geo_k, k_ - 1)
@@ -354,7 +287,7 @@ def _centre_geodesic(c, geo_k=10):
     from anchormap._gpu_kernels import HAVE_TRITON
     if G.is_cuda and HAVE_TRITON:
         from anchormap._gpu_paths import floyd_warshall
-        G = floyd_warshall(G)
+        G = floyd_warshall(G.float()).double()
     else:
         for v in range(k_):
             G = torch.minimum(G, G[:, v:v + 1] + G[v:v + 1, :])
@@ -369,31 +302,22 @@ def smacof(d, y, weights=None, iters=300, fast=False):
     """Stress majorization (SMACOF) of the centre distances, from the classical-MDS start. Pair weights =
     product of the centres' point counts (big centres matter more), so it fits the data's distances."""
     start = y
+    if fast and weights is not None and y.is_cuda and y.shape[1] == 2 and int((weights > 0).sum()) > 2:
+        y = smacof_2d(d, y, weights, iters)
+        return y if torch.isfinite(y).all() else start
     d = d.double(); y = y.double()
     W = torch.ones_like(d) if weights is None else (weights[:, None] * weights[None, :]).double()
     W = W / W.mean(); W.fill_diagonal_(0)
     live = W.sum(1) > 0
+    idx = None
     if fast and weights is not None and not bool(live.all()) and int(live.sum()) > 2:
         # zero-weight points (empty centres) do not interact: solve on the others (the full problem's pseudo-inverse
         # gives the same positions for them and 0 for the empty ones) instead of a slow float64 pinv on the GPU
         idx = torch.nonzero(live).squeeze(1)
-        floor = 1e-6 * float(d.mean())
-        Wl = W[idx][:, idx]
-        V = -Wl.clone(); V.fill_diagonal_(0); V.diagonal().copy_(Wl.sum(1))
-        J = torch.full_like(V, 1.0 / V.shape[0])
-        Vp = torch.linalg.inv(V + J) - J
-        yl = y[idx]; dl = d[idx][:, idx]
-        if y.is_cuda and y.shape[1] == 2 and os.environ.get('ANCHOR_SMACOF_TRITON', '1') == '1':
-            from anchormap._gpu_kernels import smacof_loop_gpu
-            yl = smacof_loop_gpu(Wl * dl, Vp, yl, floor, iters)
-        else:
-            for _ in range(iters):
-                dy = torch.cdist(yl, yl).clamp_min(floor)
-                B = -Wl * dl / dy; B.fill_diagonal_(0); B.diagonal().copy_(-B.sum(1))
-                yl = Vp @ (B @ yl)
-        out = torch.zeros_like(y); out[idx] = yl
-        out = out.float()
-        return out if torch.isfinite(out).all() else start
+        W = W[idx][:, idx]; y = y[idx]
+    floor = 1e-6 * float(d.mean())
+    if idx is not None:
+        d = d[idx][:, idx]
     V = -W.clone(); V.fill_diagonal_(0); V.diagonal().copy_(W.sum(1))
     if fast and bool((W.sum(1) > 0).all()):
         # V is a connected graph Laplacian (all off-diagonal weights > 0): pinv(V) = inv(V + J/n) - J/n.
@@ -401,29 +325,66 @@ def smacof(d, y, weights=None, iters=300, fast=False):
         Vp = torch.linalg.inv(V + J) - J
     else:
         Vp = torch.linalg.pinv(V)
-    floor = 1e-6 * float(d.mean())
-    if fast and y.is_cuda and y.shape[1] == 2 and os.environ.get('ANCHOR_SMACOF_TRITON', '1') == '1':
-        from anchormap._gpu_kernels import HAVE_TRITON
-        if HAVE_TRITON:
-            # fused Triton iterations (torch's fp64 GEMMs with 2 columns dominate: ~0.65 -> ~0.05 ms / iter)
-            from anchormap._gpu_kernels import smacof_loop_gpu
-            y = smacof_loop_gpu(W * d, Vp, y, floor, iters).float()
-            return y if torch.isfinite(y).all() else start
     for _ in range(iters):
         dy = torch.cdist(y, y).clamp_min(floor)
         B = -W * d / dy; B.fill_diagonal_(0); B.diagonal().copy_(-B.sum(1))
         y = Vp @ (B @ y)
+    if idx is not None:
+        out = torch.zeros(len(live), y.shape[1], dtype=y.dtype, device=y.device); out[idx] = y; y = out
     y = y.float()
     return y if torch.isfinite(y).all() else start
 
 
 def classical_mds(d, dim):
     n = d.shape[0]
+    if n >= 128:
+        y = _leading_mds(d, dim)
+        if y is not None:
+            return y
     j = torch.eye(n, device=d.device) - 1.0 / n
     b = -0.5 * j @ (d ** 2) @ j
     val, vec = torch.linalg.eigh(b)
     val, vec = val.flip(0)[:dim], vec.flip(1)[:, :dim]
     return vec * val.clamp_min(0).sqrt()
+
+
+def _leading_mds(d, dim, block=16):
+    """Classical MDS by block power iteration on B^2 (B: the doubly centred -d^2 / 2) with a Rayleigh-Ritz step, instead of a
+    full eigendecomposition of B; None when the leading pairs have not converged."""
+    n = d.shape[0]; a = d.float().square(); r = a.mean(1, keepdim=True)
+    b = -0.5 * (a - r - r.T + a.mean()); tr = b.diagonal().abs().sum().clamp_min(1e-30); b = b / tr
+    b2 = b @ b; b2 = b2 / b2.diagonal().sum(); b4 = b2 @ b2; b4 = b4 / b4.diagonal().sum(); b8 = b4 @ b4
+    Q = torch.randn(n, block, device=d.device, generator=torch.Generator(device=d.device).manual_seed(7))
+
+    def orth(Q):            # one round trip of a block x block matrix
+        w, U = np.linalg.eigh((Q.T @ Q).double().cpu().numpy())
+        return Q @ torch.as_tensor(U / np.sqrt(np.maximum(w, 1e-12 * w[-1] + 1e-300)), dtype=torch.float32, device=Q.device)
+    for A in (b8, b8, b2, b2):          # 20 multiplications by b
+        Q = A @ Q; Q = orth(Q / Q.norm())
+    for more in range(4):               # another 24, up to three times
+        if more:
+            for A in (b8, b8, b8):
+                Q = A @ Q; Q = orth(Q / Q.norm())
+        Q = orth(Q)
+        BQ = b @ Q
+        w, U = np.linalg.eigh((Q.T @ BQ).double().cpu().numpy())
+        w, U = w[::-1][:dim].copy(), U[:, ::-1][:, :dim].copy()
+        U = torch.as_tensor(U, dtype=torch.float32, device=d.device); wt = torch.as_tensor(w, dtype=torch.float32, device=d.device)
+        V = Q @ U
+        if w[-1] > 0 and float((BQ @ U - V * wt).square().sum().sqrt()) < 1e-2 * w[-1]:
+            return V * (wt * tr).clamp_min(0).sqrt()            # b was divided by tr
+    return None
+
+
+def morton_order(y):
+    """The points of a map along a Morton curve: points close in this order are close on the map."""
+    lo = y.min(0).values
+    q = ((y - lo) / (y.max(0).values - lo).max().clamp_min(1e-30) * 16383).long().clamp_(0, 16383)
+
+    def spread(v):
+        v = (v | (v << 8)) & 0x00FF00FF; v = (v | (v << 4)) & 0x0F0F0F0F; v = (v | (v << 2)) & 0x33333333
+        return (v | (v << 1)) & 0x55555555
+    return (spread(q[:, 0]) | (spread(q[:, 1]) << 1)).int().argsort()
 
 
 def local_offsets(x, c, cy, assign, m, ridge=1e-2):

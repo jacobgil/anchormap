@@ -3,6 +3,7 @@ Triton kernels of the near sums of its repulsion field."""
 import numpy as np
 import torch
 
+from anchormap import _rank_sizes as S
 from anchormap import _transform as T
 from anchormap._gpu_setup import fuzzy_weights, perplexity_weights
 
@@ -296,6 +297,38 @@ def refine(y, idx, dist, yr, pol, win, wd):
     return y
 
 
+def rank_step(y, idx, yr, weight):
+    """_transform.rank_np on the GPU (weight: of the early pull). No matrix products: their rounding depends on how many rows there are."""
+    n = len(yr)
+    if n < 64 or len(y) == 0:
+        return y
+    a, _ = S.levels(idx.shape[1], n); K = a.discs[-1][0]; C = min(n, a.ranks + S.SLACK); dev = y.device
+    std = float(yr.std()); grid = T.rank_grid(std); y = (y / grid).round() * grid
+    cand = torch.cat([torch.cdist(y[s:s + 1024], yr, compute_mode='donot_use_mm_for_euclid_dist').topk(C, 1, largest=False).indices for s in range(0, len(y), 1024)])
+    size = torch.tensor([float(d[0]) for d in a.discs], device=dev)[:, None]; coef = torch.tensor([d[3] for d in a.discs], device=dev)[:, None]
+    band = torch.zeros(len(a.discs), a.ranks, device=dev)                               # [sizes, ranks], rows sum to 1
+    for q, (_, lo, hi, _) in enumerate(a.discs):
+        band[q, lo:hi + 1] = 1.0 / (hi - lo + 1)
+    coef = coef * (torch.arange(K, device=dev) < size)                                  # [sizes, K]
+    yn = yr[idx[:, :K]]; yc = yr[cand]; unit = S.CAP * std; lo, hi = a.room; near, early, half, share = S.early(a, n)
+    for t in range(S.STEPS):
+        d = y[:, None] - yc
+        r2, o = d.square().sum(2).clamp_min(1e-12).topk(a.ranks, 1, largest=False)
+        d = d.gather(1, o[:, :, None].expand(-1, -1, 2)); lg = r2.log()
+        e = y[:, None] - yn; rn = e.square().sum(2).clamp_min(1e-12)
+        u = rn[:, None] * torch.exp(-(lg[:, None] * band).sum(2))[:, :, None]                         # [m, sizes, K]
+        g = coef * (4 * u / (1 + u).square()) ** size
+        push = S.PUSH * (g.sum(2)[:, :, None] * band).sum(1); push[:, 0] += S.ENTROPY
+        pull = g.sum(1)
+        if t < early:
+            u = rn[:, :near] * torch.exp(-lg[:, lo:hi + 1].mean(1, keepdim=True))
+            pull[:, :near] += weight * u / (u + half) * (share * u).clamp_max(1.0)
+        f = ((2 * push / r2)[:, :, None] * d).sum(1) - ((2 * pull / rn)[:, :, None] * e).sum(1)
+        R = torch.exp(lg[:, lo:hi + 1].mean(1, keepdim=True) / 2); f = f * R
+        y = y + S.RATE * (1 - t / S.STEPS) * R.clamp_max(unit) * f / (1 + f.norm(dim=1, keepdim=True))
+    return y
+
+
 LOCAL_CHUNK = 8192     # rows of step 4 handled together (memory only)
 
 
@@ -336,5 +369,7 @@ def place(Z, ref, field, cache, n_iter, local=True):
                     y[t:e] = densest(y[t:e], idx[t:e], dist[t:e], yr, win, wd, None if flat else T.DENSE)
                     if flat and ref.get('polish'):
                         y[t:e] = refine(y[t:e], idx[t:e], dist[t:e], yr, ref['polish'], win, wd)
+                        if ref.get('rank'):
+                            y[t:e] = rank_step(y[t:e], idx[t:e], yr, ref['early'])
             I[s:s + CHUNK] = idx.cpu().numpy(); D[s:s + CHUNK] = dist.cpu().numpy(); Y[s:s + CHUNK] = y.cpu().numpy()
     return I, D, Y

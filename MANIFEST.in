@@ -1,3 +1,6 @@
 include README.md LICENSE CHANGELOG.md
 recursive-include anchormap/_native *.cpp *.hpp *.h *.inc *.md
+recursive-include anchormap/_kernels *.bin
+recursive-include cuda *.h *.cpp *.inc *.cu *.cuh *.fatbin *.sha256 *.md
+recursive-include tools *.py *.sh
 recursive-include tests_pkg *.py

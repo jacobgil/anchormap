@@ -76,8 +76,8 @@ The [project page](https://jacobgil.github.io/anchormap/) has the full tables an
 
 AnchorMap is t-SNE at its core, plus anchors that hold the large-scale layout:
 
-1. **Neighbour graph.** 90 nearest neighbours per point; the attraction weights mix t-SNE perplexity weights and
-   UMAP-style weights over the closest 15, half and half.
+1. **Neighbour graph.** 90 nearest neighbours per point (180 from 20,000 points); the attraction weights mix t-SNE perplexity weights and
+   UMAP-style weights over the closest 15, about half and half.
 2. **t-SNE forces.** Attraction along the graph, repulsion between all pairs through an FFT grid (exact pairs for small
    data), openTSNE's optimiser.
 3. **Groups.** E-means places about 1,000 micro-centres in the data and gathers them into groups of four sizes, which take
@@ -89,12 +89,14 @@ AnchorMap is t-SNE at its core, plus anchors that hold the large-scale layout:
 5. **Ramp in, then hold.** The anchors are off for the first 25 iterations while clusters form, ramp in over the next
    50, and stay on to the end of the 375 iterations.
 6. **Local refinement.** The finished map is refined in small overlapping windows. Points that are far apart in the data
-   repel each other more, which clears false neighbours.
+   repel each other more, which clears false neighbours. A last step then moves points a little so that each has more of
+   its data neighbours, from the first to the 120th, among its nearest points on the map.
 
 Each part was tested by removing it on the 71 datasets of the earlier benchmark; the
 [project page](https://jacobgil.github.io/anchormap/) has the table. Some parts are trade-offs: without the anchors the
-map ranks higher on neighbour recall and much lower on global distances. The GPU engine is PyTorch with Triton
-kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
+map ranks higher on neighbour recall and much lower on global distances. Fits at default settings, 2-D and 3-D, run
+on a CUDA library of the package's own (Linux on x86-64, no PyTorch needed); other GPU fits run on PyTorch with Triton
+kernels and CUDA graphs. The CPU engine is C++ with OpenMP.
 
 ## Parameters
 
@@ -102,15 +104,15 @@ kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
 |---|---|---|
 | `preset` | `'default'` | `'default'`, `'global'` (strongest global structure), `'local'` (plain t-SNE objective) |
 | `n_components` | 2 | 2 or 3 |
-| `device` | `'auto'` | `'cuda'`, `'cpu'` or `'auto'` (GPU when PyTorch with CUDA and Triton is available) |
-| `perplexity`, `n_neighbors` | 30, 90 | neighbourhood scale and neighbours per point |
+| `device` | `'auto'` | `'cuda'`, `'cpu'` or `'auto'` (the GPU when an engine for it is available) |
+| `perplexity`, `n_neighbors` | 30, 90 | neighbourhood scale and neighbours per point (2-D maps: rising to 60, 180 between 5,000 and 20,000 points) |
 | `global_weight` | 12 | strength of the anchors (21 in the `'global'` preset, 0 = off) |
 | `global_fade` | 0 | optional fade of the anchors over the end of the run |
 | `global_target` | `'sheet'` | `'sheet'`, `'euclidean'`, `'geodesic'`, `'test'` or `'auto'` |
 | `cluster_weight` | 0.5 | cluster-level anchors (0 = off) |
 | `rigid`, `heads` | 0, 0 | optional rigid cluster moves and MiCS heads (heads are GPU only) |
 | `n_iter`, `early_iters` | 350, 25 | main and early-exaggeration iterations |
-| `random_state` | 0 | the CPU engine is deterministic for a given seed and thread count |
+| `random_state` | 0 | the CPU engine is deterministic for a given seed and thread count; the GPU engines are not |
 
 ## New data
 
@@ -149,7 +151,10 @@ Two limits:
 ## Platforms
 
 Wheels for Linux (x86-64, ARM64), macOS (Apple silicon, Intel) and Windows (x86-64), Python 3.9 to 3.13. The CPU
-engine works everywhere. The GPU engine needs PyTorch with CUDA and Triton (tested on Linux).
+engine works everywhere. On Linux x86-64 the package brings its own CUDA library for 2-D and 3-D fits at default settings
+(NVIDIA driver, first GPU, up to a million rows; GPUs of the Turing, Ampere, Ada, Hopper and RTX 50 generations, of which
+only the last has been run). All other GPU fits, and the GPU on other systems, need PyTorch with CUDA and
+Triton (tested on Linux).
 
 ## Synthesises ideas from earlier work
 
