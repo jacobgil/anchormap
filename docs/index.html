@@ -247,7 +247,7 @@ from anchormap import AnchorMap
 Y = AnchorMap().fit_transform(X)            # 2-D
 Y3 = AnchorMap(n_components=3).fit_transform(X)
 Y = AnchorMap(preset='global').fit_transform(X)</pre>
-  <p class="note">X is an array of shape (n_samples, n_features). On Linux x86-64 with an NVIDIA GPU (Turing or newer), 2-D fits at default settings run on the package's own CUDA library and need only the NVIDIA driver, up to a million points and 16,384 columns. Other GPU fits (3-D maps, changed settings, larger data, Windows, older GPUs) need PyTorch with CUDA and Triton. Without either, the CPU engine runs; it gives the same result for a given seed and thread count every time. On the GPU the same seed can give a slightly different map, which may also come out mirrored or rotated; use the CPU engine when you need an identical map every time. Wheels for Linux, macOS and Windows.</p>
+  <p class="note">X is an array of shape (n_samples, n_features). On Linux x86-64 with an NVIDIA GPU (Turing or newer), fits at default settings, 2-D and 3-D, run on the package's own CUDA library and need only the NVIDIA driver, up to a million points and 16,384 columns. Other GPU fits (changed settings, larger data, Windows, older GPUs) need PyTorch with CUDA and Triton. Without either, the CPU engine runs; it gives the same result for a given seed and thread count every time. On the GPU the same seed can give a slightly different map, which may also come out mirrored or rotated; use the CPU engine when you need an identical map every time. Wheels for Linux, macOS and Windows.</p>
  </div>
  <div>
   <h3 style="margin-bottom:12px">Presets and main settings</h3>
@@ -286,7 +286,7 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
   <div class="rankrow"><div id="rankPlot"></div>
   <p class="note" style="margin:6px 0 30px"><span id="rankAxis"></span> Local is the mean rank over LCMC, 10-NN recall, trustworthiness and continuity; global over distance correlation, DEMaP and class-centre order. The overall rank, over all seven, is in the table below.</p></div>
   <h3 style="margin-bottom:6px">Datasets won, of 179</h3>
-  <p class="note" style="margin:0 0 8px">How often AnchorMap scores higher than each of five other methods. It keeps more neighbours (LCMC) than each of them on at least 163 of 179 datasets. It has the highest mean on every score except continuity, where four methods are higher. Some leads are small. On distance correlation the two nearest methods are ahead on 87 and 93 of the 179 datasets, and one of them has the better average rank there (2.48 against 2.58). On class-centre order the next method's mean is 0.837 against 0.841.</p>
+  <p class="note" style="margin:0 0 8px">How often AnchorMap scores higher than each of five other methods. It keeps more neighbours (LCMC) than each of them on at least 163 of 179 datasets. It has the highest mean on every score except continuity, where four methods are higher. Some leads are small. On distance correlation the two nearest methods are ahead on 87 and 94 of the 179 datasets, and one of them has the better average rank there (2.48 against 2.58). On class-centre order the next method's mean is 0.837 against 0.842.</p>
   <div class="scroll"><table id="winTab" class="wt"></table></div>
  </div>
  <div class="rows" id="wins" style="display:none;align-content:start;max-width:760px;margin-bottom:28px"></div>
@@ -300,15 +300,15 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
  <div class="sec-head">
   <h2 id="spTitle">Fast on CPU and GPU</h2>
   <p>Warm runs (the second fit in a process). GPU: one RTX 5070 Ti. CPU: 4 threads for AnchorMap, 4 or 6 for the other methods. Time includes the neighbour search and moving the data to the GPU.</p>
-  <p>AnchorMap takes 0.17 s on the GPU and 2.9 s on the CPU (medians over the ten datasets). The first GPU fit of a new process takes 0.38 s from the start of Python to the finished map; it does not load PyTorch.</p>
+  <p>AnchorMap takes 0.17 s on the GPU and 2.9 s on the CPU (medians over the ten datasets); a 3-D map takes 0.27 s on the GPU. The first GPU fit of a new process takes 0.39 s from the start of Python to the finished map; it does not load PyTorch.</p>
  </div>
  <div class="two">
   <div><div class="rows" id="spRows"></div></div>
   <div>
    <h3 style="margin-bottom:10px">Scaling</h3>
-   <div class="scroll"><table id="scale"><thead><tr><th>Points</th><th>GPU</th><th>CPU, 4 threads</th></tr></thead>
-   <tbody><tr><td>100,000</td><td>0.47 s</td><td>13 s</td></tr><tr><td>300,000</td><td>2.0 s</td><td>47 s</td></tr><tr><td>1,000,000</td><td>9.3 s</td><td>175 s</td></tr></tbody></table></div>
-   <p class="note">Mixture of 20 Gaussians in 50 dimensions, one fit each after a small warm-up (<code>bench/scaling.py</code>). During the 1M GPU fit the process holds up to 8.0 GB of GPU memory, more than version 0.4.0 (5.7 GB); measured in a separate run (<code>bench/gpu_memory.py</code>). The CPU runs had a 12 GB memory limit.</p>
+   <div class="scroll"><table id="scale"><thead><tr><th>Points</th><th>GPU</th><th>GPU, 3-D</th><th>CPU, 4 threads</th></tr></thead>
+   <tbody><tr><td>100,000</td><td>0.44 s</td><td>1.2 s</td><td>13 s</td></tr><tr><td>300,000</td><td>1.8 s</td><td>4.8 s</td><td>47 s</td></tr><tr><td>1,000,000</td><td>8.9 s</td><td>22 s</td><td>175 s</td></tr></tbody></table></div>
+   <p class="note">Mixture of 20 Gaussians in 50 dimensions, one fit each after a small warm-up (<code>bench/scaling.py</code>). During the 1M GPU fit the process holds up to 3.0 GB of GPU memory in 2-D and 2.0 GB in 3-D (version 0.4.0: about 7.6 and 6.9 GB; <code>bench/gpu_memory.py</code>). The CPU runs had a 12 GB memory limit.</p>
   </div>
  </div>
 </div></section>
@@ -340,7 +340,7 @@ Y_new = model.transform(X_new)  # the fitted map does not move
 Y_new, novelty = model.transform(X_new, return_novelty=True)</pre>
    <p class="note" style="margin:8px 0 18px"><code>model.transform(X)</code> on the fitted data returns <code>model.embedding_</code>. A fitted model can be pickled.</p>
    <div class="figs">
-    <div class="fig1"><b>0.456</b><span>10-NN recall of rows placed by <code>transform</code>. The same rows reach 0.483 when the map is fitted again with them included. Mean of 12 datasets, a random 10 % of the rows set aside each time.</span></div>
+    <div class="fig1"><b>0.457</b><span>10-NN recall of rows placed by <code>transform</code>. The same rows reach 0.480 when the map is fitted again with them included. Mean of 12 datasets, a random 10 % of the rows set aside each time.</span></div>
     <div class="fig1"><b>0.99</b><span>median AUROC of the novelty score at flagging rows of a kind the map was never fitted on, over 11 datasets (range 0.70 to 1.00). Example: fit on handwritten digits without any 4s, then place 4s. The score flags 180 of the 181.</span></div>
    </div>
    <p style="margin-top:18px"><b>Two limits.</b> A row unlike anything in the fitted data is still placed, beside its nearest fitted points, and can sit inside a group it does not belong to. Ask for the novelty score: it is about 1 for rows like the fitted data and grows the less a row resembles them. Compare it with the scores of rows you know to be ordinary, since no single threshold suits every dataset. And new data must be prepared like the fitted data: the same columns in the same order, the same scaling, normalisation or upstream model.</p>
@@ -351,7 +351,7 @@ Y_new, novelty = model.transform(X_new, return_novelty=True)</pre>
 <section class="band" id="how"><div class="wrap">
  <div class="sec-head">
   <h2>t-SNE, plus anchors that hold the large-scale layout</h2>
-  <p>Six parts; the ablation table below shows what changing each one does. Each iteration is linear in the number of points. The GPU and the CPU engine run the same recipe: the package's own CUDA kernels on the GPU, C++ with OpenMP on the CPU; their mean scores over the 180 datasets differ by at most 0.005.</p>
+  <p>Six parts; the ablation table below shows what changing each one does. Each iteration is linear in the number of points. The GPU and the CPU engine run the same recipe: the package's own CUDA kernels on the GPU, C++ with OpenMP on the CPU; their mean scores over the 180 datasets differ by at most 0.006.</p>
   <p>New to dimensionality reduction? <a href="https://jacobgil.github.io/mapping-high-dimensional-data/">This short film</a> covers the history from PCA to AnchorMap.</p>
  </div>
  <div class="formbox" id="formBox">
@@ -643,6 +643,7 @@ async function pairsHero(idx) {
   });
   galTiles.forEach(g => { g.v = mapView(g.t.querySelector('canvas'), {small: true, onPick: k => { galTiles.forEach(x => { x.v.probe = k; x.v.draw(); }); }}); g.v.meth = g.m; });
   $('#galN').textContent = '';
+  idx.datasets.sort((a, b) => (b.key === 'pbmc3k') - (a.key === 'pbmc3k'));   // the gallery opens on the first
   $('#galData').innerHTML = idx.datasets.map((d, i) => `<button class="chip" aria-pressed="${i === 0}" data-k="${d.key}">${esc(d.title)}</button>`).join('');
   async function galLoad(k) {
     const d = idx.datasets.find(x => x.key === k), e = prep(await getJ(`why/gallery/${k}.json`));
@@ -655,7 +656,7 @@ async function pairsHero(idx) {
   }
   $('#galData').onclick = ev => { const b = ev.target.closest('button'); if (!b) return;
     $('#galData').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b)); galLoad(b.dataset.k); };
-  const g0 = idx.datasets.find(d => d.key === 'mnist') || idx.datasets[0];
+  const g0 = idx.datasets[0];
   $('#galData').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x.dataset.k === g0.key));
   galLoad(g0.key);
 })();
