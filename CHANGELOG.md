@@ -24,8 +24,8 @@
   on real hardware. Any other GPU goes to the PyTorch / Triton engine, or to the CPU where PyTorch is not installed.
   The library contains parts of NVIDIA's CUB (licence included in the package). `tools/build_cuda.sh` makes the GPU code. Maps of the two
   GPU engines differ for the same seed, and neither repeats a map bit by bit.
-- **GPU memory.** With the CUDA library, a default fit of 1,000,000 x 50 (made-up data) holds 2.9 GB in 2-D and 2.0 GB in 3-D, where 0.4.0
-  holds 6.8 and 6.5 GB on the same input (whole process, 10^9 bytes). Fits on the PyTorch / Triton engine need more in 2-D than in 0.4.0,
+- **GPU memory.** With the CUDA library, a default fit of 1,000,000 x 50 (made-up data) holds 3.0 GB in 2-D and 2.0 GB in 3-D, where 0.4.0
+  holds about 7.6 and 6.9 GB on the same input (whole process, 10^9 bytes). Fits on the PyTorch / Triton engine need more in 2-D than in 0.4.0,
   because of the longer neighbour lists.
 - The PyTorch / Triton engine's main loop, neighbour search and setup have new kernels and take less time. The CPU engine does more work
   than before; its kernels are faster in turn, so that a fit takes about as long as it did.
