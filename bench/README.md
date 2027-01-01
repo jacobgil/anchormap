@@ -8,7 +8,8 @@ default settings were chosen on 71 of the 180 datasets (`datasets71.txt`).
 The versions of all methods are listed under Methods.
 
 - `results/scores.csv`: one row per dataset and method, the 7 scores below. `anchormap` is AnchorMap at its defaults
-  (GPU engine).
+  on the GPU: its CUDA library made 178 maps, and its PyTorch engine the two whose data has more than 16,384 columns
+  (`nx_stl10` and `d2_tab_tcga`).
 - `results/timing_warm.csv`: warm timings in seconds (see Speed).
 
 ## The scores

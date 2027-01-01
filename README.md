@@ -16,7 +16,7 @@ By Jacob Gildenblat and Jens Pahnke.
 
 ```bash
 pip install anchormap            # or: uv add anchormap
-pip install "anchormap[gpu]"     # adds PyTorch for the GPU engine
+pip install "anchormap[gpu]"     # adds PyTorch, for 3-D maps and changed settings on the GPU
 ```
 
 ```python
@@ -53,25 +53,25 @@ trustworthiness, continuity; global: distance Spearman, DEMaP, class-centre orde
 
 | method | LCMC | 10-NN recall | trust | continuity | distance Spearman | DEMaP | class-centre order | rank: all / local / global |
 |---|---|---|---|---|---|---|---|---|
-| **AnchorMap** | **0.481** | **0.464** | **0.960** | 0.954 | **0.781** | **0.749** | 0.834 | **3.14** / **3.03** / **3.28** |
-| MERIDIAN | 0.463 | 0.447 | 0.955 | 0.957 | 0.774 | 0.742 | 0.831 | 3.53 / 3.53 / 3.51 |
-| NCVis+ | 0.379 | 0.391 | 0.956 | 0.951 | 0.739 | 0.704 | **0.837** | 5.43 / 6.28 / 4.30 |
+| **AnchorMap** | **0.481** | **0.464** | **0.960** | 0.954 | **0.780** | **0.748** | **0.841** | **3.15** / **3.06** / **3.27** |
+| MERIDIAN | 0.463 | 0.447 | 0.955 | 0.957 | 0.774 | 0.742 | 0.831 | 3.52 / 3.53 / 3.49 |
+| NCVis+ | 0.379 | 0.391 | 0.956 | 0.951 | 0.739 | 0.704 | 0.837 | 5.44 / 6.28 / 4.31 |
 | DREAMS | 0.415 | 0.418 | 0.957 | 0.948 | 0.613 | 0.625 | 0.802 | 6.23 / 5.34 / 7.41 |
-| t-SNE (openTSNE) | 0.428 | 0.424 | 0.959 | 0.949 | 0.502 | 0.581 | 0.687 | 7.02 / 4.27 / 10.69 |
-| UMAP | 0.280 | 0.303 | 0.925 | 0.958 | 0.478 | 0.614 | 0.633 | 9.10 / 8.11 / 10.43 |
-| PaCMAP | 0.256 | 0.276 | 0.917 | 0.947 | 0.526 | 0.595 | 0.721 | 10.14 / 10.35 / 9.86 |
-| PCA | 0.099 | 0.110 | 0.813 | 0.930 | 0.690 | 0.629 | 0.816 | 10.41 / 13.81 / 5.88 |
+| t-SNE (openTSNE) | 0.428 | 0.424 | 0.959 | 0.949 | 0.502 | 0.581 | 0.687 | 7.01 / 4.25 / 10.68 |
+| UMAP | 0.280 | 0.303 | 0.925 | 0.958 | 0.478 | 0.614 | 0.633 | 9.10 / 8.10 / 10.43 |
+| PaCMAP | 0.256 | 0.276 | 0.917 | 0.947 | 0.526 | 0.595 | 0.721 | 10.14 / 10.35 / 9.87 |
+| PCA | 0.099 | 0.110 | 0.813 | 0.930 | 0.690 | 0.629 | 0.816 | 10.41 / 13.80 / 5.89 |
 
 Bold marks the best of the 15 methods; the highest continuity, 0.960, belongs to TorchDR UMAP, which is not listed here.
 AnchorMap's default settings were chosen on 71 of the 180 datasets. All scores, the
 scripts and the commands to reproduce them are in [`bench/`](bench/README.md).
 Versions: AnchorMap 0.5.0, openTSNE 1.0.2 (t-SNE), umap-learn 0.5.6, pacmap 0.8.0 (PaCMAP and LocalMAP), trimap 1.1.4, phate 1.0.11, umato 1.0.0, DREAMS (branch tp), NCVis+ (commit e2d6af1), MERIDIAN 0.31.1, cuML 26.10.0 (UMAP and t-SNE), TorchDR 0.5 (UMAP), scikit-learn 1.4.2 (PCA).
 
-Speed, warm (the second fit in a process), median over 10 datasets of 1,440 to 100,000 points: AnchorMap 0.22 s on a GPU
+Speed, warm (the second fit in a process), median over 10 datasets of 1,440 to 100,000 points: AnchorMap 0.17 s on a GPU
 (RTX 5070 Ti; cuML UMAP 0.34 s, MERIDIAN 0.45 s, cuML t-SNE 0.61 s) and 2.9 s on 4 CPU threads (on 4 or 6 threads: NCVis+ 1.9 s,
-MERIDIAN 6.9 s, UMAP 12 s, openTSNE 38 s). MNIST (70,000 points): 0.74 s on the GPU, 9.4 s on the CPU. The first GPU
-fit of a new process also loads PyTorch: 2.3 s from start to finished map. A fit of a million points (50 columns)
-peaks at 6.6 GB of GPU memory.
+MERIDIAN 6.8 s, UMAP 12 s, openTSNE 38 s). MNIST (70,000 points): 0.59 s on the GPU, 9.6 s on the CPU. The first GPU
+fit of a new process takes 0.38 s from the start of Python to the finished map, without loading PyTorch. During a fit of a million points (50
+columns) the process holds up to 8.0 GB of GPU memory (version 0.4.0: 5.7 GB).
 
 The [project page](https://jacobgil.github.io/anchormap/) has the full tables and a 17-dataset gallery.
 
@@ -97,8 +97,8 @@ AnchorMap is t-SNE at its core, plus anchors that hold the large-scale layout:
    neighbours nearby, at neighbourhood sizes from 1 to 120; a weak pull on 64 landmarks keeps it from disturbing the layout.
 
 The parts were tested by changing them one at a time, on 71 of the datasets; the
-[project page](https://jacobgil.github.io/anchormap/) has the table (measured on 0.4.0, to be rerun). Some parts are trade-offs: without the anchors the
-map ranks higher on neighbour recall and much lower on global distances. The GPU engine is PyTorch with Triton kernels and CUDA graphs; the CPU engine is C++ with OpenMP.
+[project page](https://jacobgil.github.io/anchormap/) has the table. Some parts are trade-offs: without the anchors the
+map ranks higher on neighbour recall and much lower on global distances. On the GPU, 2-D fits at default settings run on a CUDA library of the package's own (Linux on x86-64, no PyTorch needed); other GPU fits run on PyTorch with Triton kernels and CUDA graphs. The CPU engine is C++ with OpenMP.
 
 ## Parameters
 
@@ -106,7 +106,7 @@ map ranks higher on neighbour recall and much lower on global distances. The GPU
 |---|---|---|
 | `preset` | `'default'` | `'default'`, `'global'` (strongest global structure), `'local'` (plain t-SNE objective) |
 | `n_components` | 2 | 2 or 3 |
-| `device` | `'auto'` | `'cuda'`, `'cpu'` or `'auto'` (GPU when PyTorch with CUDA and Triton is available) |
+| `device` | `'auto'` | `'cuda'`, `'cpu'` or `'auto'` (the GPU when an engine for it is available) |
 | `perplexity`, `n_neighbors` | 30, 90 | neighbourhood scale and neighbours per point (2-D maps: rising to about 60, 180 between 5,000 and 20,000 points) |
 | `global_weight` | 12 | strength of the anchors (21 in the `'global'` preset, 0 = off) |
 | `global_fade` | 0 | optional fade of the anchors over the end of the run |
@@ -114,7 +114,7 @@ map ranks higher on neighbour recall and much lower on global distances. The GPU
 | `cluster_weight` | 0.5 | cluster-level anchors (0 = off) |
 | `rigid`, `heads` | 0, 0 | optional rigid cluster moves and MiCS heads (heads are GPU only) |
 | `n_iter`, `early_iters` | 350, 25 | main and early-exaggeration iterations |
-| `random_state` | 0 | the CPU engine is deterministic for a given seed and thread count |
+| `random_state` | 0 | the CPU engine repeats a map exactly for a given seed and thread count; on the GPU the same seed can give a slightly different map, which may also come out mirrored or rotated, so use the CPU engine when you need an identical map every time |
 
 ## New data
 
@@ -153,7 +153,10 @@ Two limits:
 ## Platforms
 
 Wheels for Linux (x86-64, ARM64), macOS (Apple silicon, Intel) and Windows (x86-64), Python 3.9 to 3.13. The CPU
-engine works everywhere. The GPU engine needs PyTorch with CUDA and Triton (tested on Linux).
+engine works everywhere. On Linux x86-64 the package brings its own CUDA library for 2-D fits at default settings
+(NVIDIA driver, first GPU, up to a million rows and 16,384 columns; GPUs of the Turing, Ampere, Ada, Hopper and RTX 50 generations, of which
+only the last has been run). All other GPU fits, and the GPU on other systems, need PyTorch with CUDA and
+Triton (tested on Linux).
 
 ## Synthesises ideas from earlier work
 

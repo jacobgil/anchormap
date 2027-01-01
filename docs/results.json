@@ -130,13 +130,13 @@
     "centroid_spearman": 0.8311800740740741
    },
    "AnchorMap": {
-    "lcmc_raw": 0.48115905027932965,
-    "trust": 0.9600948044692736,
-    "cont": 0.9540156424581006,
-    "knn10": 0.46380307262569836,
-    "spearman": 0.7806050837988826,
-    "demap": 0.7488771508379889,
-    "centroid_spearman": 0.8336082222222222
+    "lcmc_raw": 0.4814025698324022,
+    "trust": 0.960008156424581,
+    "cont": 0.9541175418994413,
+    "knn10": 0.46408391061452514,
+    "spearman": 0.7795532960893855,
+    "demap": 0.7483113966480448,
+    "centroid_spearman": 0.8405374074074073
    }
   }
  },
@@ -174,231 +174,231 @@
   ],
   "rows": {
    "AnchorMap": {
-    "LCMC": 1.15363,
-    "trust": 2.01676,
-    "cont": 7.72067,
-    "kNN10": 1.21788,
-    "Spear": 2.49162,
-    "DEMaP": 2.60615,
-    "centr": 4.74815,
-    "local": 3.02723,
-    "global": 3.28197,
-    "all": 3.13641
+    "LCMC": 1.16201,
+    "trust": 2.04469,
+    "cont": 7.81564,
+    "kNN10": 1.21508,
+    "Spear": 2.57542,
+    "DEMaP": 2.69832,
+    "centr": 4.54444,
+    "local": 3.05936,
+    "global": 3.27273,
+    "all": 3.1508
    },
    "cuml_tsne": {
     "LCMC": 7.07263,
     "trust": 7.76536,
-    "cont": 9.37989,
+    "cont": 9.3743,
     "kNN10": 6.8324,
     "Spear": 11.77095,
     "DEMaP": 11.77654,
-    "centr": 12.1963,
-    "local": 7.76257,
-    "global": 11.91459,
-    "all": 9.54201
+    "centr": 12.18889,
+    "local": 7.76117,
+    "global": 11.91212,
+    "all": 9.54015
    },
    "cuml_umap": {
     "LCMC": 8.87709,
-    "trust": 9.65922,
-    "cont": 4.03352,
+    "trust": 9.65363,
+    "cont": 4.02793,
     "kNN10": 9.0419,
     "Spear": 10.47486,
-    "DEMaP": 7.73743,
-    "centr": 9.35556,
-    "local": 7.90293,
-    "global": 9.18928,
-    "all": 8.45423
+    "DEMaP": 7.74302,
+    "centr": 9.38148,
+    "local": 7.90014,
+    "global": 9.19979,
+    "all": 8.45713
    },
    "dreams": {
     "LCMC": 4.26816,
-    "trust": 3.78771,
-    "cont": 9.01397,
+    "trust": 3.77933,
+    "cont": 9.00279,
     "kNN10": 4.30447,
-    "Spear": 7.29609,
-    "DEMaP": 9.0,
-    "centr": 5.93704,
-    "local": 5.34358,
-    "global": 7.41104,
-    "all": 6.22963
+    "Spear": 7.28492,
+    "DEMaP": 8.98883,
+    "centr": 5.96667,
+    "local": 5.33869,
+    "global": 7.41347,
+    "all": 6.22788
    },
    "localmap": {
     "LCMC": 8.39106,
-    "trust": 7.03352,
+    "trust": 7.05587,
     "cont": 12.13408,
     "kNN10": 8.21508,
     "Spear": 11.52514,
     "DEMaP": 12.27933,
-    "centr": 10.73704,
-    "local": 8.94344,
-    "global": 11.51384,
-    "all": 10.04504
+    "centr": 10.74074,
+    "local": 8.94902,
+    "global": 11.51507,
+    "all": 10.04876
    },
    "meridian": {
-    "LCMC": 2.11173,
+    "LCMC": 2.12291,
     "trust": 3.30726,
-    "cont": 6.31006,
-    "kNN10": 2.40782,
-    "Spear": 2.52514,
-    "DEMaP": 2.90503,
-    "centr": 5.11111,
-    "local": 3.53422,
-    "global": 3.51376,
-    "all": 3.52545
+    "cont": 6.28771,
+    "kNN10": 2.42179,
+    "Spear": 2.48045,
+    "DEMaP": 2.88268,
+    "centr": 5.10741,
+    "local": 3.53492,
+    "global": 3.49018,
+    "all": 3.51574
    },
    "ncvisplus": {
-    "LCMC": 5.5838,
-    "trust": 4.46648,
-    "cont": 9.69553,
+    "LCMC": 5.57542,
+    "trust": 4.45531,
+    "cont": 9.72067,
     "kNN10": 5.3743,
-    "Spear": 2.84916,
-    "DEMaP": 4.89385,
-    "centr": 5.14444,
-    "local": 6.28003,
-    "global": 4.29582,
-    "all": 5.42965
+    "Spear": 2.85475,
+    "DEMaP": 4.87709,
+    "centr": 5.19259,
+    "local": 6.28142,
+    "global": 4.30815,
+    "all": 5.43573
    },
    "pacmap": {
     "LCMC": 11.08939,
-    "trust": 10.43575,
-    "cont": 8.80726,
+    "trust": 10.44134,
+    "cont": 8.7933,
     "kNN10": 11.08659,
     "Spear": 10.12849,
-    "DEMaP": 10.23464,
-    "centr": 9.21481,
-    "local": 10.35475,
-    "global": 9.85931,
-    "all": 10.14242
+    "DEMaP": 10.24581,
+    "centr": 9.22222,
+    "local": 10.35265,
+    "global": 9.86551,
+    "all": 10.14388
    },
    "pca": {
     "LCMC": 14.57542,
     "trust": 14.40782,
-    "cont": 11.71229,
+    "cont": 11.68436,
     "kNN10": 14.53073,
-    "Spear": 4.15084,
-    "DEMaP": 8.34078,
-    "centr": 5.14444,
-    "local": 13.80656,
-    "global": 5.87869,
-    "all": 10.4089
+    "Spear": 4.13408,
+    "DEMaP": 8.3352,
+    "centr": 5.1963,
+    "local": 13.79958,
+    "global": 5.88852,
+    "all": 10.40913
    },
    "phate": {
     "LCMC": 12.73184,
     "trust": 13.54469,
-    "cont": 9.63408,
+    "cont": 9.64525,
     "kNN10": 13.08939,
     "Spear": 9.60894,
-    "DEMaP": 7.39106,
-    "centr": 9.14815,
-    "local": 12.25,
-    "global": 8.71605,
-    "all": 10.73545
+    "DEMaP": 7.38547,
+    "centr": 9.17778,
+    "local": 12.25279,
+    "global": 8.72406,
+    "all": 10.74048
    },
    "torchdr_umap": {
     "LCMC": 6.93855,
     "trust": 8.22905,
-    "cont": 3.86872,
+    "cont": 3.8743,
     "kNN10": 7.18994,
     "Spear": 10.10335,
-    "DEMaP": 8.13408,
-    "centr": 8.79259,
-    "local": 6.55656,
-    "global": 9.01001,
-    "all": 7.60804
+    "DEMaP": 8.10615,
+    "centr": 8.7963,
+    "local": 6.55796,
+    "global": 9.00193,
+    "all": 7.60538
    },
    "trimap": {
     "LCMC": 11.2095,
     "trust": 10.7514,
     "cont": 5.70391,
     "kNN10": 11.09218,
-    "Spear": 8.2905,
+    "Spear": 8.28492,
     "DEMaP": 7.69274,
-    "centr": 6.61852,
+    "centr": 6.63333,
     "local": 9.68925,
-    "global": 7.53392,
-    "all": 8.76553
+    "global": 7.537,
+    "all": 8.76685
    },
    "tsne": {
-    "LCMC": 3.22626,
-    "trust": 2.75419,
-    "cont": 7.93575,
-    "kNN10": 3.17598,
+    "LCMC": 3.21508,
+    "trust": 2.72346,
+    "cont": 7.91061,
+    "kNN10": 3.1648,
     "Spear": 11.01676,
-    "DEMaP": 10.70391,
-    "centr": 10.34444,
-    "local": 4.27304,
-    "global": 10.68837,
-    "all": 7.02247
+    "DEMaP": 10.68715,
+    "centr": 10.34074,
+    "local": 4.25349,
+    "global": 10.68155,
+    "all": 7.00837
    },
    "umap": {
     "LCMC": 9.23464,
     "trust": 8.92458,
-    "cont": 5.1676,
+    "cont": 5.13966,
     "kNN10": 9.10056,
     "Spear": 11.25419,
-    "DEMaP": 9.21508,
-    "centr": 10.81111,
-    "local": 8.10684,
-    "global": 10.42679,
-    "all": 9.10111
+    "DEMaP": 9.22346,
+    "centr": 10.81481,
+    "local": 8.09986,
+    "global": 10.43082,
+    "all": 9.09884
    },
    "umato": {
     "LCMC": 13.53631,
     "trust": 12.9162,
-    "cont": 8.88268,
+    "cont": 8.88547,
     "kNN10": 13.34078,
-    "Spear": 6.51397,
-    "DEMaP": 7.08939,
+    "Spear": 6.50279,
+    "DEMaP": 7.07821,
     "centr": 6.6963,
-    "local": 12.16899,
-    "global": 6.76655,
-    "all": 9.85366
+    "local": 12.16969,
+    "global": 6.7591,
+    "all": 9.85087
    }
   },
   "wins": {
    "tsne": {
-    "LCMC": 177.0,
-    "trust": 127.5,
-    "cont": 95.5,
-    "kNN10": 170.0,
+    "LCMC": 175.0,
+    "trust": 122.0,
+    "cont": 91.0,
+    "kNN10": 168.0,
     "Spear": 178.0,
-    "DEMaP": 170.0,
-    "centr": 118.5
+    "DEMaP": 167.0,
+    "centr": 118.0
    },
    "umap": {
     "LCMC": 179.0,
     "trust": 178.0,
-    "cont": 42.0,
+    "cont": 37.0,
     "kNN10": 179.0,
     "Spear": 176.0,
-    "DEMaP": 157.5,
-    "centr": 117.0
+    "DEMaP": 159.0,
+    "centr": 117.5
    },
    "ncvisplus": {
-    "LCMC": 175.5,
-    "trust": 152.0,
-    "cont": 132.0,
+    "LCMC": 174.0,
+    "trust": 150.0,
+    "cont": 136.5,
     "kNN10": 173.0,
-    "Spear": 85.0,
-    "DEMaP": 149.0,
-    "centr": 72.0
+    "Spear": 86.0,
+    "DEMaP": 146.0,
+    "centr": 78.5
    },
    "meridian": {
-    "LCMC": 161.0,
+    "LCMC": 163.0,
     "trust": 132.5,
-    "cont": 44.5,
-    "kNN10": 161.0,
-    "Spear": 100.0,
-    "DEMaP": 106.0,
-    "centr": 75.5
+    "cont": 40.5,
+    "kNN10": 163.5,
+    "Spear": 92.0,
+    "DEMaP": 102.0,
+    "centr": 75.0
    },
    "dreams": {
     "LCMC": 176.0,
-    "trust": 145.0,
-    "cont": 113.0,
+    "trust": 143.5,
+    "cont": 111.0,
     "kNN10": 176.0,
-    "Spear": 173.0,
-    "DEMaP": 171.0,
-    "centr": 79.5
+    "Spear": 171.0,
+    "DEMaP": 169.0,
+    "centr": 83.5
    }
   }
  },
@@ -452,22 +452,22 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 0.738
+     "s": 0.593
     },
     "meridian": {
      "name": "MERIDIAN",
      "gpu": true,
-     "s": 1.842
+     "s": 1.87
     },
     "anchormapcpu": {
      "name": "AnchorMap",
      "gpu": false,
-     "s": 9.355
+     "s": 9.561
     },
     "meridiancpu": {
      "name": "MERIDIAN",
      "gpu": false,
-     "s": 63.962
+     "s": 64.214
     }
    }
   },
@@ -520,22 +520,22 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 0.867
+     "s": 0.734
     },
     "meridian": {
      "name": "MERIDIAN",
      "gpu": true,
-     "s": 3.427
+     "s": 3.429
     },
     "anchormapcpu": {
      "name": "AnchorMap",
      "gpu": false,
-     "s": 12.854
+     "s": 13.155
     },
     "meridiancpu": {
      "name": "MERIDIAN",
      "gpu": false,
-     "s": 109.587
+     "s": 110.086
     }
    }
   },
@@ -588,22 +588,22 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 0.735
+     "s": 0.47
     },
     "meridian": {
      "name": "MERIDIAN",
      "gpu": true,
-     "s": 1.045
+     "s": 1.031
     },
     "anchormapcpu": {
      "name": "AnchorMap",
      "gpu": false,
-     "s": 12.263
+     "s": 12.701
     },
     "meridiancpu": {
      "name": "MERIDIAN",
      "gpu": false,
-     "s": 45.811
+     "s": 45.918
     }
    }
   },
@@ -656,22 +656,22 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 0.435
+     "s": 0.316
     },
     "meridian": {
      "name": "MERIDIAN",
      "gpu": true,
-     "s": 0.701
+     "s": 0.7
     },
     "anchormapcpu": {
      "name": "AnchorMap",
      "gpu": false,
-     "s": 7.205
+     "s": 6.56
     },
     "meridiancpu": {
      "name": "MERIDIAN",
      "gpu": false,
-     "s": 25.882
+     "s": 25.813
     }
    }
   },
@@ -724,22 +724,22 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 0.222
+     "s": 0.133
     },
     "meridian": {
      "name": "MERIDIAN",
      "gpu": true,
-     "s": 0.452
+     "s": 0.451
     },
     "anchormapcpu": {
      "name": "AnchorMap",
      "gpu": false,
-     "s": 2.555
+     "s": 2.597
     },
     "meridiancpu": {
      "name": "MERIDIAN",
      "gpu": false,
-     "s": 6.504
+     "s": 6.426
     }
    }
   },
@@ -792,22 +792,22 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 0.217
+     "s": 0.118
     },
     "meridian": {
      "name": "MERIDIAN",
      "gpu": true,
-     "s": 0.374
+     "s": 0.373
     },
     "anchormapcpu": {
      "name": "AnchorMap",
      "gpu": false,
-     "s": 2.045
+     "s": 2.052
     },
     "meridiancpu": {
      "name": "MERIDIAN",
      "gpu": false,
-     "s": 5.053
+     "s": 4.996
     }
    }
   },
@@ -860,22 +860,22 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 0.148
+     "s": 0.1
     },
     "meridian": {
      "name": "MERIDIAN",
      "gpu": true,
-     "s": 0.295
+     "s": 0.294
     },
     "anchormapcpu": {
      "name": "AnchorMap",
      "gpu": false,
-     "s": 1.645
+     "s": 1.649
     },
     "meridiancpu": {
      "name": "MERIDIAN",
      "gpu": false,
-     "s": 3.616
+     "s": 3.594
     }
    }
   },
@@ -928,22 +928,22 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 0.07
+     "s": 0.048
     },
     "meridian": {
      "name": "MERIDIAN",
      "gpu": true,
-     "s": 0.174
+     "s": 0.173
     },
     "anchormapcpu": {
      "name": "AnchorMap",
      "gpu": false,
-     "s": 0.507
+     "s": 0.49
     },
     "meridiancpu": {
      "name": "MERIDIAN",
      "gpu": false,
-     "s": 1.04
+     "s": 1.007
     }
    }
   },
@@ -993,25 +993,25 @@
      "gpu": false,
      "s": 0.267
     },
-    "meridian": {
-     "name": "MERIDIAN",
-     "gpu": true,
-     "s": 0.19
-    },
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 0.065
+     "s": 0.043
+    },
+    "meridian": {
+     "name": "MERIDIAN",
+     "gpu": true,
+     "s": 0.192
     },
     "anchormapcpu": {
      "name": "AnchorMap",
      "gpu": false,
-     "s": 0.378
+     "s": 0.385
     },
     "meridiancpu": {
      "name": "MERIDIAN",
      "gpu": false,
-     "s": 1.692
+     "s": 1.789
     }
    }
   },
@@ -1064,22 +1064,22 @@
     "anchormap": {
      "name": "AnchorMap",
      "gpu": true,
-     "s": 0.198
+     "s": 0.204
     },
     "meridian": {
      "name": "MERIDIAN",
      "gpu": true,
-     "s": 0.457
+     "s": 0.456
     },
     "anchormapcpu": {
      "name": "AnchorMap",
      "gpu": false,
-     "s": 3.279
+     "s": 3.242
     },
     "meridiancpu": {
      "name": "MERIDIAN",
      "gpu": false,
-     "s": 7.305
+     "s": 7.228
     }
    }
   }
@@ -1090,11 +1090,11 @@
    "c": "<b>neighbours kept</b> (LCMC, mean of 179 datasets), the highest of 15 methods; t-SNE 0.428, UMAP 0.280"
   },
   {
-   "v": "0.781",
+   "v": "0.780",
    "c": "<b>distance correlation</b> (Spearman), the highest of 15 methods; t-SNE 0.502, UMAP 0.478"
   },
   {
-   "v": "0.749",
+   "v": "0.748",
    "c": "<b>geodesic distances</b> (DEMaP), the highest of 15 methods; t-SNE 0.581, UMAP 0.614"
   }
  ],
@@ -1134,9 +1134,9 @@
  ],
  "footnote": "Numbers are the mean over datasets with each library's defaults and seed 0; every embedding was produced and scored by the scripts in the repository (bench/). GPU timings include data transfer; CPU methods were timed with 4 threads (AnchorMap) or with 4 or 6 (the others).",
  "first_fit": {
-  "anchormap": 2.3387452363967896,
-  "anchormapcpu": 3.1661940813064575,
-  "meridian": 0.8985111713409424,
-  "meridiancpu": 7.007802486419678
+  "anchormap": 0.3832712173461914,
+  "anchormapcpu": 3.154998302459717,
+  "meridian": 0.9113136529922485,
+  "meridiancpu": 6.976225256919861
  }
 }

@@ -155,7 +155,8 @@ footer{border-top:1px solid var(--rule);font-size:14px;color:var(--muted)}
 #scat{position:relative;height:380px}
 .lg{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:14px;color:var(--muted);margin-bottom:6px}
 .lg span{display:inline-flex;align-items:center;gap:6px}.lg i{width:11px;height:11px;border-radius:50%;display:inline-block}
-#rankPlot{position:relative;max-width:860px}#rankPlot svg{display:block;max-width:100%}#rankPlot svg text{stroke:var(--sea);stroke-width:3px}
+.rankrow{display:grid;grid-template-columns:minmax(0,860px) minmax(220px,1fr);gap:0 36px;align-items:center;margin-bottom:26px}@media(max-width:1100px){.rankrow{grid-template-columns:minmax(0,1fr);margin-bottom:0}}
+#rankPlot{position:relative;max-width:860px;min-width:0}#rankPlot svg{display:block;max-width:100%}#rankPlot svg text{stroke:var(--sea);stroke-width:3px}
 #rankPlot g.pt{outline:none;cursor:default}#rankPlot g.pt:is(:hover,:focus) .halo{stroke:var(--ink);stroke-width:2}
 #rankTip{position:absolute;pointer-events:none;background:var(--panel);color:var(--ink);border:1px solid var(--rule);border-radius:4px;padding:6px 10px;font-size:14px;line-height:1.4;white-space:nowrap;z-index:2}
 .wt td,.wt th{padding:6px 8px}
@@ -240,13 +241,13 @@ svg text{paint-order:stroke;stroke:var(--land);stroke-width:4px;fill:var(--ink);
  <div>
   <h2 style="margin-bottom:16px">Install</h2>
 <pre>pip install anchormap          # or: uv add anchormap
-pip install "anchormap[gpu]"   # + PyTorch for the GPU engine
+pip install "anchormap[gpu]"   # + PyTorch (see below)
 
 from anchormap import AnchorMap
 Y = AnchorMap().fit_transform(X)            # 2-D
 Y3 = AnchorMap(n_components=3).fit_transform(X)
 Y = AnchorMap(preset='global').fit_transform(X)</pre>
-  <p class="note">X is an array of shape (n_samples, n_features). The GPU engine is used when PyTorch with CUDA is installed; the CPU engine gives the same result for a given seed and thread count every time. Wheels for Linux, macOS and Windows; the GPU engine needs PyTorch with CUDA (Linux, or Windows with Triton).</p>
+  <p class="note">X is an array of shape (n_samples, n_features). On Linux x86-64 with an NVIDIA GPU (Turing or newer), 2-D fits at default settings run on the package's own CUDA library and need only the NVIDIA driver, up to a million points and 16,384 columns. Other GPU fits (3-D maps, changed settings, larger data, Windows, older GPUs) need PyTorch with CUDA and Triton. Without either, the CPU engine runs; it gives the same result for a given seed and thread count every time. On the GPU the same seed can give a slightly different map, which may also come out mirrored or rotated; use the CPU engine when you need an identical map every time. Wheels for Linux, macOS and Windows.</p>
  </div>
  <div>
   <h3 style="margin-bottom:12px">Presets and main settings</h3>
@@ -282,10 +283,10 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
  </div>
  <div id="rankBlock" style="margin-bottom:34px">
   <h3 style="margin-bottom:6px">Average rank among 15 methods: local against global</h3>
-  <div id="rankPlot"></div>
-  <p class="note" style="margin:6px 0 30px"><span id="rankAxis"></span> Local is the mean rank over LCMC, 10-NN recall, trustworthiness and continuity; global over distance correlation, DEMaP and class-centre order. The overall rank, over all seven, is in the table below.</p>
+  <div class="rankrow"><div id="rankPlot"></div>
+  <p class="note" style="margin:6px 0 30px"><span id="rankAxis"></span> Local is the mean rank over LCMC, 10-NN recall, trustworthiness and continuity; global over distance correlation, DEMaP and class-centre order. The overall rank, over all seven, is in the table below.</p></div>
   <h3 style="margin-bottom:6px">Datasets won, of 179</h3>
-  <p class="note" style="margin:0 0 8px">How often AnchorMap scores higher than each of five other methods. It keeps more neighbours (LCMC) than each of them on at least 161 of 179 datasets. It does not lead on every score: four methods have higher mean continuity, and one has a higher mean for class-centre order. Distance correlation is close: the two nearest methods are ahead on 79 and 94 datasets.</p>
+  <p class="note" style="margin:0 0 8px">How often AnchorMap scores higher than each of five other methods. It keeps more neighbours (LCMC) than each of them on at least 163 of 179 datasets. It has the highest mean on every score except continuity, where four methods are higher. Some leads are small. On distance correlation the two nearest methods are ahead on 87 and 93 of the 179 datasets, and one of them has the better average rank there (2.48 against 2.58). On class-centre order the next method's mean is 0.837 against 0.841.</p>
   <div class="scroll"><table id="winTab" class="wt"></table></div>
  </div>
  <div class="rows" id="wins" style="display:none;align-content:start;max-width:760px;margin-bottom:28px"></div>
@@ -299,15 +300,15 @@ Y = AnchorMap(preset='global').fit_transform(X)</pre>
  <div class="sec-head">
   <h2 id="spTitle">Fast on CPU and GPU</h2>
   <p>Warm runs (the second fit in a process). GPU: one RTX 5070 Ti. CPU: 4 threads for AnchorMap, 4 or 6 for the other methods. Time includes the neighbour search and moving the data to the GPU.</p>
-  <p>AnchorMap takes 0.22 s on the GPU and 2.9 s on the CPU (medians over the ten datasets). The first GPU fit of a new process is slower, because PyTorch has to load: 2.3 s from start to finished map.</p>
+  <p>AnchorMap takes 0.17 s on the GPU and 2.9 s on the CPU (medians over the ten datasets). The first GPU fit of a new process takes 0.38 s from the start of Python to the finished map; it does not load PyTorch.</p>
  </div>
  <div class="two">
   <div><div class="rows" id="spRows"></div></div>
   <div>
    <h3 style="margin-bottom:10px">Scaling</h3>
    <div class="scroll"><table id="scale"><thead><tr><th>Points</th><th>GPU</th><th>CPU, 4 threads</th></tr></thead>
-   <tbody><tr><td>100,000</td><td>1.3 s</td><td>12 s</td></tr><tr><td>300,000</td><td>4.7 s</td><td>45 s</td></tr><tr><td>1,000,000</td><td>16 s</td><td>166 s</td></tr></tbody></table></div>
-   <p class="note">Mixture of 20 Gaussians in 50 dimensions, one fit each after a small warm-up (<code>bench/scaling.py</code>). The 1M GPU run peaks at 6.6 GB of GPU memory (4.3 GB before version 0.5.0). The CPU runs had a 12 GB memory limit.</p>
+   <tbody><tr><td>100,000</td><td>0.47 s</td><td>13 s</td></tr><tr><td>300,000</td><td>2.0 s</td><td>47 s</td></tr><tr><td>1,000,000</td><td>9.3 s</td><td>175 s</td></tr></tbody></table></div>
+   <p class="note">Mixture of 20 Gaussians in 50 dimensions, one fit each after a small warm-up (<code>bench/scaling.py</code>). During the 1M GPU fit the process holds up to 8.0 GB of GPU memory, more than version 0.4.0 (5.7 GB); measured in a separate run (<code>bench/gpu_memory.py</code>). The CPU runs had a 12 GB memory limit.</p>
   </div>
  </div>
 </div></section>
@@ -339,7 +340,7 @@ Y_new = model.transform(X_new)  # the fitted map does not move
 Y_new, novelty = model.transform(X_new, return_novelty=True)</pre>
    <p class="note" style="margin:8px 0 18px"><code>model.transform(X)</code> on the fitted data returns <code>model.embedding_</code>. A fitted model can be pickled.</p>
    <div class="figs">
-    <div class="fig1"><b>0.453</b><span>10-NN recall of rows placed by <code>transform</code>. The same rows reach 0.476 when the map is fitted again with them included. Mean of 12 datasets, a random 10 % of the rows set aside each time.</span></div>
+    <div class="fig1"><b>0.456</b><span>10-NN recall of rows placed by <code>transform</code>. The same rows reach 0.483 when the map is fitted again with them included. Mean of 12 datasets, a random 10 % of the rows set aside each time.</span></div>
     <div class="fig1"><b>0.99</b><span>median AUROC of the novelty score at flagging rows of a kind the map was never fitted on, over 11 datasets (range 0.70 to 1.00). Example: fit on handwritten digits without any 4s, then place 4s. The score flags 180 of the 181.</span></div>
    </div>
    <p style="margin-top:18px"><b>Two limits.</b> A row unlike anything in the fitted data is still placed, beside its nearest fitted points, and can sit inside a group it does not belong to. Ask for the novelty score: it is about 1 for rows like the fitted data and grows the less a row resembles them. Compare it with the scores of rows you know to be ordinary, since no single threshold suits every dataset. And new data must be prepared like the fitted data: the same columns in the same order, the same scaling, normalisation or upstream model.</p>
@@ -350,14 +351,14 @@ Y_new, novelty = model.transform(X_new, return_novelty=True)</pre>
 <section class="band" id="how"><div class="wrap">
  <div class="sec-head">
   <h2>t-SNE, plus anchors that hold the large-scale layout</h2>
-  <p>Six parts; the ablation table below shows what changing each one does. Each step is linear in the number of points. Both engines run the same recipe: fused Triton kernels and CUDA graphs on the GPU, C++ with OpenMP on the CPU; their mean scores over the 180 datasets differ by at most 0.005.</p>
+  <p>Six parts; the ablation table below shows what changing each one does. Each iteration is linear in the number of points. The GPU and the CPU engine run the same recipe: the package's own CUDA kernels on the GPU, C++ with OpenMP on the CPU; their mean scores over the 180 datasets differ by at most 0.005.</p>
   <p>New to dimensionality reduction? <a href="https://jacobgil.github.io/mapping-high-dimensional-data/">This short film</a> covers the history from PCA to AnchorMap.</p>
  </div>
  <div class="formbox" id="formBox">
   <div class="fcv"><canvas id="formCv" aria-label="AnchorMap forming the map, iteration by iteration"></canvas><span class="fit" id="formIt"></span></div>
   <div class="ftxt">
    <h3>Watch it form</h3>
-   <p>The same run, iteration by iteration. For 25 iterations only the neighbours act, with exaggerated attraction: pieces of the surface form wherever they start. Then the exaggeration fades while the anchors ramp in, point landmarks and cluster centres together, and pull the pieces into the layout of the data; the map settles while they hold it there. The start layout, built from the micro-centres, already puts the pieces roughly in place.</p>
+   <p>One run, iteration by iteration. For 25 iterations only the neighbours act, with exaggerated attraction: pieces of the surface form wherever they start. Then the exaggeration fades while the anchors ramp in, point landmarks and cluster centres together, and pull the pieces into the layout of the data; the map settles while they hold it there. The start layout, built from the micro-centres, already puts the pieces roughly in place.</p>
    <div class="ftrack" id="formTrack" role="slider" tabindex="0" aria-label="Iteration" aria-valuemin="0" aria-valuemax="375"><i class="p0"></i><i class="p1"></i><i class="p2"></i><b id="formHead"></b></div>
    <div class="flab"><span>micro-centre start, neighbours</span><span>anchors + cluster centres ramp in</span><span>both hold, map settles</span></div>
    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px"><button class="chip" id="formPlay" type="button">Play</button><div class="seg" id="formData"></div></div>
@@ -368,7 +369,7 @@ Y_new, novelty = model.transform(X_new, return_novelty=True)</pre>
   <h3 style="font-size:24px;margin-bottom:6px" id="ablTitle">Ablations</h3>
   <p class="note" id="ablNote"></p>
   <div class="scroll"><table id="ablTab"></table></div>
-  <p class="note" style="margin-top:10px">Without anchors the map ranks higher on neighbour recall and trustworthiness and becomes one of the weakest global methods (distance correlation rank 9.4 instead of 2.7). The cluster term alone recovers only part of that; removing it instead costs little except class-centre order. Switching the anchors on without a ramp, or starting from random positions, tears clusters: continuity falls from rank 8.3 to 11.4 and 10.9. Fading the anchors out at the end buys neighbour recall and pays in distance correlation, and the geodesic target alone loses distance correlation. Two rows are trade-offs and not losses: a global weight of 21 and dropping the shared group updates both raise the global ranks and lower the local ones, which is why the first is offered as a preset and is not the default. Some choices are close calls, and we show them as such: a PCA start, perplexity weights alone and skipping the one-time group move rank within a few tenths of the full method, UMAP-style weights alone lose only continuity, and the final refinement mainly improves neighbour recall and trustworthiness.</p>
+  <p class="note" style="margin-top:10px">The anchors carry the global layout. Without them the average rank for distance correlation falls from 2.6 to 8.2, while neighbour recall (1.3 to 1.2), trustworthiness and continuity (7.3 to 5.5) get better: that is the price of the anchors. The cluster term alone recovers only part of it (6.1), and removing that term costs a little class-centre order (4.7 to 5.0). The refinement carries the neighbour ranks: without it, recall falls from 1.3 to 3.5, and most of that comes from the last step (3.2 without it). Measuring the global distances only along the data, or fading the anchors out at the end, loses distance correlation (4.2 and 3.3). A random start mainly costs continuity (8.5 instead of 7.3) and class-centre order (5.8). Two rows are trade-offs: a global weight of 21 and no shared group updates both raise distance correlation and DEMaP and lower the local ranks, which is why the first is a preset and not the default. Other parts matter less. UMAP-style weights alone, switching the anchors on without a ramp and dropping the long-range pull mostly cost continuity (8.5, 8.0 and 8.0), a PCA start ranks within 0.3 of the full method on every score, and leaving out the one-time group move changes no rank by more than 0.01.</p>
  </div>
 </div></section>
 
@@ -779,7 +780,7 @@ getJ('results.json').then(R => {
   dk.forEach(k => Object.entries(T[k].methods).forEach(([m, v]) => { (by[m] = by[m] || {name: v.name, gpu: v.gpu, s: []}).s.push(v.s); }));
   const med = a => { const b = [...a].sort((x, y) => x - y), h = b.length >> 1; return b.length % 2 ? b[h] : (b[h - 1] + b[h]) / 2; };
   const ms = Object.entries(by).map(([k, v]) => [k, {...v, md: med(v.s), lo: Math.min(...v.s), hi: Math.max(...v.s)}]).sort((a, b) => a[1].md - b[1].md);
-  const mx = Math.log10(Math.max(...ms.map(([, v]) => v.hi)) * 1.2), mn = Math.log10(0.05), X = s_ => ((Math.log10(s_) - mn) / (mx - mn) * 100);
+  const mx = Math.log10(Math.max(...ms.map(([, v]) => v.hi)) * 1.2), mn = Math.log10(Math.min(...ms.map(([, v]) => v.lo)) / 1.2), X = s_ => ((Math.log10(s_) - mn) / (mx - mn) * 100);
   const fm = s_ => s_ < 1 ? s_.toFixed(2) : s_ < 10 ? s_.toFixed(1) : Math.round(s_);
   const ns = dk.map(k => T[k].n);
   $('#spRows').innerHTML = ms.map(([k, v]) => `<div class="row${k.startsWith('anchormap') ? ' me' : ''}"><span>${esc(v.name)} ${v.gpu ? 'GPU' : 'CPU'}</span><span class="bar"><i style="width:${Math.max(1, X(v.md)).toFixed(1)}%"></i><b class="rng" style="left:${X(v.lo).toFixed(1)}%;width:${(X(v.hi) - X(v.lo)).toFixed(1)}%"></b></span><span class="v">${fm(v.md)} s</span></div>`).join('')
@@ -900,7 +901,7 @@ getJ('why/ablation.json').then(A => {
 
 /* ---------- how it works ---------- */
 const STEPS = [
- ['Neighbour graph', '90 nearest neighbours per point, rising to about 180 between 5,000 and 20,000 points (exact on the GPU up to 200,000 points; an index refined through neighbours of neighbours above that; HNSW on the CPU for large data). The attraction weights mix t-SNE perplexity weights and UMAP-style weights over the closest 15, about half and half. The GPU engine keeps all the edges up to 400,000 points and the nearer half above; the CPU engine keeps each point\'s strongest third.',
+ ['Neighbour graph', '90 nearest neighbours per point, rising to about 180 between 5,000 and 20,000 points (exact on the GPU; HNSW on the CPU for large data). The attraction weights mix t-SNE perplexity weights and UMAP-style weights over the closest 15, about half and half. The GPU engine keeps all the edges up to 400,000 points and the nearer half above; the CPU engine keeps each point\'s strongest third.',
   `<svg viewBox="0 0 260 150"><g stroke="var(--rule)" stroke-width="1.5">${[[130,75,70,40],[130,75,190,30],[130,75,200,100],[130,75,80,120],[130,75,150,130],[130,75,60,78]].map(([a,b,c,d])=>`<line x1="${a}" y1="${b}" x2="${c}" y2="${d}"/>`).join('')}</g><g stroke="var(--route)" stroke-width="3">${[[130,75,105,58],[130,75,155,62],[130,75,140,98]].map(([a,b,c,d])=>`<line x1="${a}" y1="${b}" x2="${c}" y2="${d}"/>`).join('')}</g>${[[70,40],[190,30],[200,100],[80,120],[150,130],[60,78],[105,58],[155,62],[140,98]].map(([x,y])=>`<circle cx="${x}" cy="${y}" r="6" fill="var(--muted)"/>`).join('')}<circle cx="130" cy="75" r="9" fill="var(--ink)"/></svg>`],
  ['t-SNE forces', 'Attraction along the graph edges; repulsion between all pairs, through a fast convolution on a regular grid with quadratic interpolation, or exactly for small datasets on the GPU. Above 5,000 points a weak long-range pull along the neighbour graph joins in after 30% of the main iterations (full strength from 10,000 points).',
   `<svg viewBox="0 0 260 150">${Array.from({length:9},(_,i)=>`<line x1="${30+i*25}" y1="10" x2="${30+i*25}" y2="140" stroke="var(--rule)"/><line x1="30" y1="${15+i*15.6}" x2="230" y2="${15+i*15.6}" stroke="var(--rule)"/>`).join('')}${[[62,40],[70,52],[58,60],[160,90],[172,100],[168,84],[120,120],[200,40]].map(([x,y])=>`<circle cx="${x}" cy="${y}" r="5" fill="var(--route)"/>`).join('')}<rect x="80" y="62" width="75" height="47" fill="none" stroke="var(--contour)" stroke-width="2.5"/></svg>`],
