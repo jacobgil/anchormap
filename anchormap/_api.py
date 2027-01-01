@@ -174,9 +174,21 @@ class AnchorMap:
                 return False
         return _cuda.takes(np.shape(X)) and _cuda.problem() is None
 
-    def _device(self):
+    def _why_not_library(self, shape):
+        """What keeps this fit off the CUDA library on a machine where the library works."""
+        if len(shape) == 2 and shape[0] > _cuda.MAX_ROWS:
+            return f'it has {shape[0]:,} rows, and the built-in CUDA library takes at most {_cuda.MAX_ROWS:,}'
+        if len(shape) == 2 and shape[1] > _cuda.MAX_COLUMNS:
+            return f'it has {shape[1]:,} columns, and the built-in CUDA library takes at most {_cuda.MAX_COLUMNS:,}'
+        return 'the built-in CUDA library only runs fits at default settings'
+
+    def _device(self, shape=()):
         if self.device == 'auto':
             problem = _gpu_problem()
+            if problem == 'absent' and _cuda.problem() is None:
+                warnings.warn(f'This fit runs on the CPU although there is a usable GPU: {self._why_not_library(shape)}. '
+                              "The other GPU engine needs PyTorch with CUDA and Triton; install both to use the GPU here, or pass "
+                              "device='cpu' to silence this warning.", RuntimeWarning, stacklevel=3)
             if problem not in (None, 'absent'):
                 warnings.warn(f'AnchorMap runs on the CPU: the GPU engine could not start ({problem}). Installing a C '
                               'compiler (for example gcc) usually fixes this.', RuntimeWarning, stacklevel=3)
@@ -187,8 +199,8 @@ class AnchorMap:
             problem = _gpu_problem()
             if problem == 'absent':
                 own = _cuda.problem()
-                raise RuntimeError("device='cuda' needs PyTorch with CUDA and Triton"
-                                   + (f" (the package's own CUDA library cannot be used: {own})" if own else ' for these settings'))
+                raise RuntimeError("device='cuda' needs PyTorch with CUDA and Triton for this fit ("
+                                   + (f"the package's own CUDA library cannot be used: {own})" if own else f'{self._why_not_library(shape)})'))
             if problem:
                 raise RuntimeError(f"device='cuda': the GPU engine could not start ({problem}). Installing a C compiler "
                                    '(for example gcc) usually fixes this.')
@@ -214,7 +226,7 @@ class AnchorMap:
                 self.embedding_, self.device_, self.n_features_in_ = Y, 'cuda', ref['n_features']
                 self.info_ = dict(info, engine='cuda', seconds=time.perf_counter() - t0)
                 return Y
-        dev = self._device()
+        dev = self._device(np.shape(X))
         if dev == 'cuda':
             _coldstart.start()
         X, centre, scale = _check_array(X, _to_gpu if dev == 'cuda' else lambda a: a)

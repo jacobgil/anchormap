@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A fit that leaves a usable GPU idle now says so.** With `device='auto'`, a fit the built-in CUDA library does not take (too many rows or
+  columns, or settings away from the defaults) ran on the CPU without a word when PyTorch or Triton was not installed. It now gives a warning
+  with the reason and what to install. With `device='cuda'` the error names the same reason.
+
 ## 0.5.0
 
 ### Changed
