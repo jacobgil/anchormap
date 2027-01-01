@@ -6,7 +6,7 @@
 
 - **Default fits of more than 1,000,000 rows run on the built-in CUDA library,** without PyTorch or Triton; GPU memory is now the limit. The neighbour
   search stays exact. Maps of more than 1,000,000 rows change where the PyTorch / Triton engine, with its approximate search, made them before.
-  On an RTX 5070 Ti, 2,000,000 x 50 (made-up data) takes 37 s and 5.3 GB in 2-D, and 52 s and 3.1 GB in 3-D. The time of the search grows with the
+  On an RTX 5070 Ti, 2,000,000 x 50 (made-up data) takes 37 s and 5.3 GB in 2-D, and 52 s and 3.1 GB in 3-D; 4,000,000 x 50 takes 193 s and 5.3 GB in 3-D. The time of the search grows with the
   square of the number of rows: 5 s, 26 s and 104 s for 1, 2 and 4 million.
 - **A fit that leaves a usable GPU idle now says so.** With `device='auto'`, a fit the built-in CUDA library does not take (too many rows or
   columns, or settings away from the defaults) ran on the CPU without a word when PyTorch or Triton was not installed. It now gives a warning
