@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The 71-dataset benchmark: install the 14 other methods, then run every method on every dataset (one process per
+# The benchmark: install the 14 other methods, then run every method on every dataset (one process per
 # dataset and method, seed 0, every library at its defaults; failures are logged, not fatal).
 #   bash bench/competitors.sh install     # into the current Python environment
 #   bash bench/competitors.sh run         # maps + raw metrics into runs/ (BENCH_RUNS overrides)
@@ -15,11 +15,12 @@ install)
   pip install cython && pip install --no-build-isolation "git+https://github.com/berenslab/DREAMS.git@tp"
   # NCVis+ at the benchmarked commit (C++/Cython build: needs a compiler)
   pip install "git+https://github.com/SeanPedersen/ncvis-plus@e2d6af1"
+  pip install meridian-embed==0.31.1
   # GPU baselines, separate environments:  pip install cuml-cu12==26.10.0   |   pip install torchdr==0.5
   ;;
 run)
   for d in $(cat bench/datasets180.txt); do
-    for m in anchormap tsne dreams umap pacmap localmap trimap phate umato pca ncvisplus; do
+    for m in anchormap tsne dreams umap pacmap localmap trimap phate umato pca ncvisplus meridian; do
       RESULTS=results.csv timeout 3600 python bench/run.py --data "$d" --methods "$m" --seeds 0 --skip-done || echo "FAILED $d $m"
     done
   done
