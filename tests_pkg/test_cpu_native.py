@@ -19,7 +19,9 @@ def nearest(x, k):
 @pytest.mark.parametrize('n, d, k, tree', [(17, 3, 5, True), (40, 2, 38, True), (1500, 3, 60, True), (1500, 10, 60, True), (50, 5, 20, False), (1501, 21, 60, False), (900, 130, 25, False)])
 def test_exact_neighbours(n, d, k, tree, threads):
     x = np.random.default_rng(n + d).normal(size=(n, d)).astype(np.float32); I, D = CK.knn_exact(x, k, threads, tree=tree); J, E = nearest(x, k)
-    assert (I == J).mean() > 0.9999 and np.abs(D - E).max() < 2e-6 * E.max()
+    F = np.sqrt(np.take_along_axis(sq(x, x), I, 1)); tol = 2e-6 * E.max()       # true distances of the points found
+    assert np.abs(D - E).max() < tol and np.abs(F - E).max() < tol                # right points at every rank, up to ties within rounding
+    assert all(len(set(v)) == k for v in I) and (I != np.arange(n)[:, None]).all() and (I == J).mean() > 0.999
 
 
 @pytest.mark.parametrize('tree', [True, False])
