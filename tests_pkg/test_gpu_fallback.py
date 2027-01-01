@@ -40,17 +40,17 @@ def test_cuda_says_what_is_missing(monkeypatch, problem, text):
 def test_auto_says_why_a_usable_gpu_is_not_used(monkeypatch):
     monkeypatch.setattr(_api, '_gpu_problem', lambda: 'absent')
     monkeypatch.setattr(_api._cuda, 'problem', lambda: None)
-    with pytest.warns(RuntimeWarning, match='1,000,001 rows.*PyTorch with CUDA and Triton'):
-        assert AnchorMap()._device((1_000_001, 50)) == 'cpu'
+    with pytest.warns(RuntimeWarning, match='16,777,217 rows.*PyTorch with CUDA and Triton'):
+        assert AnchorMap()._device(((1 << 24) + 1, 50)) == 'cpu'
     with pytest.warns(RuntimeWarning, match='16,385 columns'):
         assert AnchorMap()._device((1000, 16_385)) == 'cpu'
     with pytest.warns(RuntimeWarning, match='default settings'):
         assert AnchorMap(preset='local')._device((1000, 50)) == 'cpu'
-    with pytest.raises(RuntimeError, match='1,000,001 rows'):
-        AnchorMap(device='cuda')._device((1_000_001, 50))
+    with pytest.raises(RuntimeError, match='16,777,217 rows'):
+        AnchorMap(device='cuda')._device(((1 << 24) + 1, 50))
     with warnings.catch_warnings():
         warnings.simplefilter('error', RuntimeWarning)
-        assert AnchorMap(device='cpu')._device((1_000_001, 50)) == 'cpu'
+        assert AnchorMap(device='cpu')._device(((1 << 24) + 1, 50)) == 'cpu'
 
 
 def test_fit_passes_its_size_to_the_warning(monkeypatch):

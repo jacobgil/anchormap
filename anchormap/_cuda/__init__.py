@@ -21,7 +21,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCES = os.path.join(os.path.dirname(os.path.dirname(HERE)), 'cuda')       # in a source checkout only
-MAX_ROWS = 1_000_000           # the neighbour search is exact; larger inputs take the other engine's approximate one
+MAX_ROWS = 1 << 24             # an edge keeps the number of its point and its weight in 32 bits; GPU memory (about 2.7 GB per million rows in 2-D) ends most fits earlier
 MAX_COLUMNS = 16384            # column sums pass through a buffer of this size
 MAX_NEIGHBOURS = 240           # per new row
 KEEP = 256 << 20               # bytes of GPU memory kept for the next call; what a call took beyond that goes back to the driver

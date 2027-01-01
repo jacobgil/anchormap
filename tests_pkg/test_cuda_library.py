@@ -64,11 +64,11 @@ def test_every_setting_is_covered():
 
 def test_limits_and_the_cpu(monkeypatch):
     monkeypatch.setattr(_cuda, 'problem', lambda: None)
-    assert _cuda.takes((1_000_000, 16384)) and not _cuda.takes((1_000_001, 5)) and not _cuda.takes((100, 16385))
+    assert _cuda.takes((1 << 24, 16384)) and not _cuda.takes(((1 << 24) + 1, 5)) and not _cuda.takes((100, 16385))
     for dim in (2, 3):
         assert not AnchorMap(device='cpu', n_components=dim)._library(_data())
-        assert AnchorMap(n_components=dim)._library(np.lib.stride_tricks.as_strided(np.zeros(1, np.float32), (1_000_000, 50), (0, 0)))
-        for shape in ((1_000_001, 5), (100, 16385)):
+        assert AnchorMap(n_components=dim)._library(np.lib.stride_tricks.as_strided(np.zeros(1, np.float32), (5_000_000, 50), (0, 0)))
+        for shape in (((1 << 24) + 1, 5), (100, 16385)):
             assert not AnchorMap(n_components=dim)._library(np.lib.stride_tricks.as_strided(np.zeros(1, np.float32), shape, (0, 0)))
 
 
@@ -495,3 +495,18 @@ def test_rank_tables():
     for n in (64, 300, 100_000):
         a, b = _rank_sizes.levels(min(120, n - 1), n)
         assert len(a.discs) <= 40 and _rank_sizes.candidates(a, b, n) <= 192
+
+
+@BOTH
+@pytest.mark.parametrize('dim', [2, 3])
+def test_more_than_a_million_rows(dim):
+    import torch
+    if torch.cuda.mem_get_info()[0] < 5 << 30:
+        pytest.skip('needs 5 GB of free GPU memory')
+    g = np.random.default_rng(0); label = g.integers(0, 20, 1_050_000)
+    X = (g.normal(size=(20, 8)) * 6)[label] + g.standard_normal((len(label), 8)); X = X.astype(np.float32)
+    m = AnchorMap(device='cuda', n_components=dim, random_state=0).fit(X); Y = m.embedding_
+    assert m.info_['engine'] == 'cuda' and Y.shape == (len(X), dim) and np.isfinite(Y).all()
+    pick = g.choice(len(X), 200, replace=False)
+    near = np.stack([np.argpartition(((Y - Y[i]) ** 2).sum(1), 16)[:16] for i in pick])
+    assert (label[near] == label[pick][:, None]).mean() > 0.95

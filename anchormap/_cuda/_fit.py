@@ -124,7 +124,7 @@ def rankstep(y, nb, hold, cand=None, gl=None, own=False):
     if cand is not None: cand.append(G((n, Cn), np.int32))
     V = RankIn(n, k, Cn, len(s), a.ranks, a.room[0], a.room[1], len(ws), b.ranks, RS.STRIDE, RS.STEPS, RS.RERANK, RS.WIDE_EVERY, RS.EARLY_K, len(gl[0]) if gl else 0, RS.GLOBAL_EVERY, float(hold), RS.ENTROPY, RS.PUSH, RS.STRANGE, RS.RATE, RS.CAP, RS.EARLY_WEIGHT, RS.EARLY_FAR, RS.EARLY_RANK, RS.EARLY_SHARE, RS.global_weight(n), s.ctypes.data, ws.ctypes.data, co.ctypes.data, wc.ctypes.data, gl[0].ctypes.data if gl else None, gl[1].p if gl else 0, int(own)); bp = nb.p; nb.p = 0 if own else bp; ck(L().am_rank(y.p, bp, C.addressof(V), cand[-1].p if cand is not None else 0)); return y
 # ---------------------------------------------------------------- input
-RANGE = 1e9; MAX_N = 1_000_000
+RANGE = 1e9; MAX_N = 1 << 24
 def _means64(X, rows=65536):
     f = np.asarray(X[0], np.float64); s = np.zeros(X.shape[1])
     for a in range(0, len(X), rows): s += (np.asarray(X[a:a + rows], np.float64) - f).sum(0)
@@ -143,7 +143,7 @@ def check(X, keep=None):
     if X.ndim != 2: raise ValueError(f'X must be 2-D (n_samples, n_features), got shape {X.shape}')
     if len(X) < 16: raise ValueError(f'AnchorMap needs at least 16 samples, got {len(X)}')
     if X.shape[1] == 0: raise ValueError('X has no features')
-    if len(X) > MAX_N: raise NotImplementedError(f'this engine takes at most {MAX_N} points (exact neighbour search), got {len(X)}')
+    if len(X) > MAX_N: raise NotImplementedError(f'this engine takes at most {MAX_N} points, got {len(X)}')
     with np.errstate(over='ignore', invalid='ignore'):
         c = None if np.can_cast(X.dtype, np.float32) else _means64(X); o = _f32(X, c); top = _top(o)
         if not np.isfinite(top): top = _top(X.astype(np.float64) - (0. if c is None else c))
