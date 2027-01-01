@@ -864,10 +864,14 @@ getJ('why/hero.json').then(async H => {
 getJ('why/three.json').then(T3 => {
   const cv = $('#v3cv'), ctx = cv.getContext('2d'); let ent = T3.datasets[0], ry = 0.6, rx = -0.35, drag = null, spin = true;
   $('#v3Data').innerHTML = T3.datasets.map((d, i) => `<button class="chip" aria-pressed="${i === 0}" data-i="${i}">${esc(d.title)}</button>`).join('');
-  function prep3(d) { if (!d._p) { const Z = dec(d.xyz, Uint16Array); d._p = Float32Array.from(Z, v => v / 4095 - 0.5); d._l = dec(d.labels, Uint8Array); } return d; }
+  function prep3(d) { if (!d._p) { const Z = dec(d.xyz, Uint16Array); const P = d._p = Float32Array.from(Z, v => v / 4095 - 0.5), c = [0, 0, 0]; d._l = dec(d.labels, Uint8Array);
+    // smallest sphere around all points (Badoiu and Clarkson): in the view at every angle
+    const far = () => { let m = 0, k = 0; for (let i = 0; i < P.length; i += 3) { const q = (P[i]-c[0])**2 + (P[i+1]-c[1])**2 + (P[i+2]-c[2])**2; if (q > m) { m = q; k = i; } } return [Math.sqrt(m), k]; };
+    for (let t = 1; t <= 300; t++) { const k = far()[1]; for (let j = 0; j < 3; j++) c[j] += (P[k+j] - c[j]) / (t + 1); }
+    d._r = far()[0]; for (let i = 0; i < P.length; i++) P[i] -= c[i % 3]; } return d; }
   function draw() {
     const r = cv.getBoundingClientRect(), dpr = Math.min(2, devicePixelRatio || 1); cv.width = r.width * dpr; cv.height = r.height * dpr;
-    const W = cv.width, H = cv.height, S = Math.min(W, H) * 0.95, d = prep3(ent), P = d._p, n = P.length / 3;
+    const W = cv.width, H = cv.height, d = prep3(ent), S = (Math.min(W, H) / 2 - 6 * dpr) / d._r, P = d._p, n = P.length / 3;
     const cy = Math.cos(ry), sy = Math.sin(ry), cx = Math.cos(rx), sx = Math.sin(rx), pr = new Float32Array(3 * n), ord = new Uint32Array(n);
     for (let i = 0; i < n; i++) { const x = P[3*i], y = P[3*i+1], z = P[3*i+2]; const x1 = cy * x + sy * z, z1 = -sy * x + cy * z, y2 = cx * y - sx * z1, z2 = sx * y + cx * z1;
       pr[3*i] = W / 2 + x1 * S; pr[3*i+1] = H / 2 - y2 * S; pr[3*i+2] = z2; ord[i] = i; }
