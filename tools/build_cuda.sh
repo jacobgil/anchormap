@@ -2,7 +2,8 @@
 # Builds cuda/kernels.fatbin, the GPU code of the CUDA library (anchormap/_cuda), from cuda/src: machine code for the NVIDIA generations sm_75, 80, 86,
 # 89, 90 and 120. There is no PTX on purpose: a GPU without machine code here is left to the PyTorch / Triton engine. Needs nvcc of CUDA 12.8 (NVCC=path of nvcc). Run it after any
 # change to a .cu or .cuh file. The host side (cuda/src/*.cpp) is compiled by setup.py and needs no CUDA toolkit.
-# The compiler is not repeatable for one kernel, force_b: from the same source it gives one of two forms of its machine code on some architectures (not on sm_120).
+# The committed file was made with nvcc 12.8, V12.8.61. That compiler is not repeatable for one kernel, force_b: from the same source it computes 1 + beta once
+# or anew at each of its 200 uses, so that two builds can differ on some architectures (never seen on sm_120). Both forms do the same arithmetic.
 set -euo pipefail
 cd "$(dirname "$0")/../cuda/src"
 G=""
