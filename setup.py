@@ -15,7 +15,7 @@ from setuptools.command.build_ext import build_ext
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAT = os.path.join('anchormap', '_native')
-DEPENDS = [os.path.join(NAT, f) for f in ('anchor_native.cpp', 'fft2d.hpp', 'setup_kernels.inc', 'native3d.inc', 'polish.inc', 'transform.inc')]
+DEPENDS = [os.path.join(NAT, f) for f in ('anchor_native.cpp', 'fft2d.hpp', 'simd.hpp', 'setup_kernels.inc', 'native3d.inc', 'polish.inc', 'rank.inc', 'transform.inc')]
 # ANCHORMAP_TARGET_MACHINE: the target CPU when cross-compiling (conda-forge builds osx-arm64 / linux-aarch64 on x86-64)
 X86 = (os.environ.get('ANCHORMAP_TARGET_MACHINE') or platform.machine()).lower() in ('x86_64', 'amd64', 'x64', 'i686')
 MSVC = sys.platform == 'win32'
@@ -63,7 +63,7 @@ def exported():
 
 class BuildLib(build_ext):
     def get_export_symbols(self, ext):
-        return exported()          # not a Python module: no PyInit_<name>
+        return [] if ext.name.startswith('anchormap._cuda') else exported()          # not a Python module: no PyInit_<name>
 
     def build_extensions(self):
         if MSVC:
@@ -89,4 +89,16 @@ def lib(name, march):
                      include_dirs=[NAT], extra_compile_args=COMMON + march, extra_link_args=OMP_L, language='c++')
 
 
-setup(ext_modules=[lib(n, m) for n, m in LEVELS], cmdclass={'build_ext': BuildLib})
+def cuda_lib():
+    """The CUDA library (anchormap/_cuda): the host side is compiled here, the GPU code is cuda/kernels.fatbin (tools/build_cuda.sh), embedded by
+    the assembler. Linux on x86-64 only. It opens the NVIDIA driver at run time: no CUDA toolkit is needed to build or use it."""
+    if not (sys.platform == 'linux' and X86):
+        return []
+    src = os.path.join('cuda', 'src')
+    return [Extension('anchormap._cuda._library', sources=[os.path.join(src, f) for f in ('rt.cpp', 'engine.cpp')],
+                      depends=[os.path.join('cuda', 'kernels.fatbin'), os.path.join(src, 'rt.h'), os.path.join(src, 'fit.inc'), os.path.join(src, 'loop3.inc')],
+                      include_dirs=[os.path.join('cuda', 'include')], define_macros=[('FATBIN', '"cuda/kernels.fatbin"')],
+                      extra_compile_args=['-O3', '-std=c++17', '-march=x86-64-v2', '-g0'], extra_link_args=['-lstdc++', '-ldl', '-s'], language='c++')]
+
+
+setup(ext_modules=[lib(n, m) for n, m in LEVELS] + cuda_lib(), cmdclass={'build_ext': BuildLib})

@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "Fast dimensionality reduction that preserves the global layout (GPU and CPU, 2-D and 3-D)"
 readme = "README.md"
 license = "BSD-3-Clause"
-license-files = ["LICENSE", "anchormap/_native/POCKETFFT_LICENSE.md"]
+license-files = ["LICENSE", "anchormap/_native/POCKETFFT_LICENSE.md", "cuda/CUB_LICENSE.md"]
 authors = [{name = "Jacob Gildenblat"}, {name = "Jens Pahnke"}]
 requires-python = ">=3.9"
 dependencies = [
@@ -39,13 +39,14 @@ gpu = ["torch>=2.1"]
 test = ["pytest"]
 
 [tool.setuptools]
-packages = ["anchormap", "anchormap._native"]
+packages = ["anchormap", "anchormap._native", "anchormap._kernels", "anchormap._cuda"]
 
 [tool.setuptools.dynamic]
 version = {attr = "anchormap.__version__"}
 
 [tool.setuptools.package-data]
 "anchormap._native" = ["*.cpp", "*.hpp", "*.h", "*.inc", "*.md"]
+"anchormap._kernels" = ["*.bin"]
 
 [tool.cibuildwheel]
 build = "cp39-* cp310-* cp311-* cp312-* cp313-*"
@@ -55,7 +56,7 @@ manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
 test-requires = ["pytest"]
 # importlib mode: test the installed wheel, not the source tree (which has no prebuilt library)
-test-command = "pytest -q -p no:cacheprovider --import-mode=importlib {project}/tests_pkg/test_anchormap.py {project}/tests_pkg/test_transform.py"
+test-command = "pytest -q -p no:cacheprovider --import-mode=importlib {project}/tests_pkg/test_anchormap.py {project}/tests_pkg/test_transform.py {project}/tests_pkg/test_rank_step.py {project}/tests_pkg/test_cpu_native.py {project}/tests_pkg/test_refine.py {project}/tests_pkg/test_robustness.py {project}/tests_pkg/test_grid_box.py {project}/tests_pkg/test_cuda_library.py"
 environment = { ANCHORMAP_NO_BUILD = "1" }   # wheel tests must use the prebuilt library
 
 [tool.cibuildwheel.macos]

@@ -10,6 +10,12 @@ X = np.random.default_rng(0).standard_normal((300, 8)).astype(np.float32)
 BROKEN = 'RuntimeError: Failed to find C compiler.'
 
 
+@pytest.fixture(autouse=True)
+def pytorch_engine(monkeypatch):
+    """What happens when the PyTorch / Triton engine is needed and cannot start; default fits would run on the CUDA library."""
+    monkeypatch.setenv('ANCHORMAP_CUDA_LIBRARY', '0')
+
+
 def test_auto_warns_and_uses_the_cpu(monkeypatch):
     monkeypatch.setattr(_api, '_gpu_problem', lambda: BROKEN)
     with pytest.warns(RuntimeWarning, match='C compiler'):

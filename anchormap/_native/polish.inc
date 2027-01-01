@@ -1,6 +1,7 @@
 // Window polish (CPU): the algorithm of _wpolish.py with the recipe options inwin, sym, calib, nu = 'local'.
 // The map is cut into windows of `size` points (balanced k-d split, rotated between passes); in each window every point
 // is attracted to its k nearest data neighbours among the members, repelled by all members, and tethered to its start.
+extern "C++" {               // templates
 namespace wp {
 
 static void kd_order(const float* y, int64_t* o, int64_t n, int lev, int levels) {
@@ -14,7 +15,7 @@ static void kd_order(const float* y, int64_t* o, int64_t n, int lev, int levels)
 #pragma omp taskwait
 }
 
-// 2^x and log2(x) to about 1e-6 relative, in a form compilers vectorise
+// 2^x and log2(x) to about 1e-6 relative, one value (transform)
 static inline float log2f_(float x) {
     union { float f; int32_t i; } u{x};
     const int32_t e = (u.i - 0x3f3504f3) >> 23; u.i -= e * (1 << 23);
@@ -29,141 +30,216 @@ static inline float exp2f_(float x) {
     return p * u.f;
 }
 
+using namespace sv;
+static const int KMAX = 64;                     // neighbours per point, at most
+
 struct Buf {
-    std::vector<float> D, xw, zx, zy, sx, sy, m, v, fx, fy, w, qs, rw, rwT; std::vector<int> nb;
-    Buf(int s, int d, int k) : D((size_t)s * s), xw((size_t)s * d), zx(s), zy(s), sx(s), sy(s), m(2 * s), v(s), fx(s), fy(s), w((size_t)s * k), qs(s), nb((size_t)s * k) {}
+    int S, K, d1;                               // row lengths: members, neighbours and data columns, rounded up to whole vectors
+    std::vector<float> xw, pan, D, rw, rt, zx, zy, sx, sy, mx, my, v, fx, fy, qs, w, dk, zz, ff; std::vector<int32_t> nb; std::vector<uint64_t> key, all;
+    Buf(int s, int d, int k) : S(up(s + 8)), K(up(k)), d1(up(d)), xw((size_t)s * d1, 0.f), pan((size_t)up(s + 8) * d + 16), D((size_t)s * S), rw((size_t)s * S, 1.f), rt((size_t)s * S, 1.f), zx(S), zy(S),
+                               sx(S), sy(S), mx(S), my(S), v(S), fx(S), fy(S), qs(S), w((size_t)up(s) * K), dk((size_t)up(s) * K), zz(2 * S), ff(2 * S), nb((size_t)up(s) * K), key(s), all(s) {}
 };
 
+// squared distances of R rows a (stride da) to the 16 points of a panel p [d][16], into out (stride S)
+template <int R> static inline void dist16(const float* a, int da, const float* p, int d, float* out, int S) {
+    vf q[R][2]; for (int r = 0; r < R; ++r) q[r][0] = q[r][1] = set(0.f);
+    for (int t = 0; t < d; ++t) {
+        const vf c0 = load(p + 16 * t), c1 = load(p + 16 * t + 8);
+        for (int r = 0; r < R; ++r) { const vf x = set(a[r * da + t]), u = x - c0, v = x - c1; q[r][0] = fma(u, u, q[r][0]); q[r][1] = fma(v, v, q[r][1]); }
+    }
+    for (int r = 0; r < R; ++r) { store(out + r * S, q[r][0]); store(out + r * S + 8, q[r][1]); }
+}
+
+static inline uint64_t key_of(float d, int j) { uint32_t u; std::memcpy(&u, &d, 4); return (uint64_t)u << 32 | (uint32_t)j; }      // sorts by distance, then index
+static inline float dist_of(uint64_t k) { const uint32_t u = (uint32_t)(k >> 32); float d; std::memcpy(&d, &u, 4); return d; }
+
+// The m smallest of the s >= 64 (or fewer) distances r, unordered, as keys in b[0..m). A bound taken from 64 of the values leaves few to sort out.
+static void smallest(const float* r, int s, int m, uint64_t* b) {
+    float t = INFINITY;
+    if (s >= 128) {
+        float q[64]; for (int c = 0; c < 64; ++c) q[c] = r[(c * s) >> 6];
+        const int e = std::min(63, m * 64 / s + 6); std::nth_element(q, q + e, q + 64); t = q[e];
+    }
+    int c = 0;
+    for (;;) {
+        c = 0;
+#ifdef AN_AVX2
+        const __m256 T = _mm256_set1_ps(t);
+        for (int j = 0; j < s; j += 8) {        // (rows are padded with infinities)
+            unsigned h = (unsigned)_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(r + j), T, _CMP_LE_OQ));
+            if (s - j < 8) h &= (1u << (s - j)) - 1;
+            for (; h; h &= h - 1) { const int i = j + (int)_tzcnt_u32(h); b[c++] = key_of(r[i], i); }
+        }
+#else
+        for (int j = 0; j < s; ++j) { if (r[j] <= t) b[c++] = key_of(r[j], j); }
+#endif
+        if (c >= m) break;
+        t = INFINITY;
+    }
+    if (c > m) std::nth_element(b, b + (m - 1), b + c);
+}
+
+// UMAP-style weights exp(-(d - d_0) / sigma) of eight rows of k ascending distances dk (stride K), rows summing to 1; returns the sum over
+// the first `rows` of them of the flatness from the intrinsic dimension of the distances (1: a 2-D sheet, -> 0: high)
+static float weights8(const float* dk, float* w, int k, int K, int rows) {
+    vf d[KMAX], o[KMAX]; float c[8];
+    for (int t = 0; t < k; ++t) { for (int r = 0; r < 8; ++r) c[r] = dk[(size_t)r * K + t]; d[t] = load(c); }
+    const vf d0 = d[0], dl = d[k - 1], tgt = set(std::log2((float)std::max(k, 2))), half = set(0.5f);
+    vf lo = set(1e-6f), hi = max(dl - d0, set(1e-3f)) * set(8.f);
+    for (int t = 0; t < k; ++t) o[t] = (d0 - d[t]) * set(1.4426950409f);
+    vf e[KMAX];
+    for (int it = 0; it < 16; ++it) {
+        const vf mid = (lo + hi) * half, im = rcp(mid); vf val = set(0.f);
+        groups(k, [&](int t, auto M) { for (int q = 0; q < M; ++q) e[t + q] = o[t + q] * im; exp2v<M>(e + t); for (int q = 0; q < M; ++q) val = val + e[t + q]; });
+        const vf l = pick_lt(val, tgt, mid, lo); hi = pick_lt(val, tgt, hi, mid); lo = l;
+    }
+    const vf im = rcp((lo + hi) * half); vf total = set(0.f);
+    groups(k, [&](int t, auto M) { for (int q = 0; q < M; ++q) e[t + q] = o[t + q] * im; exp2v<M>(e + t); for (int q = 0; q < M; ++q) total = total + e[t + q]; });
+    const vf is = rcp(total);
+    for (int t = 0; t < k; ++t) { store(c, e[t] * is); for (int r = 0; r < 8; ++r) w[(size_t)r * K + t] = c[r]; }
+    const vf last = max(dl, set(1e-12f)), cut = set(2e-3f) * dl; vf lg = set(0.f), ok = lg;
+    for (int t = 0; t < k - 1; ++t) e[t] = last * rcp(max(d[t], set(1e-12f)));
+    groups(k - 1, [&](int t, auto M) {
+        log2v<M>(e + t);
+        for (int q = 0; q < M; ++q) { const vf in = pick_lt(cut, d[t + q], set(1.f), set(0.f)); lg = fma(max(e[t + q], set(0.f)), in, lg); ok = ok + in; }
+    });
+    const vf dim = max(ok * rcp(max(lg * set(0.6931471806f), set(1e-9f))), set(2.f)), f = set(2.f) * rcp(dim);
+    store(c, min(f * f, set(1.f))); float s = 0; for (int r = 0; r < rows; ++r) s += c[r];
+    return s;
+}
+
 static void window(const float* x, int d, float* y, const int64_t* id, int s, int k, int steps, float tether, float lr, float rep_w, int cal_it, float far, Buf& b) {
-    for (int i = 0; i < s; ++i) memcpy(&b.xw[(size_t)i * d], x + id[i] * d, sizeof(float) * d);
+    const int S = b.S, K = b.K, d1 = b.d1; float* const D = b.D.data();
+    for (int i = 0; i < s; ++i) memcpy(&b.xw[(size_t)i * d1], x + id[i] * d, sizeof(float) * d);
     // distances on the leading d0 components; with more components (sorted by variance) these only pick a shortlist
     const int d0 = std::min(d, 32), sl = d0 < d ? std::min(s - 1, 4 * k) : k;
-    for (int i = 0; i < s; ++i) {
-        const float* a = &b.xw[(size_t)i * d]; b.D[(size_t)i * s + i] = INFINITY;
-        for (int j = 0; j < i; ++j) {
-            const float* c = &b.xw[(size_t)j * d]; float r = 0;
-#pragma omp simd reduction(+ : r)
-            for (int t = 0; t < d0; ++t) { const float u = a[t] - c[t]; r += u * u; }
-            b.D[(size_t)i * s + j] = b.D[(size_t)j * s + i] = r;
+    for (int j = 0; j < s; j += 16) {
+        float* p = &b.pan[(size_t)j * d0];
+        for (int t = 0; t < d0; ++t) for (int q = 0; q < 16; ++q) p[16 * t + q] = j + q < s ? b.xw[(size_t)(j + q) * d1 + t] : 0.f;
+    }
+    for (int i = 0; i < s; i += 4) {
+        const int R = std::min(4, s - i); const float* a = &b.xw[(size_t)i * d1]; float* o = D + (size_t)i * S;
+        for (int j = 0; j < i + R; j += 16) {
+            const float* p = &b.pan[(size_t)j * d0];
+            if (R == 4) dist16<4>(a, d1, p, d0, o + j, S); else for (int r = 0; r < R; ++r) dist16<1>(a + r * d1, d1, p, d0, o + r * S + j, S);
         }
     }
-    if (far > 0) {                          // repulsion weights, as _wpolish.py (distances on the leading components)
-        b.rw.resize((size_t)s * s);
+    for (int i = 0; i < s; i += 8) for (int j = 0; j <= i; j += 8) {             // the other half
+        const int ie = std::min(s, i + 8);
+        for (int q = i; q < ie; ++q) for (int c = j; c < std::min(j + 8, q); ++c) D[(size_t)c * S + q] = D[(size_t)q * S + c];
+    }
+    for (int i = 0; i < s; ++i) { float* r = D + (size_t)i * S; for (int j = s; j < S; ++j) r[j] = INFINITY; r[i] = 0.f; }
+    if (far > 0) {                              // repulsion weights, as _wpolish.py (distances on the leading components): rw(i, j) and rw(j, i), j < i
+        float *mu = b.fx.data(), *is = b.fy.data();
         for (int i = 0; i < s; ++i) {
-            const float* r = &b.D[(size_t)i * s]; float* o = &b.rw[(size_t)i * s]; float a = 0, q = 0;
-            b.D[(size_t)i * s + i] = 0;
-#pragma omp simd reduction(+ : a, q)
-            for (int j = 0; j < s; ++j) { const float v = std::sqrt(r[j]); o[j] = v; a += v; q += r[j]; }
-            const float mu = a / (s - 1), is = far / std::sqrt(std::max(q / (s - 1) - mu * mu, 1e-20f));
-#pragma omp simd
-            for (int j = 0; j < s; ++j) { float t = (o[j] - mu) * is; t = t < 0 ? 0.f : t; t = t > 3 ? 3.f : t; o[j] = 1.f + t; }
-            b.D[(size_t)i * s + i] = INFINITY;
-        }
-    } else b.rw.assign((size_t)s * s, 1.f);
-    b.rwT.resize((size_t)s * s);
-    for (int i = 0; i < s; ++i) for (int j = 0; j < s; ++j) b.rwT[(size_t)i * s + j] = b.rw[(size_t)j * s + i];
-    double flat = 0;
-    std::vector<std::pair<float, int>> h(s);
-    for (int i = 0; i < s; ++i) {
-        h.resize(s);
-        for (int j = 0; j < s; ++j) h[j] = {b.D[(size_t)i * s + j], j};
-        if (d0 < d) {                                       // the shortlist is ranked by the full distances
-            std::nth_element(h.begin(), h.begin() + sl, h.end());
-            const float* a = &b.xw[(size_t)i * d];
-            // Candidates in order of their partial distance; a candidate is dropped as soon as its running distance
-            // exceeds the k-th smallest full distance found so far (it cannot be among the k nearest).
-            std::sort(h.begin(), h.begin() + sl);
-            float best[64]; int nb_ = 0; float kth = INFINITY;
-            for (int c = 0; c < sl; ++c) {
-                const float* q = &b.xw[(size_t)h[c].second * d]; float r = h[c].first; int t = d0;
-                while (t < d && r <= kth) {
-                    const int e_ = std::min(d, t + 64); float r1 = 0;
-#pragma omp simd reduction(+ : r1)
-                    for (int u_ = t; u_ < e_; ++u_) { const float u = a[u_] - q[u_]; r1 += u * u; }
-                    r += r1; t = e_;
-                }
-                if (r > kth) { h[c].first = INFINITY; continue; }
-                h[c].first = r;
-                int p_ = nb_ < k ? nb_++ : k - 1;
-                while (p_ > 0 && best[p_ - 1] > r) { best[p_] = best[p_ - 1]; --p_; }
-                best[p_] = r;
-                if (nb_ == k) kth = best[k - 1];
+            const float* r = D + (size_t)i * S; float* o = &b.rw[(size_t)i * S]; vf a[2] = {set(0.f), set(0.f)}, q[2] = {a[0], a[0]};
+            for (int j = 0; j < s; j += 16) for (int c = 0; c < 2 && j + 8 * c < s; ++c) {
+                vf u = load(r + j + 8 * c); if (s - j - 8 * c < 8) u = first(u, s - j - 8 * c);
+                const vf v = u * rsqrt(max(u, set(1e-30f))); store(o + j + 8 * c, v); a[c] = a[c] + v; q[c] = q[c] + u;
             }
+            const float m = sum(a[0] + a[1]) / (s - 1); mu[i] = m; is[i] = far / std::sqrt(std::max(sum(q[0] + q[1]) / (s - 1) - m * m, 1e-20f));
         }
-        std::partial_sort(h.begin(), h.begin() + k, d0 < d ? h.begin() + sl : h.end());
-        float dk[64];
-        for (int t = 0; t < k; ++t) { dk[t] = std::sqrt(h[t].first); b.nb[(size_t)i * k + t] = h[t].second; }
-        // UMAP-style weights, rows summing to 1
-        const float tgt = std::log2((float)std::max(k, 2)); float lo = 1e-6f, hi = std::max(dk[k - 1] - dk[0], 1e-3f) * 8;
-        for (int it = 0; it < 16; ++it) {
-            const float mid = (lo + hi) / 2; float val = 0;
-            const float im = -1.4426950409f / mid;
-#pragma omp simd reduction(+ : val)
-            for (int t = 0; t < k; ++t) val += exp2f_((dk[t] - dk[0]) * im);
-            if (val < tgt) lo = mid; else hi = mid;
+        const vf zero = set(0.f), three = set(3.f), one = set(1.f);
+        for (int i = 0; i < s; ++i) {
+            float *o = &b.rw[(size_t)i * S], *t = &b.rt[(size_t)i * S]; const vf m = set(mu[i]), v = set(is[i]);
+            for (int j = 0; j < i; j += 8) { const vf u = load(o + j); store(o + j, one + min(max((u - m) * v, zero), three)); store(t + j, one + min(max((u - load(mu + j)) * load(is + j), zero), three)); }
         }
-        const float sg = (lo + hi) / 2; float sum = 0;
-        for (int t = 0; t < k; ++t) sum += (b.w[(size_t)i * k + t] = std::exp(-(dk[t] - dk[0]) / sg));
-        for (int t = 0; t < k; ++t) b.w[(size_t)i * k + t] /= sum;
-        // flatness from the intrinsic dimension of the window's neighbour distances (1: a 2-D sheet, -> 0: high)
-        const float last = std::max(dk[k - 1], 1e-12f); float lg = 0; int ok = 0;
-        for (int t = 0; t < k - 1; ++t) if (dk[t] > 2e-3f * dk[k - 1]) { lg += std::max(0.0f, std::log(last / std::max(dk[t], 1e-12f))); ++ok; }
-        const float dim = std::max(ok / std::max(lg, 1e-9f), 2.0f); flat += std::min(1.0f, (2 / dim) * (2 / dim));
     }
+    double flat = 0;
+    for (int i = 0; i < s; ++i) {
+        float* r = D + (size_t)i * S; uint64_t* h = b.key.data(); r[i] = INFINITY;
+        smallest(r, s, sl, h);
+        if (d0 < d) {                                       // the shortlist is ranked by the full distances
+            const float* a = &b.xw[(size_t)i * d1];
+            for (int c = 0; c < sl; c += 4) {
+                const int e = std::min(4, sl - c); vf q[4]; const float* p[4];
+                for (int u = 0; u < 4; ++u) { p[u] = &b.xw[(size_t)(uint32_t)h[c + std::min(u, e - 1)] * d1]; q[u] = set(0.f); }
+                for (int t = d0; t < d1; t += 8) { const vf v = load(a + t); for (int u = 0; u < 4; ++u) { const vf g = v - load(p[u] + t); q[u] = fma(g, g, q[u]); } }
+                for (int u = 0; u < e; ++u) h[c + u] = key_of(dist_of(h[c + u]) + sum(q[u]), (int)(uint32_t)h[c + u]);
+            }
+            std::nth_element(h, h + (k - 1), h + sl);
+        }
+        std::sort(h, h + k);
+        for (int t = 0; t < k; ++t) { b.dk[(size_t)i * K + t] = std::sqrt(dist_of(h[t])); b.nb[(size_t)i * K + t] = (int32_t)(uint32_t)h[t]; }
+        for (int t = k; t < K; ++t) { b.nb[(size_t)i * K + t] = i; b.w[(size_t)i * K + t] = 0.f; }
+    }
+    for (int i = s; i < up(s); ++i) memcpy(&b.dk[(size_t)i * K], &b.dk[0], sizeof(float) * k);
+    for (int i = 0; i < s; i += 8) flat += weights8(&b.dk[(size_t)i * K], &b.w[(size_t)i * K], k, K, std::min(8, s - i));
     const float nu = 1.0f + (float)(flat / s);
-    double mx = 0, my = 0;
-    for (int i = 0; i < s; ++i) { mx += y[2 * id[i]]; my += y[2 * id[i] + 1]; }
-    const float cx = (float)(mx / s), cy = (float)(my / s); double r2 = 0;
-    for (int i = 0; i < s; ++i) { b.zx[i] = y[2 * id[i]] - cx; b.zy[i] = y[2 * id[i] + 1] - cy; r2 += b.zx[i] * b.zx[i] + b.zy[i] * b.zy[i]; }
+    double cxs = 0, cys = 0;
+    for (int i = 0; i < s; ++i) { cxs += y[2 * id[i]]; cys += y[2 * id[i] + 1]; }
+    const float cx = (float)(cxs / s), cy = (float)(cys / s); double r2 = 0; float *const zx = b.zx.data(), *const zy = b.zy.data();
+    for (int i = 0; i < s; ++i) { zx[i] = y[2 * id[i]] - cx; zy[i] = y[2 * id[i] + 1] - cy; r2 += zx[i] * zx[i] + zy[i] * zy[i]; }
     float lh = 0.5f * (float)std::log(std::max(r2 / s * k / s, 1e-12)), lo = lh - (cal_it >= 20 ? 6 : 3), hi = lh + (cal_it >= 20 ? 6 : 3);
     for (int it = 0; it < cal_it; ++it) {       // kernel width: mean kernel mass per point = k
-        const float mid = (lo + hi) / 2, sc = std::exp(-2 * mid); double mass = 0;
+        const float mid = (lo + hi) / 2; const vf sc = set(std::exp(-2 * mid)), one = set(1.f); double mass = 0;
         for (int i = 1; i < s; ++i) {
-            const float xi = b.zx[i], yi = b.zy[i]; float q = 0;
-#pragma omp simd reduction(+ : q)
-            for (int j = 0; j < i; ++j) { const float dx = xi - b.zx[j], dy = yi - b.zy[j]; q += 1.0f / (1.0f + (dx * dx + dy * dy) * sc); }
-            mass += q;
+            const vf xi = set(zx[i]), yi = set(zy[i]); vf q[4] = {set(0.f), set(0.f), set(0.f), set(0.f)};
+            const int v = (i + 7) / 8;
+            groups(v, [&](int j, auto M) {
+                vf t[M];
+                for (int c = 0; c < M; ++c) { const vf dx = xi - load(zx + 8 * (j + c)), dy = yi - load(zy + 8 * (j + c)); t[c] = fma(dx, dx, dy * dy); }
+                for (int c = 0; c < M; ++c) t[c] = rcp(fma(t[c], sc, one));
+                if (j + M == v && i % 8) t[M - 1] = first(t[M - 1], i % 8);
+                for (int c = 0; c < M; ++c) q[c] = q[c] + t[c];
+            });
+            mass += sum((q[0] + q[1]) + (q[2] + q[3]));
         }
         if (2 * mass / s > k) hi = mid; else lo = mid;
     }
     const float H = std::exp((lo + hi) / 2);
-    for (int i = 0; i < s; ++i) { b.sx[i] = b.zx[i] /= H; b.sy[i] = b.zy[i] /= H; b.v[i] = 0; b.m[2 * i] = b.m[2 * i + 1] = 0; }
-    const float e = nu - 1.0f;
+    float *const vv = b.v.data(), *const mx = b.mx.data(), *const my = b.my.data(), *const ax = b.fx.data(), *const ay = b.fy.data(), *const aq = b.qs.data(), *const zz = b.zz.data(), *const ff = b.ff.data();
+    for (int i = 0; i < s; ++i) { b.sx[i] = zx[i] /= H; b.sy[i] = zy[i] /= H; vv[i] = 0; mx[i] = my[i] = 0; }
+    const float e = nu - 1.0f; const vf E = set(e), NU = set(nu), one = set(1.f), tiny = set(1e-12f);
     for (int t = 0; t < steps; ++t) {
         double Z = 0;
-        float* const ax = b.fx.data(); float* const ay = b.fy.data(); float* const aq = b.qs.data();
-        const float* const zx = b.zx.data(); const float* const zy = b.zy.data();
-        for (int i = 0; i < s; ++i) ax[i] = ay[i] = aq[i] = 0;
-        for (int i = 1; i < s; ++i) {           // every pair once: the kernel is symmetric, the weights are not (rw, rwT)
-            const float xi = zx[i], yi = zy[i]; float q = 0, gx = 0, gy = 0;
-            const float* rw = &b.rw[(size_t)i * s]; const float* rt = &b.rwT[(size_t)i * s];
-#pragma omp simd reduction(+ : q, gx, gy)
-            for (int j = 0; j < i; ++j) {
-                const float dx = xi - zx[j], dy = yi - zy[j]; float r = dx * dx + dy * dy; r = r < 1e-12f ? 1e-12f : r;
-                const float p = exp2f_(e * log2f_(r)), qq = 1.0f / (1.0f + p * r), g0 = nu * p * qq * qq, g = g0 * rw[j], gt = g0 * rt[j];
-                q += qq; gx += g * dx; gy += g * dy;
-                aq[j] += qq; ax[j] -= gt * dx; ay[j] -= gt * dy;
-            }
-            aq[i] += q; ax[i] += gx; ay[i] += gy;
+        for (int i = 0; i < S; ++i) ax[i] = ay[i] = aq[i] = 0;
+        for (int i = 1; i < s; ++i) {           // every pair once: the kernel is symmetric, the weights are not (rw, rt)
+            const vf xi = set(zx[i]), yi = set(zy[i]); vf q = set(0.f), gx = q, gy = q; const int v = (i + 7) / 8;
+            const float* rw = &b.rw[(size_t)i * S]; const float* rt = &b.rt[(size_t)i * S];
+            groups(v, [&](int j0, auto M) {
+                vf dx[M], dy[M], r[M], p[M], qq[M];
+                for (int c = 0; c < M; ++c) { const int j = 8 * (j0 + c); dx[c] = xi - load(zx + j); dy[c] = yi - load(zy + j); }
+                for (int c = 0; c < M; ++c) p[c] = r[c] = max(fma(dx[c], dx[c], dy[c] * dy[c]), tiny);
+                log2v<M>(p); for (int c = 0; c < M; ++c) p[c] = p[c] * E; exp2v<M>(p);
+                for (int c = 0; c < M; ++c) qq[c] = rcp(fma(p[c], r[c], one));
+                if (j0 + M == v && i % 8) qq[M - 1] = first(qq[M - 1], i % 8);
+                for (int c = 0; c < M; ++c) {
+                    const int j = 8 * (j0 + c); const vf g0 = NU * p[c] * (qq[c] * qq[c]), g = g0 * load(rw + j), gt = g0 * load(rt + j);
+                    q = q + qq[c]; gx = fma(g, dx[c], gx); gy = fma(g, dy[c], gy);
+                    store(aq + j, load(aq + j) + qq[c]); store(ax + j, fnma(gt, dx[c], load(ax + j))); store(ay + j, fnma(gt, dy[c], load(ay + j)));
+                }
+            });
+            aq[i] += sum(q); ax[i] += sum(gx); ay[i] += sum(gy);
         }
-        for (int i = 0; i < s; ++i) { Z += aq[i]; ax[i] *= -rep_w; ay[i] *= -rep_w; }
-        const float Zi = 1.0f / std::max((float)(Z / s), 1e-6f);
-        for (int i = 0; i < s; ++i) { b.fx[i] = b.fx[i] * Zi + tether * (b.zx[i] - b.sx[i]); b.fy[i] = b.fy[i] * Zi + tether * (b.zy[i] - b.sy[i]); }
-        for (int i = 0; i < s; ++i) for (int c = 0; c < k; ++c) {
-            const int j = b.nb[(size_t)i * k + c]; const float dx = b.zx[i] - b.zx[j], dy = b.zy[i] - b.zy[j], r = std::max(dx * dx + dy * dy, 1e-12f);
-            const float p = exp2f_(e * log2f_(r)), g = b.w[(size_t)i * k + c] * nu * p / (1.0f + p * r);
-            b.fx[i] += g * dx; b.fy[i] += g * dy; b.fx[j] -= g * dx; b.fy[j] -= g * dy;             // symmetric: the neighbour reacts
+        for (int i = 0; i < s; ++i) Z += aq[i];
+        const float Zi = -rep_w / std::max((float)(Z / s), 1e-6f);
+        for (int i = 0; i < s; ++i) { zz[2 * i] = zx[i]; zz[2 * i + 1] = zy[i]; ff[2 * i] = ff[2 * i + 1] = 0.f; }
+        for (int i = 0; i < s; ++i) {
+            const int32_t* n_ = &b.nb[(size_t)i * K]; const float* w = &b.w[(size_t)i * K]; const vf xi = set(zx[i]), yi = set(zy[i]); vf sx = set(0.f), sy = sx;
+            groups(K / 8, [&](int j0, auto M) {
+                vf dx[M], dy[M], r[M], p[M];
+                for (int c = 0; c < M; ++c) { load2(zz, n_ + 8 * (j0 + c), dx[c], dy[c]); dx[c] = xi - dx[c]; dy[c] = yi - dy[c]; }
+                for (int c = 0; c < M; ++c) p[c] = r[c] = max(fma(dx[c], dx[c], dy[c] * dy[c]), tiny);
+                log2v<M>(p); for (int c = 0; c < M; ++c) p[c] = p[c] * E; exp2v<M>(p);
+                for (int c = 0; c < M; ++c) {
+                    const vf g = load(w + 8 * (j0 + c)) * NU * p[c] * rcp(fma(p[c], r[c], one)), gx = g * dx[c], gy = g * dy[c];
+                    sx = sx + gx; sy = sy + gy; sub2(ff, n_ + 8 * (j0 + c), gx, gy, std::min(8, k - 8 * (j0 + c)));       // symmetric: the neighbour reacts
+                }
+            });
+            ff[2 * i] += sum(sx); ff[2 * i + 1] += sum(sy);
         }
         const float u = (float)t / steps, st = lr * (1.0f - u * u);
         for (int i = 0; i < s; ++i) {
-            b.m[2 * i] = 0.8f * b.m[2 * i] + 0.2f * b.fx[i]; b.m[2 * i + 1] = 0.8f * b.m[2 * i + 1] + 0.2f * b.fy[i];
-            b.v[i] = 0.95f * b.v[i] + 0.05f * (b.fx[i] * b.fx[i] + b.fy[i] * b.fy[i]);
-            const float c = st / (std::sqrt(b.v[i]) + 1e-6f); b.zx[i] -= c * b.m[2 * i]; b.zy[i] -= c * b.m[2 * i + 1];
+            const float fx = ax[i] * Zi + tether * (zx[i] - b.sx[i]) + ff[2 * i], fy = ay[i] * Zi + tether * (zy[i] - b.sy[i]) + ff[2 * i + 1];
+            mx[i] = 0.8f * mx[i] + 0.2f * fx; my[i] = 0.8f * my[i] + 0.2f * fy; vv[i] = 0.95f * vv[i] + 0.05f * (fx * fx + fy * fy);
+            const float c = st / (std::sqrt(vv[i]) + 1e-6f); zx[i] -= c * mx[i]; zy[i] -= c * my[i];
         }
     }
-    for (int i = 0; i < s; ++i) { y[2 * id[i]] = b.zx[i] * H + cx; y[2 * id[i] + 1] = b.zy[i] * H + cy; }
+    for (int i = 0; i < s; ++i) { y[2 * id[i]] = zx[i] * H + cx; y[2 * id[i] + 1] = zy[i] * H + cy; }
 }
 }  // namespace wp
+}  // extern "C++"
 
 // y [n, 2] is polished in place. angles [passes]: rotation of the map for each pass.
 void an_wpolish(const float* x, int64_t n, int d, float* y, int k, int size, int steps, int passes, const float* angles, float tether, float lr, float rep_w, int cal_it, int T, float far) {
