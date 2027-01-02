@@ -172,3 +172,27 @@ def test_one_rank_step(n, pull):
                                           ptr(lm), ptr(A), L, weight_g, 30, threads)
         assert abs(got / weight - 1) < 1e-5
         err = np.abs(z.astype(np.float64) - Y - want).max(1); assert np.quantile(err, 0.99) < 1e-4 * np.abs(want).max() and err.max() < 1e-2 * np.abs(want).max()
+
+
+def test_start_layout_checks_the_result_not_the_flags(monkeypatch):
+    """NumPy on Apple silicon can flag matrix products of finite numbers as invalid: no warning then, but one for a result that is not finite."""
+    import warnings
+
+    import numpy as np
+    import pytest
+
+    from anchormap import _cpu_setup as S
+    rng = np.random.default_rng(0); x = rng.normal(size=(200, 8)).astype(np.float32); c = x[:10].copy(); cy = rng.normal(size=(10, 2)).astype(np.float32)
+    args = x, c, cy, rng.integers(0, 10, 200), 4
+    inner = S._local_offsets; right = inner(*args, 1e-2)
+
+    def flagged(*a):
+        np.zeros(1) / np.zeros(1)                 # raises the same flag
+        return inner(*a)
+    monkeypatch.setattr(S, '_local_offsets', flagged)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert np.array_equal(S.local_offsets(*args), right)
+    monkeypatch.setattr(S, '_local_offsets', lambda *a: np.full((200, 2), np.nan, np.float32))
+    with pytest.warns(RuntimeWarning, match='not finite'):
+        S.local_offsets(*args)

@@ -14,7 +14,7 @@ if _sys.platform == 'darwin':
 from anchormap._api import AnchorMap, NotFittedError
 from anchormap._params import PRESETS
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 __all__ = ['AnchorMap', 'NotFittedError', 'PRESETS', 'embed']
 
 
