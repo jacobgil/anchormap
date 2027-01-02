@@ -128,7 +128,8 @@ def np_neighbours(X, k):
 
 
 @pytest.mark.parametrize('device', DEVICES)
-def test_rank_step_raises_recall_and_keeps_the_layout(device):
+def test_rank_step_raises_recall_and_keeps_the_layout(device, monkeypatch):
+    monkeypatch.setenv('ANCHORMAP_CUDA_LIBRARY', '0')           # the unpolished map comes from the engine whose rank step is tested
     r = np.random.default_rng(0); lab = r.integers(0, 8, 2000)
     X = (r.normal(scale=4, size=(8, 10))[lab] + r.normal(size=(2000, 10))).astype(np.float32)
     y0 = AnchorMap(device=device, polish=False, n_jobs=2).fit_transform(X); nb = np_neighbours(X, 120)

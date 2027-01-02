@@ -18,8 +18,8 @@ EXACT_N = 50000                  # up to this size the repulsion runs over all p
 CELL = .375                      # grids without a split into near and far part only while the cells are at most this wide (the reference: .75, rep_cell3)
 def grid_nodes(n): return 192 if n <= 100000 else 256 if n <= 400000 else 384      # largest grid, nodes per axis (the reference: 192, rep_max_n3); finer grids leave less to the sum over near pairs
 
-def settings(n, seed=0):
-    pub = dict(PA.PUBLIC_DEFAULTS, **PA.PRESETS['default'], random_state=seed); return dict(PA.fit_to_n(PA.internal(pub, 'cuda'), n), dim=3)
+def settings(n, seed=0, given=None, fixed=()):
+    pub = dict(PA.PUBLIC_DEFAULTS, **dict(PA.PRESETS['default'], **(given or {})), random_state=seed); return dict(PA.fit_to_n(PA.internal(pub, 'cuda'), n), dim=3)
 def mds(d, seed=7):
     """classical MDS, three leading coordinates (fit.mds has two)"""
     k = d.shape[0]; top = lambda w, V: (V[:, ::-1][:, :3] * np.sqrt(np.maximum(w[::-1][:3], 0))).astype(np.float32)
@@ -46,7 +46,7 @@ def loop(x, rowptr, col, sc, cb, y0, groups, cnt, Gg, ga, gk, geo_w, pool, p, se
     q = np.zeros(8); at = np.array(snap or [], np.int64); S = np.empty((len(at), n, 4), np.float32); ck(L().am_loop3(C.addressof(V), sc, cb, h(r), h(q), h(S) if len(at) else None, h(at), len(at)))
     if info is not None: info.update(grid=int(q[1]), cell=float(q[2]), split=bool(q[3]), snap=S[:, :, :3])
     return out
-def fit(X, seed=0, info=None, log=None, rep=None, snap=None, keep=None):
+def fit(X, seed=0, info=None, log=None, rep=None, snap=None, keep=None, given=None, fixed=()):
     """X [n, D] -> map [n, 3] float32, both NumPy. keep: a dict that gets what _place3.py needs of the fit."""
     t0 = time.perf_counter(); T = [t0]; nf = X.shape[1] if getattr(X, 'ndim', 0) == 2 else 0; info = {} if info is None else info
     def lap(k):
@@ -56,7 +56,7 @@ def fit(X, seed=0, info=None, log=None, rep=None, snap=None, keep=None):
         L(); xr = up(X); b = np.zeros(1, np.uint32); ck(L().am_absmax(xr.p, X.size, b.ctypes.data)); top = float(b.view(np.float32)[0])
         if not (b[0] < 0x7F800000 and (top == 0 or 1 / F.RANGE <= top <= F.RANGE)): xr = None
     if xr is None: X = F.check(X, keep); L(); xr = up(X)
-    lap('input'); X, xr, inv = F.dedupe(X, xr); n, D = X.shape; p = settings(n, seed); x = F.pca(xr, p['pca_dim'], seed, keep) if D > p['pca_dim'] else None; lap('input')
+    lap('input'); X, xr, inv = F.dedupe(X, xr); n, D = X.shape; p = settings(n, seed, given); x = F.pca(xr, p['pca_dim'], seed, keep) if D > p['pca_dim'] else None; lap('input')
     k_nb = min(p['n_neighbors'], n - 1); top = int(p.get('aff_top') or 0); top = top if top < k_nb else 0; idx, dist = F.knn(xr if x is None else x, k_nb, ki=top or k_nb); lap('knn')
     if keep is not None:        # as in _fit.py; no polish and no rank step in 3-D
         m_, V_ = keep.pop('mean', None), keep.pop('V', None); c_ = min(p['local_neighbors'], k_nb); V_ = None if V_ is None else V_.astype(np.float64); keep.setdefault('centre', None); keep.setdefault('scale_in', 1.)

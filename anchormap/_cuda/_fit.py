@@ -36,9 +36,9 @@ def rows(nm, n, *a): h, A = _args(a); ck(L().am_rows(nm.encode(), n, A))
 def gemm(A, B, D, ma, mb, sa=None, sb=None, mu=None, idx=None): o = G((ma, mb)); ck(L().am_gemm(A.p, idx.p if idx else 0, mu.p if mu else 0, sa or D, ma, B.p, sb or D, mb, D, o.p, mb)); return o
 def take(a, o, w=1, k=4): b = G(a.shape, a.dt); items(f'take{k}', a.shape[0] * w, a, o, b, w, a.shape[0]); return b
 
-def settings(n, seed=0):
-    """Resolved parameters of a default 2-D fit of n (distinct) points, with the names the main loop uses."""
-    pub = dict(PA.PUBLIC_DEFAULTS, **PA.PRESETS['default'], random_state=seed); p = PA.adapt_to_n(dict(PA.fit_to_n(PA.internal(pub, 'cuda'), n), dim=2), n); p['ex_anneal'] = p.pop('anneal'); q = p.pop('pull', None)
+def settings(n, seed=0, given=None, fixed=()):
+    """Resolved parameters of a 2-D fit of n (distinct) points, with the names the main loop uses. given: public parameters that are not at the default; fixed: those that do not move with n."""
+    pub = dict(PA.PUBLIC_DEFAULTS, **dict(PA.PRESETS['default'], **(given or {})), random_state=seed); p = PA.adapt_to_n(dict(PA.fit_to_n(PA.internal(pub, 'cuda'), n), dim=2), n, fixed); p['ex_anneal'] = p.pop('anneal'); q = p.pop('pull', None)
     if q: p['long_pull'] = dict(w=q['w'], dof=q['dof'], spare=q['spare'], intact={k: q[k] for k in ('lo', 'hi', 'every', 'frac')}); p['long_pull']['from'] = q['start']
     return p
 
@@ -202,7 +202,7 @@ def _tr(q): m, k = q.shape; t = G((k, m)); items('transp', m * k, q, t, m, k, 0,
 # ---------------------------------------------------------------- the fit
 def _counts(m): return m.np()
 def _hstd(y): return float(y.astype(np.float64).std(ddof=1))
-def fit(X, seed=0, info=None, log=None, keep=None):
+def fit(X, seed=0, info=None, log=None, keep=None, given=None, fixed=()):
     """X [n, D] -> map [n, 2] float32, both NumPy. keep: a dict that gets what transform.py needs of the fit."""
     t0 = time.perf_counter(); T = [t0]; nf = X.shape[1] if getattr(X, 'ndim', 0) == 2 else 0; info = {} if info is None else info
     def lap(k):
@@ -212,13 +212,13 @@ def fit(X, seed=0, info=None, log=None, keep=None):
         L(); xr = up(X); b = np.zeros(1, np.uint32); ck(L().am_absmax(xr.p, X.size, b.ctypes.data)); top = float(b.view(np.float32)[0])
         if not (b[0] < 0x7F800000 and (top == 0 or 1 / RANGE <= top <= RANGE)): xr = None
     if xr is None: X = check(X, keep); L(); xr = up(X)
-    lap('check'); X, xr, inv = dedupe(X, xr); lap('input'); n, D = X.shape; p = settings(n, seed)
+    lap('check'); X, xr, inv = dedupe(X, xr); lap('input'); n, D = X.shape; p = settings(n, seed, given, fixed); rank = bool(p.get('rank'))
     x = pca(xr, p['pca_dim'], seed, keep) if D > p['pca_dim'] else None; lap('pca')
-    k_nb = min(p['n_neighbors'], n - 1); k_all = min(max(k_nb, RS.NEIGHBOURS), n - 1); top = int(p.get('aff_top') or 0); top = top if top < k_nb else 0; k_id = max(RS.NEIGHBOURS, top) if top else k_all        # above 400,000 points the graph takes the nearest `top` only
+    k_nb = min(p['n_neighbors'], n - 1); k_all = min(max(k_nb, RS.NEIGHBOURS), n - 1) if rank else k_nb; top = int(p.get('aff_top') or 0); top = top if top < k_nb else 0; k_id = (max(RS.NEIGHBOURS, top) if rank else top) if top else k_all        # above 400,000 points the graph takes the nearest `top` only
     idx, dist = knn(xr if x is None else x, k_all, kd=k_nb, ki=k_id); lap('knn')
     if keep is not None:
         m_, V_ = keep.pop('mean', None), keep.pop('V', None); c_ = min(p['local_neighbors'], k_nb); V_ = None if V_ is None else V_.astype(np.float64); keep.setdefault('centre', None); keep.setdefault('scale_in', 1.)
-        keep.update(X=(X if x is None else x.np()), scale=cut(dist, c_).np().mean(1), W=None if V_ is None else np.ascontiguousarray(V_, np.float32), b=None if V_ is None else (m_.astype(np.float64) @ V_).astype(np.float32), k=k_nb, close=c_, perplexity=float(p['perplexity']), local_mix=float(p['local_mix']), top=int(p.get('aff_top') or 0), exaggeration=float(p['late_exaggeration']), polish=dict(p['polish']) if p.get('polish') else None, rank=True, n_features=nf)
+        keep.update(X=(X if x is None else x.np()), scale=cut(dist, c_).np().mean(1), W=None if V_ is None else np.ascontiguousarray(V_, np.float32), b=None if V_ is None else (m_.astype(np.float64) @ V_).astype(np.float32), k=k_nb, close=c_, perplexity=float(p['perplexity']), local_mix=float(p['local_mix']), top=int(p.get('aff_top') or 0), exaggeration=float(p['late_exaggeration']), polish=dict(p['polish']) if p.get('polish') else None, rank=rank, early=0., n_features=nf)
     red = x is not None
     if not red: mu = means(xr); x = G((n, D)); items('submean', n * D, xr, mu, x, n, D)
     ms = min(p['local_neighbors'], k_nb); spare = None
@@ -246,7 +246,7 @@ def fit(X, seed=0, info=None, log=None, keep=None):
     else: x = None; x = take(xr, o, D); xr = None
     same = ga is asg; asg = take(asg, o, k=8); ga = asg if same else take(ga, o, k=8); af = ga; y0 = take(y0, o, 2)
     if spare is not None: spare = take(spare, o)
-    m_ = min(RS.NEIGHBOURS, k_all); wrap = n >= 50000; nb = pack(idx, m_) if wrap else cut(idx, m_); own = nb is not idx; rp, col, ew = graph(idx, w, o, top or k_nb, own=own); del w, idx; lap('graph')
+    m_ = min(RS.NEIGHBOURS, k_all); wrap = n >= 50000; nb = None if not rank else pack(idx, m_) if wrap else cut(idx, m_); own = nb is not idx; rp, col, ew = graph(idx, w, o, top or k_nb, own=own); del w, idx; lap('graph')
     pool = clusterings(c, cnt, asg, p, seed); lap('clusterings'); gr = [asg]
     if p.get('rot_sizes') and not sheet > 0:
         for j, q in enumerate(p['rot_sizes']):
@@ -260,9 +260,15 @@ def fit(X, seed=0, info=None, log=None, keep=None):
     del gr, af; lap('groupings')
     y = loop(x, rp, col, ew, y0, A, kc, C_, Gg, ga, Gg.shape[0], gs, pool, p['late_exaggeration'], spare, p, seed, info, mu); del rp, col, ew, A, pool, ga, asg, Gg, y0, spare
     lap('main loop')
-    z = G((n, 2)); items('put4', 2 * n, y, o, z, 2, n); wpolish(*((xr, z, p) if red else (x, z, p, mu, at))); xr = None; lap('polish')
-    gl = glranks(x, seed, at=at); del x, at, y, o, mu; lap('global ranks'); nb = unpack(nb) if wrap else nb; rankstep(z, nb, RS.HOLD, gl=gl, own=True); del gl; lap('rank step'); Y = z.np()
-    if keep is not None: q = np.zeros(1); L().am_pull(q.ctypes.data); keep.update(Y=Y.copy(), early=float(q[0]))
+    z = G((n, 2)); items('put4', 2 * n, y, o, z, 2, n)
+    if rank: wpolish(*((xr, z, p) if red else (x, z, p, mu, at))); xr = None; lap('polish')
+    gl = glranks(x, seed, at=at) if rank else None; del x, at, y, o, mu; lap('global ranks'); 
+    if rank: nb = unpack(nb) if wrap else nb; rankstep(z, nb, RS.HOLD, gl=gl, own=True)
+    del gl; lap('rank step'); Y = z.np()
+    if keep is not None:
+        q = np.zeros(1)
+        if rank: L().am_pull(q.ctypes.data)
+        keep.update(Y=Y.copy(), early=float(q[0]))
     Y = Y if inv is None else Y[inv]; info['seconds'] = time.perf_counter() - t0; return Y
 def geodesic_(dd, kg):
     k = dd.shape[0]; g = G((k, k)); bad = it(); ck(L().am_geodesic(dd.p, k, min(kg, k - 1), g.p, C.byref(bad)))

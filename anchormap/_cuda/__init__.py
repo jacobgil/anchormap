@@ -1,4 +1,4 @@
-"""The CUDA library: 2-D and 3-D fits at default settings and `transform`, on the GPU without PyTorch or Triton.
+"""The CUDA library: 2-D and 3-D fits with the global terms and `transform`, on the GPU without PyTorch or Triton.
 
 A shared library with its own kernels (sources in cuda/ of the repository). It looks up the functions of the installed NVIDIA driver at run
 time and is called with NumPy arrays through ctypes. `_api.py` asks here first; whatever the library does not do, or a machine it cannot run
@@ -6,6 +6,7 @@ on, goes to the PyTorch / Triton engine as before. Wheels for Linux on x86-64 ca
 
     problem()        None, or why the library cannot run here
     takes(shape)     whether an input of this shape is inside its limits
+    misses(pub)      the setting it does not take, or None
     places(ref)      whether it can place new rows on this fitted map
     fit, place       the work
 """
@@ -23,7 +24,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCES = os.path.join(os.path.dirname(os.path.dirname(HERE)), 'cuda')       # in a source checkout only
 MAX_ROWS = 1 << 24             # an edge keeps the number of its point and its weight in 32 bits; GPU memory (about 2.7 GB per million rows in 2-D) ends most fits earlier
 MAX_COLUMNS = 16384            # column sums pass through a buffer of this size
-MAX_NEIGHBOURS = 240           # per new row
+MAX_NEIGHBOURS = 240           # per row, in fit and transform
+MAX_CLOSE = 32                 # local_neighbors: one lane of a warp each
+MAX_CENTRES = 1024
 KEEP = 256 << 20               # bytes of GPU memory kept for the next call; what a call took beyond that goes back to the driver
 FLAGS = ['-std=c++17', '-O3', '-march=x86-64-v2', '-fPIC', '-shared']
 
@@ -82,6 +85,22 @@ def takes(shape):
     return len(shape) != 2 or (shape[0] <= MAX_ROWS and shape[1] <= MAX_COLUMNS)         # other shapes: the input check says what is wrong
 
 
+def misses(pub):
+    """The setting, as text, that the library has no part in (None: it makes this fit). pub: the public parameters after the preset."""
+    def number(v, lo, hi):
+        return isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool) and lo <= v <= hi
+    fixed = dict(global_target='sheet', rigid=0, heads=0, snap_threshold=0, denoise=False, pca_dim=256)
+    limits = dict(perplexity=(1.5, 1e4), n_neighbors=(2, MAX_NEIGHBOURS), local_neighbors=(2, MAX_CLOSE), local_mix=(0, 1), early_iters=(1, 1e5), n_iter=(100, 1e6),
+                  early_exaggeration=(1, 1e3), late_exaggeration=(0.1, 1e3), global_weight=(1e-3, 1e4), global_fade=(0, 1), cluster_weight=(0, 1e4), n_centers=(16, MAX_CENTRES))
+    for k, (lo, hi) in limits.items():
+        if not number(pub[k], lo, hi):
+            return f'{k}={pub[k]!r}'
+    for k, v in fixed.items():
+        if type(v) is not type(pub[k]) and (isinstance(v, (str, bool)) or isinstance(pub[k], (str, bool))) or pub[k] != v:
+            return f'{k}={pub[k]!r}'
+    return None if isinstance(pub['polish'], (bool, np.bool_)) else f"polish={pub['polish']!r}"
+
+
 def places(ref):
     return ref['k'] <= MAX_NEIGHBOURS
 
@@ -122,8 +141,9 @@ def _tidy():
         _fit.L().am_free_all()
 
 
-def fit(X, seed=0, log=None, dim=2):
-    """(map [n, dim], info, what transform needs of the fit) of a fit at default settings, dim 2 or 3."""
+def fit(X, seed=0, log=None, dim=2, given=None, fixed=()):
+    """(map [n, dim], info, what transform needs of the fit), dim 2 or 3. given: public parameters that replace the defaults; fixed: names of those the
+    caller has set (they do not move with the number of points)."""
     if dim == 2:
         from anchormap._cuda import _fit as engine
     else:
@@ -131,7 +151,7 @@ def fit(X, seed=0, log=None, dim=2):
 
     def work():
         info, laps, ref = {}, {}, {}
-        Y = engine.fit(X, seed, info, log=laps, keep=ref)
+        Y = engine.fit(X, seed, info, log=laps, keep=ref, given=given, fixed=fixed)
         return Y, info, laps, ref
     with _lock:
         try:
