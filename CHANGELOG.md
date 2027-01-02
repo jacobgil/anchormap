@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.2
+
+### Fixed
+
+- On Macs with Apple silicon, a CPU fit could show `RuntimeWarning: invalid value encountered in matmul` although all numbers were finite and
+  the map was right. The result is now checked itself, and a warning comes only when it holds a value that is not finite. Maps do not change.
+
 ## 0.5.1
 
 ### Changed

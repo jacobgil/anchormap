@@ -1,5 +1,6 @@
 """CPU engine setup pieces (NumPy / FAISS / native kernels): PCA, kNN, affinities, centres-first start layout."""
 import math
+import warnings
 
 import numpy as np
 
@@ -214,6 +215,15 @@ def smacof(d, y, weights=None, iters=300, _W=None, threads=1, memo=None):
 
 
 def local_offsets(x, c, cy, assign, m, ridge=1e-2):
+    # NumPy on Apple silicon can report invalid values in a matrix product of finite numbers; the result is checked instead
+    with np.errstate(divide='ignore', over='ignore', invalid='ignore'):
+        out = _local_offsets(x, c, cy, assign, m, ridge)
+    if not np.isfinite(out).all():
+        warnings.warn('values that are not finite in the placement of points around their centres', RuntimeWarning, stacklevel=2)
+    return out
+
+
+def _local_offsets(x, c, cy, assign, m, ridge):
     k = c.shape[0]
     nb = np.argsort(cdist(c, c), 1)[:, :min(m, k)]
     dx = c[nb] - c[:, None]; dy = cy[nb] - cy[:, None]
