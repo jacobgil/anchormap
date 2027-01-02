@@ -44,7 +44,7 @@ def test_auto_says_why_a_usable_gpu_is_not_used(monkeypatch):
         assert AnchorMap()._device(((1 << 24) + 1, 50)) == 'cpu'
     with pytest.warns(RuntimeWarning, match='16,385 columns'):
         assert AnchorMap()._device((1000, 16_385)) == 'cpu'
-    with pytest.warns(RuntimeWarning, match='default settings'):
+    with pytest.warns(RuntimeWarning, match='does not take global_weight=0.0'):
         assert AnchorMap(preset='local')._device((1000, 50)) == 'cpu'
     with pytest.raises(RuntimeError, match='16,777,217 rows'):
         AnchorMap(device='cuda')._device(((1 << 24) + 1, 50))

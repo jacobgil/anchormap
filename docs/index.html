@@ -247,7 +247,7 @@ from anchormap import AnchorMap
 Y = AnchorMap().fit_transform(X)            # 2-D
 Y3 = AnchorMap(n_components=3).fit_transform(X)
 Y = AnchorMap(preset='global').fit_transform(X)</pre>
-  <p class="note">X is an array of shape (n_samples, n_features). On Linux x86-64 with an NVIDIA GPU (Turing or newer), fits at default settings, 2-D and 3-D, run on the package's own CUDA library and need only the NVIDIA driver, up to a million points and 16,384 columns. Other GPU fits (changed settings, larger data, Windows, older GPUs) need PyTorch with CUDA and Triton. Without either, the CPU engine runs; it gives the same result for a given seed and thread count every time. On the GPU the same seed can give a slightly different map, which may also come out mirrored or rotated; use the CPU engine when you need an identical map every time. Wheels for Linux, macOS and Windows.</p>
+  <p class="note">X is an array of shape (n_samples, n_features). On Linux x86-64 with an NVIDIA GPU (Turing or newer), most 2-D and 3-D fits run on the package's own CUDA library and need only the NVIDIA driver, with as many points as GPU memory holds and up to 16,384 columns. Other GPU fits (the <code>'local'</code> preset and a few special settings, Windows, older GPUs) need PyTorch with CUDA and Triton. Without either, the CPU engine runs; it gives the same result for a given seed and thread count every time. On the GPU the same seed can give a slightly different map, which may also come out mirrored or rotated; use the CPU engine when you need an identical map every time. Wheels for Linux, macOS and Windows.</p>
  </div>
  <div>
   <h3 style="margin-bottom:12px">Presets and main settings</h3>

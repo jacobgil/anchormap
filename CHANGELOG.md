@@ -2,6 +2,14 @@
 
 ## 0.5.2
 
+### Changed
+
+- **The built-in CUDA library takes most changed settings,** without PyTorch or Triton: the `'global'` preset, `perplexity`, `n_neighbors`
+  (up to 240), `local_neighbors` (up to 32), `local_mix`, `n_iter` (100 or more), `early_iters`, both exaggerations, `global_weight` above 0,
+  `global_fade`, `cluster_weight`, `n_centers` (16 to 1,024) and `polish=False`. These GPU fits ran on the PyTorch / Triton engine before, so
+  their maps change a little. The `'local'` preset, `late_exaggeration='auto'`, `global_weight=0`, other values of `global_target`, `rigid`, `heads`,
+  `snap_threshold`, `denoise` and another `pca_dim` still go there.
+
 ### Fixed
 
 - On Macs with Apple silicon, a CPU fit could show `RuntimeWarning: invalid value encountered in matmul` although all numbers were finite and

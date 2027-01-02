@@ -20,6 +20,7 @@ def exact(y):
 @GPU
 @pytest.mark.parametrize('options', [dict(), dict(n_iter=80), dict(n_iter=80, snap_threshold=0.5)], ids=['default', 'between plans', 'plain loop'])
 def test_the_box_follows_a_jump(options, monkeypatch):
+    monkeypatch.setenv('ANCHORMAP_CUDA_LIBRARY', '0')           # the parts patched below are those of the PyTorch / Triton engine
     import torch
     from anchormap import _gpu as G
     from anchormap._gpu_kernels import FFTRepulsionQuad

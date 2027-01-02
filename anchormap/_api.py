@@ -9,9 +9,7 @@ import numpy as np
 from anchormap import _coldstart, _cuda
 from anchormap._params import PRESETS, PUBLIC_DEFAULTS, internal, fit_to_n, adapt_to_n
 
-# Settings the CUDA library (_cuda) has no part in; any other setting must be at its default for a fit to run there.
-_ANY_VALUE = ('preset', 'device', 'n_components', 'n_jobs', 'random_state', 'verbose')
-_BY_SIZE = ('perplexity', 'n_neighbors', 'local_mix')       # 2-D: a given value is kept at every size, the default is not: only None is the default
+_BY_SIZE = ('perplexity', 'n_neighbors', 'local_mix')       # 2-D: a given value is kept at every size, the default moves with the number of points
 _GLOBAL_KEYS = ('global_weight', 'global_fade', 'global_target', 'cluster_weight', 'rigid', 'heads', 'snap_threshold')
 
 
@@ -51,8 +49,8 @@ class AnchorMap:
         global structure for some local detail (global weight 21). 'local': plain t-SNE objective from the
         centres-first start layout (global terms off).
     device : 'auto' | 'cuda' | 'cpu'
-        'auto' uses the GPU when there is one, else the CPU engine. On the GPU, fits at default settings run on the package's
-        own CUDA library (Linux on x86-64; it needs the NVIDIA driver only), everything else on the PyTorch + Triton engine.
+        'auto' uses the GPU when there is one, else the CPU engine. On the GPU, most fits run on the package's own CUDA
+        library (Linux on x86-64; it needs the NVIDIA driver only), the settings it does not take on the PyTorch + Triton engine.
     perplexity : float, default 30 to 60
         Wide neighbourhood scale (t-SNE perplexity over n_neighbors nearest neighbours). When neither it nor
         n_neighbors is given, 2-D maps with global terms use 30 up to 5,000 points, 60 from 20,000 and values in
@@ -164,15 +162,14 @@ class AnchorMap:
         pub['random_state'] = 0 if self.random_state is None else int(self.random_state)
         return pub
 
+    def _fixed(self):
+        return [k for k in _BY_SIZE if getattr(self, k) is not None]
+
     def _library(self, X):
-        """Whether the CUDA library makes this fit: a map at default settings, on a machine it runs on, inside its limits."""
-        if self.device not in ('auto', 'cuda') or self.preset != 'default' or self.n_components not in (2, 3):
+        """Whether the CUDA library makes this fit: settings it takes, on a machine it runs on, inside its limits."""
+        if self.device not in ('auto', 'cuda') or self.n_components not in (2, 3):
             return False
-        default = dict(PUBLIC_DEFAULTS, **PRESETS['default'])
-        for k, v in self.get_params().items():
-            if k not in _ANY_VALUE and v is not None and ((k in _BY_SIZE and self.n_components == 2) or isinstance(v, str) != isinstance(default[k], str) or v != default[k]):
-                return False
-        return _cuda.takes(np.shape(X)) and _cuda.problem() is None
+        return _cuda.misses(self.resolved_params()) is None and _cuda.takes(np.shape(X)) and _cuda.problem() is None
 
     def _why_not_library(self, shape):
         """What keeps this fit off the CUDA library on a machine where the library works."""
@@ -180,7 +177,7 @@ class AnchorMap:
             return f'it has {shape[0]:,} rows, and the built-in CUDA library takes at most {_cuda.MAX_ROWS:,}'
         if len(shape) == 2 and shape[1] > _cuda.MAX_COLUMNS:
             return f'it has {shape[1]:,} columns, and the built-in CUDA library takes at most {_cuda.MAX_COLUMNS:,}'
-        return 'the built-in CUDA library only runs fits at default settings'
+        return f'the built-in CUDA library does not take {_cuda.misses(self.resolved_params())}'
 
     def _device(self, shape=()):
         if self.device == 'auto':
@@ -216,7 +213,8 @@ class AnchorMap:
             X = np.asarray(X)
         if self._library(X):
             try:
-                Y, info, ref = _cuda.fit(X if hasattr(X, 'toarray') else np.asarray(X), pub['random_state'] % 2**64, log, int(self.n_components))
+                Y, info, ref = _cuda.fit(X if hasattr(X, 'toarray') else np.asarray(X), pub['random_state'] % 2**64, log, int(self.n_components),
+                                         {k: v for k, v in pub.items() if k != 'random_state'}, self._fixed())
             except RuntimeError as exc:
                 if _out_of_memory(exc):
                     raise
@@ -249,7 +247,7 @@ class AnchorMap:
         p = fit_to_n(p, len(X))
         p['dim'] = int(self.n_components)
         if p['dim'] == 2 and p['global_weight'] > 0:
-            p = adapt_to_n(p, len(X), [k for k in ('perplexity', 'n_neighbors', 'local_mix') if getattr(self, k) is not None])
+            p = adapt_to_n(p, len(X), self._fixed())
         if dev == 'cuda':
             from anchormap._gpu import fit_gpu
             Y, info = fit_gpu(X, p, threads=self.n_jobs, log=log)

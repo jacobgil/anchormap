@@ -16,7 +16,7 @@ By Jacob Gildenblat and Jens Pahnke.
 
 ```bash
 pip install anchormap            # or: uv add anchormap
-pip install "anchormap[gpu]"     # adds PyTorch, for changed settings on the GPU
+pip install "anchormap[gpu]"     # adds PyTorch, for the GPU fits listed under Platforms
 ```
 
 ```python
@@ -98,7 +98,7 @@ AnchorMap is t-SNE at its core, plus anchors that hold the large-scale layout:
 
 The parts were tested by changing them one at a time, on 71 of the datasets; the
 [project page](https://jacobgil.github.io/anchormap/) has the table. Some parts are trade-offs: without the anchors the
-map ranks higher on neighbour recall and much lower on global distances. On the GPU, fits at default settings, 2-D and 3-D, run on a CUDA library of the package's own (Linux on x86-64, no PyTorch needed); other GPU fits run on PyTorch with Triton kernels and CUDA graphs. The CPU engine is C++ with OpenMP.
+map ranks higher on neighbour recall and much lower on global distances. On the GPU, 2-D and 3-D fits run on a CUDA library of the package's own (Linux on x86-64, no PyTorch needed); the few settings it does not take run on PyTorch with Triton kernels and CUDA graphs. The CPU engine is C++ with OpenMP.
 
 ## Parameters
 
@@ -153,9 +153,11 @@ Two limits:
 ## Platforms
 
 Wheels for Linux (x86-64, ARM64), macOS (Apple silicon, Intel) and Windows (x86-64), Python 3.9 to 3.13. The CPU
-engine works everywhere. On Linux x86-64 the package brings its own CUDA library for 2-D and 3-D fits at default settings
+engine works everywhere. On Linux x86-64 the package brings its own CUDA library for 2-D and 3-D fits
 (NVIDIA driver, first GPU, as many rows as its memory holds, and up to 16,384 columns; GPUs of the Turing, Ampere, Ada, Hopper and RTX 50 generations, of which
-only the last has been run). All other GPU fits, and the GPU on other systems, need PyTorch with CUDA and
+only the last has been run). It takes the default and `'global'` presets and changed neighbour, iteration, exaggeration, anchor and
+`polish` settings (up to 240 neighbours per point, 32 local neighbours and 16 to 1,024 centres). The `'local'` preset, `global_weight=0`, another
+`global_target`, `rigid`, `heads`, `snap_threshold`, `denoise` and another `pca_dim`, and the GPU on other systems, need PyTorch with CUDA and
 Triton (tested on Linux).
 
 ## Synthesises ideas from earlier work

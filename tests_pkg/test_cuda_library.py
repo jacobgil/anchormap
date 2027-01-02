@@ -21,17 +21,19 @@ from anchormap._cuda import _lib as _cuda_lib
 LIB = pytest.mark.skipif(_cuda.problem() is not None, reason=f'no CUDA library: {_cuda.problem()}')
 BOTH = pytest.mark.skipif(_cuda.problem() is not None or not _cuda_available(), reason='needs both GPU engines')
 
-# every setting that is not part of the library, away from its default
-OTHER = [dict(preset='global'), dict(preset='local'), dict(perplexity=30.0), dict(n_neighbors=90), dict(local_mix=0.5),
-         dict(local_neighbors=10), dict(early_iters=30), dict(n_iter=300), dict(early_exaggeration=8.0), dict(late_exaggeration=1.3),
-         dict(late_exaggeration='auto'), dict(global_weight=6.0), dict(global_weight=0.0), dict(global_fade=0.2), dict(global_target='test'),
-         dict(global_target='auto'), dict(global_target='euclidean'), dict(global_target='geodesic'), dict(cluster_weight=0.2), dict(rigid=0.1),
-         dict(heads=0.1), dict(snap_threshold=6.0), dict(n_centers=200), dict(pca_dim=20), dict(denoise=True), dict(denoise='auto'), dict(polish=False)]
+# settings, or values of them, that the library has no part in
+OTHER = [dict(preset='local'), dict(late_exaggeration='auto'), dict(global_weight=0.0), dict(global_target='test'), dict(global_target='auto'),
+         dict(global_target='euclidean'), dict(global_target='geodesic'), dict(global_target=0.3), dict(rigid=0.1), dict(heads=0.1), dict(snap_threshold=6.0),
+         dict(pca_dim=20), dict(denoise=True), dict(denoise='auto'), dict(n_neighbors=241), dict(local_neighbors=33), dict(n_centers=1025), dict(n_iter=99)]
+# settings it takes, away from their defaults
+TAKEN = [dict(preset='global'), dict(perplexity=30.0), dict(perplexity=5), dict(n_neighbors=90), dict(n_neighbors=5), dict(n_neighbors=240, perplexity=80.0), dict(local_mix=0.5),
+         dict(local_mix=0.0), dict(local_neighbors=10), dict(local_neighbors=32), dict(early_iters=30), dict(n_iter=100), dict(n_iter=700), dict(early_exaggeration=8.0),
+         dict(late_exaggeration=1.3), dict(global_weight=6.0), dict(global_fade=0.2), dict(cluster_weight=0.0), dict(cluster_weight=0.2), dict(n_centers=16), dict(n_centers=200),
+         dict(polish=False), dict(polish=False, n_neighbors=20, perplexity=np.float32(7))]
 SAME = [dict(), dict(device='cuda'), dict(random_state=5), dict(n_jobs=1), dict(verbose=True), dict(local_neighbors=15), dict(n_iter=350),
         dict(global_target='sheet'), dict(polish=True), dict(denoise=False), dict(late_exaggeration=1.1)]
 
-BY_SIZE = [dict(perplexity=30.0), dict(n_neighbors=90), dict(local_mix=0.5)]        # depend on the number of rows in 2-D; the plain defaults in 3-D
-CASES = [dict(s, n_components=d) for d in (2, 3) for s in OTHER if d == 2 or s not in BY_SIZE]
+CASES = [dict(s, n_components=d) for d in (2, 3) for s in OTHER]
 
 
 def _data(n=300, d=12, seed=0, groups=6):
@@ -51,14 +53,14 @@ def test_settings_the_library_does_not_take(setting, monkeypatch):
     assert not AnchorMap(**setting)._library(_data())
 
 
-@pytest.mark.parametrize('setting', [dict(s, n_components=d) for d in (2, 3) for s in SAME + (BY_SIZE if d == 3 else [])], ids=str)
+@pytest.mark.parametrize('setting', [dict(s, n_components=d) for d in (2, 3) for s in SAME + TAKEN], ids=str)
 def test_settings_it_takes(setting, monkeypatch):
     monkeypatch.setattr(_cuda, 'problem', lambda: None)
     assert AnchorMap(**setting)._library(_data())
 
 
 def test_every_setting_is_covered():
-    names = {k for s in OTHER for k in s}
+    names = {k for s in OTHER + TAKEN for k in s}
     assert names | {'device', 'n_components', 'n_jobs', 'random_state', 'verbose'} == set(AnchorMap().get_params())
 
 
@@ -282,7 +284,7 @@ def test_does_not_need_the_other_engine(monkeypatch):
         warnings.simplefilter('error', RuntimeWarning)
         assert AnchorMap().fit(_data()).info_['engine'] == 'cuda' and AnchorMap(device='cuda').fit(_data()).info_['engine'] == 'cuda'
     with pytest.warns(RuntimeWarning, match='runs on the CPU'):
-        assert AnchorMap(global_weight=6.0).fit(_data()).info_['engine'] == 'cpu'
+        assert AnchorMap(preset='local').fit(_data()).info_['engine'] == 'cpu'
 
 
 @BOTH
@@ -431,6 +433,32 @@ def test_models_of_0_4_0_place_rows(dim):
     assert np.isfinite(Y).all() and np.array_equal(m.transform(X), m.embedding_)
 
 
+@LIB
+@pytest.mark.parametrize('setting', [dict(s, n_components=d) for d in (2, 3) for s in TAKEN], ids=str)
+def test_fits_with_changed_settings(setting):
+    X = _data(1500, 20); m = AnchorMap(device='cuda', **setting).fit(X); Y = m.embedding_
+    assert m.info_['engine'] == 'cuda' and np.isfinite(Y).all() and Y.shape == (1500, setting['n_components'])
+    ref = m._ref; assert ref['k'] == setting.get('n_neighbors', 90) and bool(ref['polish']) == (setting['n_components'] == 2 and setting.get('polish', True))
+    new = m.transform(X[:40] + 0.05); assert np.isfinite(new).all() and np.array_equal(m.transform(X), Y)
+    near = np.argsort(((Y[:, None] - Y[None]) ** 2).sum(2), 1)[:, 1:11]; far = ((X[:, None] - X[None]) ** 2).sum(2)
+    assert np.median(np.take_along_axis(far, near, 1)) < 0.5 * np.median(far)           # neighbours on the map are close in the data
+
+
+@LIB
+@pytest.mark.parametrize('dim', [2, 3])
+def test_resolved_settings_match_the_other_engine(dim):
+    from anchormap._cuda import _fit, _fit3
+    for n in (300, 9000, 50_000, 600_000):
+        for s in TAKEN:
+            m = AnchorMap(n_components=dim, **s); pub = m.resolved_params(); want = dict(_params.fit_to_n(_params.internal(pub, 'cuda'), n), dim=dim)
+            if dim == 2:
+                want = _params.adapt_to_n(want, n, m._fixed())
+            got = (_fit if dim == 2 else _fit3).settings(n, 0, {k: v for k, v in pub.items() if k != 'random_state'}, m._fixed())
+            for k in ('perplexity', 'n_neighbors', 'local_neighbors', 'local_mix', 'aff_top', 'lr_div', 'early_iters', 'n_iter', 'schedule', 'teleport_at', 'global_weight',
+                      'cluster_weight', 'n_centers', 'early_exaggeration', 'late_exaggeration', 'polish', 'polish_fine', 'rank'):
+                assert got.get(k) == want.get(k), (n, s, k)
+
+
 # ---- processes and threads
 
 @LIB
@@ -454,8 +482,8 @@ def test_runs_without_pytorch():
     r = _python("import sys\nfor k in ('torch', 'triton'): sys.modules[k] = None\n"
                 "import numpy as np\nfrom anchormap import AnchorMap\nX = np.random.default_rng(0).normal(size=(500, 9))\n"
                 "m = AnchorMap().fit(X); Y = m.transform(X[:5]); print(m.info_['engine'], m.device_)\n"
-                "m = AnchorMap(n_components=3).fit(X); Y = m.transform(X[:5]); print(m.info_['engine'], m.device_, Y.shape[1], AnchorMap(global_weight=6.0).fit(X).device_)")
-    assert r.stdout.split() == ['cuda', 'cuda', 'cuda', 'cuda', '3', 'cpu'], r.stderr
+                "m = AnchorMap(n_components=3).fit(X); Y = m.transform(X[:5]); print(m.info_['engine'], m.device_, Y.shape[1], AnchorMap(n_neighbors=20, perplexity=7).fit(X).info_['engine'], AnchorMap(preset='local').fit(X).device_)")
+    assert r.stdout.split() == ['cuda', 'cuda', 'cuda', 'cuda', '3', 'cuda', 'cpu'], r.stderr
 
 
 @LIB
